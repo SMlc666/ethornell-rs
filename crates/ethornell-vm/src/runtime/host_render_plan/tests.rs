@@ -236,6 +236,8 @@ fn wgpu_original_commands_and_lowered_texture_plan_match_real_pixels() {
     let fallback = FontFallback::default();
     let instance = wgpu::Instance::default();
     let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+    let reference_backend = format!("{:?}", adapter.get_info().backend);
+    println!("ETHORNELL_HOST_PLAN_WGPU_BACKEND={reference_backend}");
     let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
     const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
     const SIZE: wgpu::Extent3d = wgpu::Extent3d {
@@ -338,7 +340,7 @@ fn wgpu_original_commands_and_lowered_texture_plan_match_real_pixels() {
         );
     }
     let mut manifest = Vec::new();
-    let cases: [(&str, &[usize]); 7] = [
+    let cases: [(&str, &[usize]); 8] = [
         ("replace-nearest-crop", &[0, 1]),
         ("source-over-linear-rotation", &[0, 2]),
         ("additive-affine", &[0, 3]),
@@ -346,12 +348,33 @@ fn wgpu_original_commands_and_lowered_texture_plan_match_real_pixels() {
         ("constant-interpolation", &[0, 5]),
         ("native-styled-text-glow", &[0, 6]),
         ("ordered-composite", &[0, 1, 2, 3, 4, 5, 6]),
+        ("fractional-f32-scissor-edge", &[0, 1]),
     ];
     for (case_index, (name, rows)) in cases.into_iter().enumerate() {
         let select = |commands: Vec<RenderCommand>| {
-            rows.iter()
+            let mut selected = rows
+                .iter()
                 .map(|&i| commands[i].clone())
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            if name == "fractional-f32-scissor-edge" {
+                let x = 0.30000004_f32;
+                let w = 1.70000005_f32;
+                // The exact native f32 endpoint is 2; representing both
+                // values in f64 before adding crosses the integer boundary.
+                assert_eq!(x + w, 2.0);
+                assert!((x as f64) + (w as f64) > 2.0);
+                let mut horizontal = selected[1].clone();
+                let RenderCommand::DrawTexture { clip, .. } = &mut selected[1] else {
+                    unreachable!("known authored bitmap");
+                };
+                *clip = Some([x, 0., w, 20.]);
+                let RenderCommand::DrawTexture { clip, .. } = &mut horizontal else {
+                    unreachable!("known authored bitmap");
+                };
+                *clip = Some([0., x, 24., w]);
+                selected.push(horizontal);
+            }
+            selected
         };
         original.submit(&select(draws(direct.id)));
         let expected = readback(&mut original);
@@ -390,6 +413,16 @@ fn wgpu_original_commands_and_lowered_texture_plan_match_real_pixels() {
         lowered.submit(&commands);
         let actual = readback(&mut lowered);
         assert_eq!(actual.len(), 64 * 64 * 4);
+        if name == "fractional-f32-scissor-edge" {
+            let pixel = |x: usize, y: usize| &expected[(y * 64 + x) * 4..][..4];
+            let clear = pixel(63, 63);
+            // Direct independent WGPU actually draws exactly two rows and
+            // columns, not merely a type-level scissor conversion.
+            assert_ne!(pixel(1, 10), clear);
+            assert_eq!(pixel(2, 10), clear);
+            assert_ne!(pixel(10, 1), clear);
+            assert_eq!(pixel(10, 2), clear);
+        }
         let colors = expected.chunks_exact(4).collect::<BTreeSet<_>>();
         assert!(
             colors.len() > if name == "ordered-composite" { 75 } else { 3 },
@@ -413,8 +446,11 @@ fn wgpu_original_commands_and_lowered_texture_plan_match_real_pixels() {
         }
     }
     if let Some(dir) = &output {
-        let data =
-            serde_json::json!({"schema":"ethornell.host-render-plan-oracle.v1","cases":manifest});
+        let data = serde_json::json!({
+            "schema":"ethornell.host-render-plan-oracle.v1",
+            "reference_backend":reference_backend,
+            "cases":manifest,
+        });
         std::fs::write(
             dir.join("matrix.json"),
             serde_json::to_vec_pretty(&data).unwrap(),
