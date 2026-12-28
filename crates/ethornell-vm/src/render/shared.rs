@@ -1,14 +1,10 @@
 use crate::render::{FontProvider, TextureId};
 use ab_glyph::FontArc;
 use crate::core::Result;
-#[cfg(any(gpu_host, test))]
 use crate::{core::EthornellError, image::DecodedImage, render::FontFallback};
-#[cfg(any(gpu_host, test))]
 use ab_glyph::{Font, PxScale, ScaleFont};
-#[cfg(any(gpu_host, test))]
 use std::collections::HashMap;
 
-#[cfg(any(gpu_host, test))]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct GlyphCacheKey {
     font_ptr: usize,
@@ -19,7 +15,6 @@ struct GlyphCacheKey {
     sub_y: u8,
 }
 
-#[cfg(any(gpu_host, test))]
 struct CachedGlyph {
     min_x: i32,
     min_y: i32,
@@ -31,13 +26,11 @@ struct CachedGlyph {
 /// Bounded per-renderer cache of rasterized glyph coverage bitmaps so
 /// character-by-character dialogue reveal and multi-slot UI menus do not
 /// re-evaluate vector glyph outlines for already-seen characters every frame.
-#[cfg(any(gpu_host, test))]
 #[derive(Default)]
 pub(crate) struct GlyphBitmapCache {
     entries: HashMap<GlyphCacheKey, CachedGlyph>,
 }
 
-#[cfg(any(gpu_host, test))]
 impl GlyphBitmapCache {
     const MAX_ENTRIES: usize = 2048;
 
@@ -137,6 +130,60 @@ pub(crate) fn text_raster_scale(hidpi_text: bool, scale_x: f32, scale_y: f32) ->
         (scale_x.max(scale_y).clamp(1.0, 2.0) * 8.0).ceil() / 8.0
     } else {
         1.0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct TextCacheKey {
+    text: String,
+    size_bits: u32,
+    line_height_bits: Option<u32>,
+    color_bits: [u32; 4],
+    styles: Vec<TextStyleSpan>,
+    glow: Option<TextGlow>,
+}
+
+impl TextCacheKey {
+    pub(crate) fn new(
+        text: &str,
+        size: f32,
+        line_height: Option<f32>,
+        color: [f32; 4],
+        styles: &[TextStyleSpan],
+        glow: Option<TextGlow>,
+    ) -> Self {
+        Self {
+            text: text.to_string(),
+            size_bits: size.to_bits(),
+            line_height_bits: line_height.map(f32::to_bits),
+            color_bits: color.map(f32::to_bits),
+            styles: styles.to_vec(),
+            glow,
+        }
+    }
+}
+
+/// Real native pixel path, independent of the GPU driver. Unknown selectors
+/// remain visible: a strict external host must not relabel them as source-over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostPlanBlend {
+    Replace,
+    SourceOver,
+    Additive,
+    Subtractive,
+    ConstantInterpolation,
+    Unrecovered(i32),
+}
+
+pub(crate) fn native_plan_blend(selector: i32, opacity: f32, opaque: bool) -> HostPlanBlend {
+    use crate::core::{NativeBlendPath, classify_native_blend};
+    match classify_native_blend(selector) {
+        NativeBlendPath::DefaultCopy if opacity >= 0.999 && opaque => HostPlanBlend::Replace,
+        NativeBlendPath::DefaultCopy => HostPlanBlend::SourceOver,
+        NativeBlendPath::Additive => HostPlanBlend::Additive,
+        NativeBlendPath::Subtractive => HostPlanBlend::Subtractive,
+        NativeBlendPath::ConstantInterpolation => HostPlanBlend::ConstantInterpolation,
+        NativeBlendPath::Unrecovered(raw) => HostPlanBlend::Unrecovered(raw),
     }
 }
 
@@ -395,6 +442,42 @@ pub(crate) fn rasterize_text(
     rasterize_text_with_cache(font, fallback, text, px_height, line_pitch, color, styles, None)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct TextRasterLayout {
+    pub width: u32,
+    pub height: u32,
+    line_pitch: f32,
+}
+
+pub(crate) fn text_raster_layout(
+    font: &FontArc,
+    fallback: &FontFallback,
+    text: &str,
+    px_height: f32,
+    line_pitch: Option<f32>,
+    styles: &[TextStyleSpan],
+) -> TextRasterLayout {
+    let cell_metrics = font.as_scaled(PxScale::from(px_height.max(1.0)));
+    let line_height = (cell_metrics.ascent() - cell_metrics.descent() + cell_metrics.line_gap())
+        .ceil()
+        .max(px_height.ceil()) as u32;
+    let line_pitch = line_pitch
+        .filter(|pitch| pitch.is_finite() && *pitch > 0.0)
+        .unwrap_or(line_height as f32);
+    let (line_count, max_width) = text.split('\n').fold((0usize, 0u32), |(count, width), line| {
+        (count + 1, width.max(measure_line(font, fallback, line, px_height)))
+    });
+    let style_overhang = styles
+        .iter()
+        .any(|style| style.bold || style.italic)
+        .then_some((px_height * 0.25).ceil() as u32 + 1)
+        .unwrap_or_default();
+    let width = max_width.saturating_add(style_overhang).max(1);
+    let height = (((line_count.max(1) - 1) as f32 * line_pitch).ceil() as u32)
+        .saturating_add(line_height);
+    TextRasterLayout { width, height, line_pitch }
+}
+
 #[cfg(any(gpu_host, test))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rasterize_text_with_cache(
@@ -405,33 +488,24 @@ pub(crate) fn rasterize_text_with_cache(
     line_pitch: Option<f32>,
     color: [f32; 4],
     styles: &[TextStyleSpan],
+    glyph_cache: Option<&mut GlyphBitmapCache>,
+) -> DecodedImage {
+    let layout = text_raster_layout(font, fallback, text, px_height, line_pitch, styles);
+    rasterize_text_with_layout(font, fallback, text, px_height, color, styles, layout, glyph_cache)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rasterize_text_with_layout(
+    font: &FontArc,
+    fallback: &FontFallback,
+    text: &str,
+    px_height: f32,
+    color: [f32; 4],
+    styles: &[TextStyleSpan],
+    layout: TextRasterLayout,
     mut glyph_cache: Option<&mut GlyphBitmapCache>,
 ) -> DecodedImage {
-    let lines: Vec<&str> = text.split('\n').collect();
-    let cell_metrics = font.as_scaled(PxScale::from(px_height.max(1.0)));
-    let line_height = (cell_metrics.ascent() - cell_metrics.descent() + cell_metrics.line_gap())
-        .ceil()
-        .max(px_height.ceil()) as u32;
-    let line_pitch = line_pitch
-        .filter(|pitch| pitch.is_finite() && *pitch > 0.0)
-        .unwrap_or(line_height as f32);
-    let widths: Vec<u32> = lines
-        .iter()
-        .map(|line| measure_line(font, fallback, line, px_height))
-        .collect();
-    let style_overhang = styles
-        .iter()
-        .any(|style| style.bold || style.italic)
-        .then_some((px_height * 0.25).ceil() as u32 + 1)
-        .unwrap_or_default();
-    let width = widths
-        .iter()
-        .copied()
-        .max()
-        .unwrap_or(1)
-        .saturating_add(style_overhang)
-        .max(1);
-    let height = ((lines.len().max(1) - 1) as f32 * line_pitch).ceil() as u32 + line_height;
+    let TextRasterLayout { width, height, line_pitch } = layout;
     let mut rgba = vec![0u8; width as usize * height as usize * 4];
     let dst_px = rgba.as_chunks_mut::<4>().0;
     let dst_w = width as usize;
@@ -444,7 +518,8 @@ pub(crate) fn rasterize_text_with_cache(
     ];
 
     let mut char_index = 0usize;
-    for (line_index, line) in lines.iter().enumerate() {
+    let mut lines = text.split('\n').enumerate().peekable();
+    while let Some((line_index, line)) = lines.next() {
         let baseline_y =
             (line_index as f32 * line_pitch).round() + FontProvider::cell_ascent(font, px_height);
         let qy = (baseline_y * 4.0).round() as i32;
@@ -590,7 +665,7 @@ pub(crate) fn rasterize_text_with_cache(
             cursor_x += advance;
             char_index += 1;
         }
-        char_index += usize::from(line_index + 1 < lines.len());
+        char_index += usize::from(lines.peek().is_some());
     }
 
     DecodedImage {
@@ -604,7 +679,6 @@ pub(crate) fn rasterize_text_with_cache(
 /// the target's per-glyph records, the halo at (x, y) sums the text's
 /// coverage over x - 2 * radius_x ..= x and y - 2 * radius_y ..= y, and the
 /// text lands at (radius_x, radius_y).
-#[cfg(any(gpu_host, test))]
 pub(crate) fn apply_text_glow(text: &DecodedImage, glow: TextGlow) -> DecodedImage {
     let (text_width, text_height) = (text.width as usize, text.height as usize);
     let (rx, ry) = (glow.radius_x as usize, glow.radius_y as usize);
@@ -679,7 +753,6 @@ pub(crate) fn apply_text_glow(text: &DecodedImage, glow: TextGlow) -> DecodedIma
     }
 }
 
-#[cfg(any(gpu_host, test))]
 fn text_style_at(styles: &[TextStyleSpan], char_index: usize) -> Option<TextStyleSpan> {
     styles
         .iter()
@@ -687,7 +760,6 @@ fn text_style_at(styles: &[TextStyleSpan], char_index: usize) -> Option<TextStyl
         .find(|style| style.start_char <= char_index && char_index < style.end_char)
 }
 
-#[cfg(any(gpu_host, test))]
 fn measure_line(font: &FontArc, fallback: &FontFallback, text: &str, px_height: f32) -> u32 {
     text.chars()
         .map(|ch| fallback.resolve(font, ch).advance(px_height))
@@ -773,7 +845,6 @@ pub(crate) const SYSTEM_CJK_FONT_CANDIDATES: &[&str] = &[
     "C:/Windows/Fonts/msyh.ttc",
 ];
 
-#[cfg(any(gpu_host, test))]
 pub(crate) fn validate_rgba(image: &DecodedImage) -> Result<()> {
     if image.width == 0 || image.height == 0 {
         return Err(EthornellError::Parse("zero-sized texture".into()));

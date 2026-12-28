@@ -94,3 +94,42 @@ call `render_to(&view, &mut encoder)` with a matching single-sample render
 attachment. Append any host overlays, submit the encoder and present in
 the host. Call `resize_surface` when the target size changes. Use
 `detach_graphics()` to resume CPU output.
+
+### Host-owned compositor
+
+An embedding host can compile the native display tree into an ordered
+presentation plan instead of asking Ethornell to draw a complete CPU
+frame. With `embedded-core`, call `enable_render_plan(Box<dyn
+HostTextureSink>)` on a fresh session before its first step or graphical
+attachment. The host implements immutable texture storage and budgets;
+the VM keeps native graph/bitmap operations, font rasterization and text
+effects, display scheduling, resource decoding, input and mixing.
+
+After each step, take `take_render_plan()`. The returned plan has a
+logical canvas size, monotonically increasing native frame sequence,
+complete ordered bitmap draws, and a complete set of exact texture
+stream/ID/revision descriptors. No CPU framebuffer is produced in this
+mode. Resolve all texture descriptors against the host's store before
+allowing another native step, and retain the corresponding immutable
+leases while a consumer uses the frame. Do not bind a stale command to
+newer pixels of the same numeric slot. No delta or unchanged frame is
+reported when no native presentation is due; retain the previous image.
+A forced native redraw emits another plan without inventing texture
+changes.
+
+Each bitmap draw preserves destination rotation or affine quad, normalized
+source rectangle, clipping, native source alpha, opacity, sampling and
+blend mode. Text commands are lowered with the same logical-resolution
+font/style/glow rasterizer used by the standalone renderer. The typed
+blend distinguishes recovered operations from unrecovered raw selectors;
+a strict host must reject unsupported selectors or explicitly select an
+independently justified fallback. HiDPI and switching a live session
+between CPU/device/plan modes are not silently emulated.
+
+`HostTextureSink` is called only on the session owner thread. A borrowed
+native image is valid for the call; owned glyph images are transferred
+without a second pixel allocation. The host controls the cache budget
+and rejects unsupported/over-budget resources rather than silently
+dropping a draw. The VM rejects inconsistent stream, identity,
+dimensions, revisions and malformed geometry; after a failed packet
+session, restart rather than display a partially updated old plan.

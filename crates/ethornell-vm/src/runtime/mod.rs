@@ -20,8 +20,9 @@ use crate::image::{
     DecodedImage, decode_image, parse_cbg_metadata, raw_bgi_embedded_point,
     raw_bgi_native_bitmap_format,
 };
+use crate::render::{RenderCommand, TextStyleSpan, TextureHandle};
 #[cfg(gpu_host)]
-use crate::render::{RenderCommand, Renderer, TextStyleSpan, TextureHandle};
+use crate::render::Renderer;
 use crate::script::native_abi::{GetcharLayout, InstructionVariants, NativeAbi};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -45,7 +46,6 @@ mod native_profile;
 mod known_game;
 mod script_api_profile;
 mod version_graph;
-#[cfg(gpu_host)]
 mod frame_presenter;
 mod presentation;
 /// Resource and save providers for embedded sessions, web and consoles.
@@ -76,6 +76,8 @@ mod host_dialog;
 mod host_installer;
 mod wave_master_installer;
 pub mod host_runtime;
+mod host_render_plan;
+pub use host_render_plan::{HostPlanCommand, HostPlanTexture, HostRenderPlan, HostTexturePixels, HostTextureSink};
 pub use host_runtime::{HostConfig, HostEvent, HostFrame, HostFrameLease, HostRuntime};
 mod input_state;
 pub mod launcher_settings;
@@ -10909,7 +10911,6 @@ impl RuntimeFrameReport {
 /// iterations the target's main loop runs in one 60 Hz frame period.
 const MAX_EXTRA_SCHEDULER_PASSES_PER_FRAME: usize = 15;
 
-#[cfg(gpu_host)]
 #[derive(Clone)]
 struct CachedGraphTexture {
     handle: TextureHandle,

@@ -19,7 +19,7 @@ struct Graphics {
     window: Arc<dyn Window>,
     texture: Option<TextureHandle>,
     graph_textures: BTreeMap<String, CachedGraphTexture>,
-    presenter: frame_presenter::GpuPresenter,
+    presenter: frame_presenter::FramePresenter,
     /// The game size the window was last fitted to.
     fitted_game_size: Option<(i32, i32)>,
     /// Last time monitor geometry/refresh rate was polled from the OS.
@@ -1120,7 +1120,7 @@ impl WindowApp {
             window,
             texture,
             graph_textures: BTreeMap::new(),
-            presenter: frame_presenter::GpuPresenter::default(),
+            presenter: frame_presenter::FramePresenter::default(),
             fitted_game_size: None,
             last_monitor_sync: None,
             scheduled_redraw: false,

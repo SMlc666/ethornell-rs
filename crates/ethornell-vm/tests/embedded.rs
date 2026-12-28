@@ -54,13 +54,17 @@ impl UserStore for Saves {
 fn session(store: &Arc<Saves>, first_call: u8) -> HostRuntime {
     // Save or restore BGI.gdb, yield twice, then end the program.
     let bp = [0x80, first_call, 0x80, 0x5f, 0x80, 0x5f, 0x17];
+    session_with_bp(store, &bp)
+}
+
+fn session_with_bp(store: &Arc<Saves>, bp: &[u8]) -> HostRuntime {
     let mut arc = b"BURIKO ARC20".to_vec();
     arc.extend_from_slice(&1u32.to_le_bytes());
     let mut entry = [0; 128];
     entry[..7].copy_from_slice(b"ipl._bp");
     entry[100..104].copy_from_slice(&(bp.len() as u32).to_le_bytes());
     arc.extend_from_slice(&entry);
-    arc.extend_from_slice(&bp);
+    arc.extend_from_slice(bp);
     let restored = store.0.lock().unwrap().clone().into_iter().collect();
     HostRuntime::create_with_storage(
         HostConfig::new("game", "user"),
@@ -83,7 +87,10 @@ fn public_sessions_have_independent_saves_clocks_frames_and_pcm() {
     first.step(16_000_000).unwrap();
     let image = first.take_frame_lease().unwrap();
     assert_eq!([image.width(), image.height()], first.logical_size());
-    assert_eq!(image.rgba().len(), (image.width() * image.height() * 4) as usize);
+    assert_eq!(
+        image.rgba().len(),
+        (image.width() * image.height() * 4) as usize
+    );
     let retained = image.clone();
     assert_eq!(retained.rgba().as_ptr(), image.rgba().as_ptr());
     let original_pixels = image.rgba().to_vec();
@@ -161,4 +168,168 @@ fn host_owns_device_encoder_and_submission() {
     game.step(32_000_000).unwrap();
     game.step(48_000_000).unwrap();
     assert!(game.take_frame().is_some());
+}
+
+mod texture_test {
+    use super::*;
+    use ethornell_vm::{
+        HostPlanTexture, HostTexturePixels, HostTextureSink,
+        core::{EthornellError, Result},
+        image::DecodedImage,
+        render::{TextureHandle, TextureId},
+    };
+    use std::{cell::RefCell, rc::Rc};
+
+    // Deliberately test-only recorder. The external production host supplies
+    // its shared texture ownership; the VM does not implement a duplicate.
+    #[derive(Default)]
+    struct Trace {
+        next: u64,
+        textures: BTreeMap<TextureId, (HostPlanTexture, Arc<DecodedImage>)>,
+    }
+
+    struct Sink(Rc<RefCell<Trace>>);
+
+    impl HostTextureSink for Sink {
+        fn stream_id(&self) -> u64 {
+            17
+        }
+        fn cache_byte_limit(&self) -> usize {
+            16 * 1024 * 1024
+        }
+        fn reserve_texture_bytes(&self, bytes: usize, temporary_bytes: usize) -> Result<()> {
+            if bytes > self.cache_byte_limit() || temporary_bytes > self.cache_byte_limit() {
+                return Err(EthornellError::Other("test resource budget".into()));
+            }
+            Ok(())
+        }
+        fn put_texture(
+            &mut self,
+            previous: Option<&TextureHandle>,
+            pixels: HostTexturePixels<'_>,
+            known_opaque: bool,
+        ) -> Result<TextureHandle> {
+            let image = Arc::new(match pixels {
+                HostTexturePixels::Owned(image) => image,
+                HostTexturePixels::Borrowed(image) => image.clone(),
+            });
+            let mut trace = self.0.borrow_mut();
+            let (id, revision) = if let Some(previous) = previous {
+                (previous.id, trace.textures[&previous.id].0.revision + 1)
+            } else {
+                trace.next += 1;
+                (trace.next, 1)
+            };
+            let descriptor = HostPlanTexture {
+                stream: self.stream_id(),
+                id,
+                revision,
+                width: image.width,
+                height: image.height,
+                opaque: known_opaque,
+            };
+            trace.textures.insert(id, (descriptor, image));
+            Ok(TextureHandle {
+                id,
+                width: descriptor.width,
+                height: descriptor.height,
+            })
+        }
+        fn remove_texture(&mut self, id: TextureId) {
+            self.0.borrow_mut().textures.remove(&id);
+        }
+        fn texture_info(&self, id: TextureId) -> Option<HostPlanTexture> {
+            self.0.borrow().textures.get(&id).map(|pair| pair.0)
+        }
+    }
+
+    fn authored_program() -> Vec<u8> {
+        // Real native graph bitmap allocation, first background color,
+        // view attach, input loop, save, second actual bitmap mutation.
+        let mut bp = vec![
+            0, 10, 1, 0x20, 3, 1, 0x58, 2, 0, 1, 0x90, 0x11, 0, 10, 2, 0, 0, 0xc8, 0, 0x90, 0x13,
+            0, 10, 0x90, 0x40, 0, 1, 0, 1, 0x90, 0x4c,
+        ];
+        let start = bp.len();
+        bp.extend([0x80, 0x5f, 0, 13, 0x80, 0x11]);
+        let jump = (start as i64 - bp.len() as i64) as i16 as u16;
+        bp.extend([0x15, 0x09, jump as u8, (jump >> 8) as u8, 0x80, 0x81]);
+        bp.extend([
+            0, 10, 2, 0, 0xc8, 0, 0, 0x90, 0x13, 0, 10, 0x90, 0x40, 0, 1, 0x90, 0, 0x80, 0x5f, 0x17,
+        ]);
+        bp
+    }
+
+    #[test]
+    fn authored_vm_plan_retains_texture_revisions_without_full_frame() {
+        let a = Arc::new(Saves::default());
+        let b = Arc::new(Saves::default());
+        let trace = Rc::new(RefCell::new(Trace::default()));
+        let bp = authored_program();
+        let mut cpu = session_with_bp(&a, &bp);
+        let mut plan = session_with_bp(&b, &bp);
+        plan.enable_render_plan(Box::new(Sink(trace.clone())))
+            .unwrap();
+        for tick in [0, 16_000_000] {
+            cpu.step(tick).unwrap();
+            plan.step(tick).unwrap();
+            assert_eq!(cpu.take_pcm(), plan.take_pcm());
+        }
+        let red = cpu.take_frame_lease().unwrap();
+        assert_eq!(&red.rgba()[..4], &[200, 0, 0, 255]);
+        let initial = plan.take_render_plan().unwrap();
+        assert_eq!(initial.stream_id(), 17);
+        assert_eq!(initial.size(), [800, 600]);
+        assert_eq!(initial.textures().len(), 1);
+        let desc = initial.textures()[0];
+        let retained = trace.borrow().textures[&desc.id].1.clone();
+        assert_eq!(retained.rgba, red.rgba());
+        assert!(plan.take_frame_lease().is_none());
+        assert!(plan.take_render_plan().is_none());
+        assert!(b.0.lock().unwrap().is_empty());
+        for game in [&mut cpu, &mut plan] {
+            game.input(4, 0., 0., 27, 0.).unwrap();
+            game.step(32_000_000).unwrap();
+            game.input(5, 0., 0., 27, 0.).unwrap();
+        }
+        assert!(plan.take_render_plan().is_none());
+        assert!(b.0.lock().unwrap().is_empty());
+        for game in [&mut cpu, &mut plan] {
+            game.input(4, 0., 0., 13, 0.).unwrap();
+            game.step(48_000_000).unwrap();
+        }
+        assert_eq!(cpu.take_pcm(), plan.take_pcm());
+        let green = cpu.take_frame_lease().unwrap();
+        assert_eq!(&green.rgba()[..4], &[0, 200, 0, 255]);
+        let next = plan.take_render_plan().unwrap();
+        assert!(next.sequence() > initial.sequence());
+        assert_eq!(next.textures().len(), 1);
+        let new = next.textures()[0];
+        assert_eq!(new.id, desc.id);
+        assert!(new.revision > desc.revision);
+        assert_eq!(trace.borrow().textures[&new.id].1.rgba, green.rgba());
+        assert_eq!(retained.rgba, red.rgba());
+        assert!(
+            a.0.lock()
+                .unwrap()
+                .keys()
+                .any(|key| key.eq_ignore_ascii_case("BGI.gdb"))
+        );
+        assert!(
+            b.0.lock()
+                .unwrap()
+                .keys()
+                .any(|key| key.eq_ignore_ascii_case("BGI.gdb"))
+        );
+        assert!(plan.take_frame().is_none());
+        assert!(
+            plan.enable_render_plan(Box::new(Sink(trace.clone())))
+                .is_err()
+        );
+        for game in [&mut cpu, &mut plan] {
+            game.input(5, 0., 0., 13, 0.).unwrap();
+            game.step(64_000_000).unwrap();
+            assert!(game.is_closed());
+        }
+    }
 }
