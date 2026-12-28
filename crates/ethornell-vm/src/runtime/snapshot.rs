@@ -2906,19 +2906,49 @@ mod font_session_tests {
         });
     }
 
-    #[test]
-    fn latin_glyph_advances_stay_proportional() {
-        let font = crate::render::FontProvider::load_system_cjk_font().expect("system CJK font");
-        let _session = enter_font_session(&font);
+    fn assert_latin_advances_match_face(font: &FontArc) -> (f32, f32) {
+        use ab_glyph::ScaleFont;
+        crate::render::FontProvider::require_coverage(font, "im").unwrap();
+        let _session = enter_font_session(font);
         let size = 40.0;
         let i = glyph_advance('i', size, 100.0);
         let m = glyph_advance('m', size, 100.0);
-        assert!(i < size * 0.5, "narrow glyph was padded to half an em: {i}");
-        assert!(m > i);
+        let scaled = font.as_scaled(FontProvider::pixel_em_scale(font, size));
+        assert_eq!(i, scaled.h_advance(font.glyph_id('i')));
+        assert_eq!(m, scaled.h_advance(font.glyph_id('m')));
+        assert!(i > 0.0 && m > 0.0);
         let mut image = new_raster(400, 80).unwrap();
         let (end_x, _) =
             rasterize_bitmap_text(&mut image, "im", 0, 0, size, 0.0, 100.0, [1.0; 4]);
         assert_eq!(end_x, measure_text_advance("im", size, 0.0));
+        (i, m)
+    }
+
+    #[test]
+    fn latin_glyph_advances_stay_proportional() {
+        // Windows legitimately defaults to monospaced MS Gothic. Select a
+        // genuine proportional test face, not the production font preference.
+        let font = match std::env::var_os("ETHORNELL_TEST_PROPORTIONAL_FONT") {
+            Some(path) => FontProvider::load_file(path, 0),
+            None => FontProvider::load_system_for_text_preferring(
+                &["Noto Sans CJK JP", "MS PGothic"], "imA日本語中文",
+            ),
+        }.expect("proportional test face (set ETHORNELL_TEST_PROPORTIONAL_FONT if needed)");
+        let (i, m) = assert_latin_advances_match_face(&font);
+        assert!(i < 20.0, "narrow glyph was padded to half an em: {i}");
+        assert!(m > i);
+    }
+
+    #[test]
+    fn latin_glyph_advances_preserve_system_and_monospace_metrics() {
+        let system = FontProvider::load_system_cjk_font().expect("system CJK font");
+        assert_latin_advances_match_face(&system);
+        // A legitimate fixed-width font must not be made proportional.
+        let mono = FontProvider::load_system_for_text_preferring(
+            &["Noto Sans Mono CJK JP", "MS Gothic"], "imA日本語中文",
+        ).expect("monospace CJK test face");
+        let (i, m) = assert_latin_advances_match_face(&mono);
+        assert_eq!(i, m, "monospace fixture must actually be fixed-width");
     }
 
     #[test]
