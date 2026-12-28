@@ -81,9 +81,13 @@ fn public_sessions_have_independent_saves_clocks_frames_and_pcm() {
     first.step(0).unwrap();
     other.step(0).unwrap();
     first.step(16_000_000).unwrap();
-    let image = first.take_frame().unwrap();
-    assert_eq!([image.width, image.height], first.logical_size());
-    assert_eq!(image.rgba.len(), (image.width * image.height * 4) as usize);
+    let image = first.take_frame_lease().unwrap();
+    assert_eq!([image.width(), image.height()], first.logical_size());
+    assert_eq!(image.rgba().len(), (image.width() * image.height() * 4) as usize);
+    let retained = image.clone();
+    assert_eq!(retained.rgba().as_ptr(), image.rgba().as_ptr());
+    let original_pixels = image.rgba().to_vec();
+    assert!(first.take_frame_lease().is_none());
     assert!(first.take_frame().is_none());
     assert_eq!(first.take_pcm().len(), 768);
     assert!(first.take_pcm().is_empty());
@@ -108,6 +112,8 @@ fn public_sessions_have_independent_saves_clocks_frames_and_pcm() {
     first.step(216_000_000).unwrap();
     assert!(first.is_closed());
     drop(first);
+    assert_eq!(image.rgba(), original_pixels);
+    assert_eq!(retained.rgba(), original_pixels);
     assert_eq!(Arc::strong_count(&a), 1);
     let mut restored = session(&a, 0x80);
     restored.step(0).unwrap();

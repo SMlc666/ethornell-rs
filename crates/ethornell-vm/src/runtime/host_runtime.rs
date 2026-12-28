@@ -268,11 +268,49 @@ pub struct HostFrame {
     pub rgba: Arc<[u8]>,
 }
 
+/// Retains the compositor's immutable allocation. A host can hold this lease
+/// across further updates, graphics attachment and session teardown. Cloning
+/// it is cheap; a new frame never changes pixels borrowed from an older lease.
+#[derive(Clone, Debug)]
+pub struct HostFrameLease {
+    pub sequence: u64,
+    image: Arc<DecodedImage>,
+}
+
+impl HostFrameLease {
+    pub(super) fn new(sequence: u64, image: Arc<DecodedImage>) -> Self {
+        Self { sequence, image }
+    }
+
+    pub fn width(&self) -> u32 {
+        self.image.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.image.height
+    }
+
+    pub fn rgba(&self) -> &[u8] {
+        &self.image.rgba
+    }
+
+    /// The historical Arc-slice API is retained for existing hosts. Only
+    /// callers requesting that representation incur its full-frame copy.
+    fn into_owned_frame(self) -> HostFrame {
+        HostFrame {
+            sequence: self.sequence,
+            width: self.width(),
+            height: self.height(),
+            rgba: Arc::from(self.rgba()),
+        }
+    }
+}
+
 const DEFAULT_BOOTSTRAP: &str = "system.arc:ipl._bp";
 
 pub struct HostRuntime {
     cpu: Option<presentation::CpuPresenter>,
-    frame: Option<HostFrame>,
+    frame: Option<HostFrameLease>,
     pcm: Vec<[f32; 2]>,
     pcm_remainder: u64,
     runtime: RuntimeEngine,
@@ -500,10 +538,17 @@ impl HostRuntime {
             vm_budget: host_vm_budget(host_physical_memory()),
         })
     }
-    /// Return only the latest changed frame, once. The host retains it
-    /// until the next update. GPU sessions encode directly into a texture.
-    pub fn take_frame(&mut self) -> Option<HostFrame> {
+    /// Return the latest changed frame once, sharing the compositor allocation.
+    /// Retain the previous lease when this returns None. GPU sessions encode
+    /// directly into a texture instead of producing a CPU frame.
+    pub fn take_frame_lease(&mut self) -> Option<HostFrameLease> {
         self.frame.take()
+    }
+
+    /// Compatibility API for hosts expecting an Arc<[u8]> pixel allocation.
+    /// Prefer take_frame_lease for upload or presentation without a CPU copy.
+    pub fn take_frame(&mut self) -> Option<HostFrame> {
+        self.take_frame_lease().map(HostFrameLease::into_owned_frame)
     }
 
     /// Drain interleaved stereo pairs at 48 kHz after each embedded step.
@@ -1178,13 +1223,10 @@ impl HostRuntime {
             if changed {
                 self.runtime.api.presentation_state = self.runtime.api.clock_base_ms
                     .wrapping_add(self.runtime.api.engine_time_ms as u32) as i32;
-                let image = &composition.framebuffer;
-                self.frame = Some(HostFrame {
-                    sequence: self.engine_frames,
-                    width: image.width,
-                    height: image.height,
-                    rgba: Arc::from(image.rgba.as_slice()),
-                });
+                self.frame = Some(HostFrameLease::new(
+                    self.engine_frames,
+                    composition.framebuffer().clone(),
+                ));
             }
         }
         self.sync_audio()

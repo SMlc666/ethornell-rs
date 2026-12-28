@@ -223,12 +223,10 @@ impl CpuPresenter {
         if plan.present {
             self.video = plan.movie_active.then(|| {
                 let framebuffer = snapshot::compose_global_movie_frame(api);
-                let framebuffer_hash = snapshot::stable_framebuffer_hash(&framebuffer);
-                snapshot::RuntimeFrameComposition {
+                snapshot::RuntimeFrameComposition::new(
                     framebuffer,
-                    framebuffer_hash,
-                    render_tree_nodes: usize::from(api.directshow_movie_draw_item().is_some()),
-                }
+                    usize::from(api.directshow_movie_draw_item().is_some()),
+                )
             });
             self.schedule.commit(plan);
             api.performance_profile.end(true);

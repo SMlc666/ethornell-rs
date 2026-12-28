@@ -27,13 +27,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 _ => {}
             }
         }
-        if let Some(frame) = session.take_frame() {
+        if let Some(frame) = session.take_frame_lease() {
             println!(
                 "Frame {} at {} × {}, {} RGBA bytes, {} stereo samples",
                 frame.sequence,
-                frame.width,
-                frame.height,
-                frame.rgba.len(),
+                frame.width(),
+                frame.height(),
+                frame.rgba().len(),
                 audio.len()
             );
             return Ok(());
