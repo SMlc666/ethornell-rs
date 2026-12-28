@@ -12,9 +12,9 @@ pub use shared::{
     load_text_font,
 };
 pub type TextureId = u64;
-#[cfg(not(console_backend))]
+#[cfg(all(gpu_host, not(console_backend)))]
 mod wgpu_renderer;
-#[cfg(not(console_backend))]
+#[cfg(all(gpu_host, not(console_backend)))]
 pub use wgpu_renderer::Renderer;
 #[cfg(console_backend)]
 mod native_gpu;

@@ -4,11 +4,10 @@
 //! the desktop launcher. Construct the renderer with the session font.
 //!
 //! ```no_run
-//! use ethornell_vm::{core::Result, render::Renderer, runtime::{HostConfig, HostRuntime}};
+//! use ethornell_vm::{core::Result, runtime::{HostConfig, HostRuntime}};
 //!
-//! fn start(config: HostConfig, renderer: Renderer<'static>) -> Result<HostRuntime> {
-//!     let mut host = HostRuntime::create(config)?;
-//!     host.attach_renderer(renderer, 800, 600, 1)?;
+//! fn start(config: HostConfig) -> Result<HostRuntime> {
+//!     let mut host = HostRuntime::create_embedded(config)?;
 //!     host.step(0)?;
 //!     Ok(host)
 //! }
@@ -21,6 +20,7 @@ use crate::image::{
     DecodedImage, decode_image, parse_cbg_metadata, raw_bgi_embedded_point,
     raw_bgi_native_bitmap_format,
 };
+#[cfg(gpu_host)]
 use crate::render::{RenderCommand, Renderer, TextStyleSpan, TextureHandle};
 use crate::script::native_abi::{GetcharLayout, InstructionVariants, NativeAbi};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -45,6 +45,7 @@ mod native_profile;
 mod known_game;
 mod script_api_profile;
 mod version_graph;
+#[cfg(gpu_host)]
 mod frame_presenter;
 mod presentation;
 /// Resource and save providers for embedded sessions, web and consoles.
@@ -10908,6 +10909,7 @@ impl RuntimeFrameReport {
 /// iterations the target's main loop runs in one 60 Hz frame period.
 const MAX_EXTRA_SCHEDULER_PASSES_PER_FRAME: usize = 15;
 
+#[cfg(gpu_host)]
 #[derive(Clone)]
 struct CachedGraphTexture {
     handle: TextureHandle,
@@ -34334,6 +34336,7 @@ fn run_headless(
     Ok(())
 }
 
+#[cfg(feature = "desktop")]
 fn push_fit_texture_command(
     commands: &mut Vec<RenderCommand>,
     texture: &TextureHandle,

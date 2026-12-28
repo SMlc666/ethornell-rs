@@ -14,10 +14,15 @@ upstream changes and run the host's integration tests before committing the
 new lockfile. For local development, replace `git` with
 `path = "../ethornell-rs/crates/ethornell-vm"` relative to the host manifest.
 
-The `embedded` feature excludes winit, CPAL and Ruffle. Add `flash` for the
-Ruffle backend on supported targets. The existing `runtime` feature includes
-`embedded`, `flash` and `device-audio`. Embedded constructors always use
-host PCM or silent output, even when another crate enables desktop audio.
+Use `embedded-core` instead when the host owns all presentation and needs
+only CPU frames, host PCM and storage. It excludes the wgpu renderer,
+window-handle integration, window loop, device audio and Flash. The original
+`embedded` feature still enables the wgpu presenter via `gpu-wgpu`, and
+still excludes winit, CPAL and Ruffle. Add `flash` for the Ruffle backend on
+supported targets. The existing `runtime` feature includes `embedded`,
+`flash` and `device-audio`. Embedded constructors always use host PCM or
+silent output, even when another crate enables desktop audio. Console
+frontends keep their native GPU provider (no wgpu dependency).
 
 ## Start a session
 
@@ -26,7 +31,7 @@ On Unix systems with directory descriptors, pass the game directory and
 a separate existing directory for saves.
 
 ```sh
-cargo run -p ethornell-vm --no-default-features --features embedded --example embedded -- /path/to/game /path/to/saves
+cargo run -p ethornell-vm --no-default-features --features embedded-core --example embedded -- /path/to/game /path/to/saves
 ```
 
 - Use `HostRuntime::create_embedded(HostConfig::new(game, saves))` for local
@@ -75,7 +80,7 @@ the resource provider read-only.
 The default CPU path returns the latest changed RGBA frame from
 `take_frame()`. Keep the previous image when it returns `None`.
 
-For direct rendering with wgpu 30.0.1, call
+With `embedded` (or `gpu-wgpu`) and wgpu 30.0.1, call
 `attach_graphics(&device, &queue, format, width, height)`. After stepping,
 call `render_to(&view, &mut encoder)` with a matching single-sample render
 attachment. Append any host overlays, submit the encoder and present in

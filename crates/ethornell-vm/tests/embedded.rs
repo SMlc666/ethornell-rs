@@ -1,4 +1,4 @@
-#![cfg(feature = "embedded")]
+#![cfg(feature = "embedded-core")]
 
 use ethornell_vm::archive::ArchiveSource;
 use ethornell_vm::runtime::{
@@ -119,7 +119,7 @@ fn public_sessions_have_independent_saves_clocks_frames_and_pcm() {
     assert_eq!(other.take_pcm().len(), 792);
 }
 
-#[cfg(not(console_backend))]
+#[cfg(all(feature = "gpu-wgpu", not(console_backend)))]
 #[test]
 fn host_owns_device_encoder_and_submission() {
     let instance = wgpu::Instance::default();
