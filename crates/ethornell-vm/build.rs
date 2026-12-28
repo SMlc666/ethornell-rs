@@ -12,6 +12,7 @@ fn main() {
     // Cargo unifies features across consumers. A desktop build still needs
     // the window renderer when another dependency enables console support.
     println!("cargo::rustc-check-cfg=cfg(console_backend)");
+    println!("cargo::rustc-check-cfg=cfg(gpu_host)");
     let native_console = os == "vita" || os == "horizon";
     let console_host = std::env::var_os("CARGO_FEATURE_CONSOLE").is_some()
         && std::env::var_os("CARGO_FEATURE_DESKTOP").is_none()
@@ -19,6 +20,9 @@ fn main() {
         && arch != "wasm32";
     if native_console || console_host {
         println!("cargo::rustc-cfg=console_backend");
+    }
+    if native_console || console_host || std::env::var_os("CARGO_FEATURE_GPU_WGPU").is_some() {
+        println!("cargo::rustc-cfg=gpu_host");
     }
 
     // The consoles are `unix` to Rust but have no directory descriptors;

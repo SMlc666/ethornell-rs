@@ -11,6 +11,7 @@ impl NativeSystemState {
             return Duration::ZERO;
         }
         match draw {
+            #[cfg(any(gpu_host, test))]
             DrawResult::Waited => Duration::ZERO,
             DrawResult::Presented => SHORT_WAIT,
             DrawResult::Idle => {

@@ -115,9 +115,11 @@ pub(super) enum DrawResult {
     #[default]
     Idle,
     Presented,
+    #[cfg(any(gpu_host, test))]
     Waited,
 }
 
+#[cfg(any(gpu_host, test))]
 impl DrawResult {
     pub(super) fn account_for_present_wait(&mut self, wait: Duration) {
         if *self == Self::Presented && wait >= timing::SHORT_WAIT {
@@ -127,6 +129,7 @@ impl DrawResult {
 }
 
 impl FrameSchedule {
+    #[cfg(gpu_host)]
     pub(super) fn showing_movie(&self) -> bool {
         self.movie.is_some()
     }

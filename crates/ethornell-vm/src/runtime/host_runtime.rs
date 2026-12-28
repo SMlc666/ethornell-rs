@@ -80,6 +80,7 @@ fn host_physical_memory() -> Option<u64> {
 
 // The candidate is borrowed from the JNI owner. Failure must drop it before
 // returning so that the owner can release its native window immediately.
+#[cfg(any(gpu_host, test))]
 fn commit_surface_candidate<T>(
     slot: &mut Option<T>,
     candidate: T,
@@ -277,17 +278,23 @@ pub struct HostRuntime {
     runtime: RuntimeEngine,
     policy: file_policy::SessionPolicy,
     _writer_lock: Option<file_policy::WriterLock>,
+    #[cfg(gpu_host)]
     renderer: Option<Renderer<'static>>,
+    #[cfg(gpu_host)]
     hidpi_text: bool,
+    #[cfg(gpu_host)]
     textures: BTreeMap<String, CachedGraphTexture>,
+    #[cfg(gpu_host)]
     presenter: frame_presenter::GpuPresenter,
     font: FontArc,
     font_fallback: FontFallback,
     audio: Option<AudioSystem>,
+    #[cfg(gpu_host)]
     backend: u32,
     input_queue: VecDeque<RuntimeInputEvent>,
     /// Scripted input for unattended runs (`set_input_script`).
     input_script: Option<HeadlessInputScript>,
+    #[cfg(gpu_host)]
     generation: u64,
     paused: u32,
     last_tick: Option<u64>,
@@ -465,16 +472,22 @@ impl HostRuntime {
             runtime,
             policy,
             _writer_lock: writer_lock,
+            #[cfg(gpu_host)]
             renderer: None,
+            #[cfg(gpu_host)]
             hidpi_text: config.hidpi_text,
+            #[cfg(gpu_host)]
             textures: BTreeMap::new(),
+            #[cfg(gpu_host)]
             presenter: frame_presenter::GpuPresenter::default(),
             font,
             font_fallback,
             audio,
+            #[cfg(gpu_host)]
             backend: config.backend,
             input_queue: VecDeque::new(),
             input_script: None,
+            #[cfg(gpu_host)]
             generation: 0,
             paused: 0,
             last_tick: None,
@@ -508,7 +521,7 @@ impl HostRuntime {
     }
 
     /// Drop external GPU state and return to CPU output on the next step.
-    #[cfg(not(console_backend))]
+    #[cfg(all(gpu_host, not(console_backend)))]
     pub fn detach_graphics(&mut self) -> Result<()> {
         if self.renderer.as_ref().is_some_and(Renderer::external_target) {
             self.detach_surface(self.generation)?;
@@ -526,6 +539,40 @@ impl HostRuntime {
         let fallback = self.font_fallback.clone();
         file_policy::scope(&policy, || snapshot::with_font_fallback(&font, &fallback, || f(self)))
     }
+    fn has_renderer(&self) -> bool {
+        #[cfg(gpu_host)]
+        {
+            self.renderer.is_some()
+        }
+        #[cfg(not(gpu_host))]
+        {
+            false
+        }
+    }
+
+    fn renderer_texture_count(&self) -> usize {
+        #[cfg(gpu_host)]
+        {
+            self.textures.len()
+        }
+        #[cfg(not(gpu_host))]
+        {
+            0
+        }
+    }
+
+    fn surface_game_point(&self, x: f32, y: f32) -> Option<(f32, f32)> {
+        #[cfg(gpu_host)]
+        {
+            self.renderer.as_ref().and_then(|renderer| renderer.surface_to_game_point(x, y))
+        }
+        #[cfg(not(gpu_host))]
+        {
+            let _ = (x, y);
+            None
+        }
+    }
+
     fn sync_audio(&mut self) -> Result<()> {
         let output_ready = match self.audio.as_mut() {
             Some(audio) => audio.output_ready()?,
@@ -533,7 +580,7 @@ impl HostRuntime {
         };
         let suspended = !output_ready
             || self.paused != 0
-            || (self.renderer.is_none() && self.cpu.is_none())
+            || (!self.has_renderer() && self.cpu.is_none())
             || !self.runtime.api.host.pending.is_empty()
             || self.closed;
         if suspended != self.audio_suspended {
@@ -550,7 +597,7 @@ impl HostRuntime {
     }
     /// Caller retains the ANativeWindow (Android) or UIView (iOS) until
     /// detach/destroy has returned.
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(all(gpu_host, any(target_os = "android", target_os = "ios")))]
     pub unsafe fn set_surface(
         &mut self,
         ptr: *mut std::ffi::c_void,
@@ -596,7 +643,7 @@ impl HostRuntime {
     }
     /// Use a host-owned GPU. The format and dimensions must match the
     /// single-sample render target passed to render_to.
-    #[cfg(not(console_backend))]
+    #[cfg(all(gpu_host, not(console_backend)))]
     pub fn attach_graphics(
         &mut self,
         device: &wgpu::Device,
@@ -615,7 +662,7 @@ impl HostRuntime {
 
     /// Encode the retained game scene into the supplied target. The caller
     /// can append overlays before submitting the encoder and presenting.
-    #[cfg(not(console_backend))]
+    #[cfg(all(gpu_host, not(console_backend)))]
     pub fn render_to(
         &mut self,
         target: &wgpu::TextureView,
@@ -629,6 +676,7 @@ impl HostRuntime {
     /// Attach a host-created renderer. Desktop hosts can build one with
     /// `Renderer::from_surface` and the session font without starting winit.
     /// Each replacement surface needs a newer generation number.
+    #[cfg(gpu_host)]
     pub fn attach_renderer(
         &mut self,
         renderer: Renderer<'static>,
@@ -656,10 +704,11 @@ impl HostRuntime {
     }
     /// The attached surface changed size (the web canvas follows the page).
     pub fn resize_surface(&mut self, w: u32, h: u32) -> Result<()> {
+        #[cfg(gpu_host)]
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.try_resize(w, h)?;
         }
-        if self.renderer.is_some() || self.cpu.is_some() {
+        if self.has_renderer() || self.cpu.is_some() {
             self.runtime.api.window_surface_width = w.min(i32::MAX as u32) as i32;
             self.runtime.api.window_surface_height = h.min(i32::MAX as u32) as i32;
         }
@@ -678,8 +727,8 @@ impl HostRuntime {
             self.runtime.api.screen_width,
             self.runtime.api.screen_height,
             self.runtime.api.graph_surfaces.len(),
-            self.textures.len(),
-            self.renderer.is_some(),
+            self.renderer_texture_count(),
+            self.has_renderer(),
             self.runtime.api.host.pending.len(),
             report.map(|r| r.program.as_str()),
             self.runtime.vm.resource_usage(),
@@ -717,6 +766,7 @@ impl HostRuntime {
     pub fn font(&self) -> FontArc {
         self.font.clone()
     }
+    #[cfg(gpu_host)]
     fn install_renderer(
         &mut self,
         mut renderer: Renderer<'static>,
@@ -752,6 +802,7 @@ impl HostRuntime {
         self.presenter = frame_presenter::GpuPresenter::default();
         Ok(())
     }
+    #[cfg(gpu_host)]
     pub fn detach_surface(&mut self, generation: u64) -> Result<()> {
         if generation == self.generation {
             self.renderer = None;
@@ -825,8 +876,8 @@ impl HostRuntime {
         let point = if self.cpu.is_some() {
             let [w, h] = self.logical_size();
             ((0.0..=w as f32).contains(&x) && (0.0..=h as f32).contains(&y)).then_some((x, y))
-        } else if let Some(renderer) = self.renderer.as_ref() {
-            renderer.surface_to_game_point(x, y)
+        } else if self.has_renderer() {
+            self.surface_game_point(x, y)
         } else {
             return Ok(());
         };
@@ -1053,88 +1104,89 @@ impl HostRuntime {
         if std::mem::take(&mut self.runtime.api.pending_window_close_request) {
             self.request_close()?;
         }
-        let Some(renderer) = self.renderer.as_mut() else {
-            if let Some(cpu) = self.cpu.as_mut() {
-                let (composition, changed) = cpu.frame_with_change(&mut self.runtime.api);
-                if let Some(error) = snapshot::take_raster_error() {
-                    return Err(EthornellError::Other(error));
-                }
-                if snapshot::take_missing_glyphs() && self.runtime.options.fail_on_stub {
-                    return Err(EthornellError::Other("font lacks CPU frame glyphs".into()));
-                }
-                if changed {
-                    self.runtime.api.presentation_state = self.runtime.api.clock_base_ms
-                        .wrapping_add(self.runtime.api.engine_time_ms as u32) as i32;
-                    let image = &composition.framebuffer;
-                    self.frame = Some(HostFrame {
-                        sequence: self.engine_frames,
-                        width: image.width,
-                        height: image.height,
-                        rgba: Arc::from(image.rgba.as_slice()),
-                    });
-                }
+        #[cfg(gpu_host)]
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.check_gpu()?;
+            renderer.set_virtual_size(
+                self.runtime.api.screen_width.max(1) as f32,
+                self.runtime.api.screen_height.max(1) as f32,
+            );
+            #[cfg(target_os = "vita")]
+            let compose_start = Instant::now();
+            self.runtime.api.performance_profile.begin();
+            let commands = frame_presenter::prepare_frame(
+                renderer, &mut self.runtime.api, &mut self.textures, &mut self.presenter,
+            )?;
+            let changed = commands.is_some();
+            if let Some(commands) = commands {
+                renderer.submit(&commands);
             }
+            self.runtime.api.performance_profile.end(changed);
+            #[cfg(target_os = "vita")]
+            let render_start = Instant::now();
+            // Console backends also own the hardware cursor and buffer swap.
+            #[cfg(console_backend)]
+            renderer.render(self.hidpi_text)?;
+            #[cfg(not(console_backend))]
+            if !renderer.external_target() && renderer.needs_present() && renderer.render_frame(self.hidpi_text)? {
+                self.runtime.api.draw_result.account_for_present_wait(renderer.present_wait());
+            }
+            #[cfg(target_os = "vita")]
+            if update_start.elapsed() >= Duration::from_millis(80)
+                && (self.last_slow_frame_log == 0
+                    || now.saturating_sub(self.last_slow_frame_log) >= 1_000_000_000)
+            {
+                self.last_slow_frame_log = now;
+                let last = self.runtime.last_report.as_ref();
+                let img_kb = self
+                    .runtime
+                    .api
+                    .graph_images
+                    .values()
+                    .map(|i| i.rgba.len())
+                    .sum::<usize>()
+                    / 1024;
+                self.runtime.api.host.log_diagnostic(format!(
+                    "slow_step frame={} update_ms={} compose_ms={} render_ms={} steps={} passes={} img_kb={} lazy={} program={:?} pc={:?}",
+                    self.engine_frames,
+                    compose_start.duration_since(update_start).as_millis(),
+                    render_start.duration_since(compose_start).as_millis(),
+                    render_start.elapsed().as_millis(),
+                    report.total_steps,
+                    report.scheduler_passes,
+                    img_kb,
+                    self.runtime.api.lazy_graph_images.len(),
+                    last.map(|report| report.program.as_str()),
+                    last.map(|report| report.pc),
+                ));
+            }
+            self.runtime.api.presentation_state =
+                self.runtime
+                    .api
+                    .clock_base_ms
+                    .wrapping_add(self.runtime.api.engine_time_ms as u32) as i32;
             return self.sync_audio();
-        };
-        renderer.check_gpu()?;
-        renderer.set_virtual_size(
-            self.runtime.api.screen_width.max(1) as f32,
-            self.runtime.api.screen_height.max(1) as f32,
-        );
-        #[cfg(target_os = "vita")]
-        let compose_start = Instant::now();
-        self.runtime.api.performance_profile.begin();
-        let commands = frame_presenter::prepare_frame(
-            renderer, &mut self.runtime.api, &mut self.textures, &mut self.presenter,
-        )?;
-        let changed = commands.is_some();
-        if let Some(commands) = commands {
-            renderer.submit(&commands);
         }
-        self.runtime.api.performance_profile.end(changed);
-        #[cfg(target_os = "vita")]
-        let render_start = Instant::now();
-        // Console backends also own the hardware cursor and buffer swap.
-        #[cfg(console_backend)]
-        renderer.render(self.hidpi_text)?;
-        #[cfg(not(console_backend))]
-        if !renderer.external_target() && renderer.needs_present() && renderer.render_frame(self.hidpi_text)? {
-            self.runtime.api.draw_result.account_for_present_wait(renderer.present_wait());
+        if let Some(cpu) = self.cpu.as_mut() {
+            let (composition, changed) = cpu.frame_with_change(&mut self.runtime.api);
+            if let Some(error) = snapshot::take_raster_error() {
+                return Err(EthornellError::Other(error));
+            }
+            if snapshot::take_missing_glyphs() && self.runtime.options.fail_on_stub {
+                return Err(EthornellError::Other("font lacks CPU frame glyphs".into()));
+            }
+            if changed {
+                self.runtime.api.presentation_state = self.runtime.api.clock_base_ms
+                    .wrapping_add(self.runtime.api.engine_time_ms as u32) as i32;
+                let image = &composition.framebuffer;
+                self.frame = Some(HostFrame {
+                    sequence: self.engine_frames,
+                    width: image.width,
+                    height: image.height,
+                    rgba: Arc::from(image.rgba.as_slice()),
+                });
+            }
         }
-        #[cfg(target_os = "vita")]
-        if update_start.elapsed() >= Duration::from_millis(80)
-            && (self.last_slow_frame_log == 0
-                || now.saturating_sub(self.last_slow_frame_log) >= 1_000_000_000)
-        {
-            self.last_slow_frame_log = now;
-            let last = self.runtime.last_report.as_ref();
-            let img_kb = self
-                .runtime
-                .api
-                .graph_images
-                .values()
-                .map(|i| i.rgba.len())
-                .sum::<usize>()
-                / 1024;
-            self.runtime.api.host.log_diagnostic(format!(
-                "slow_step frame={} update_ms={} compose_ms={} render_ms={} steps={} passes={} img_kb={} lazy={} program={:?} pc={:?}",
-                self.engine_frames,
-                compose_start.duration_since(update_start).as_millis(),
-                render_start.duration_since(compose_start).as_millis(),
-                render_start.elapsed().as_millis(),
-                report.total_steps,
-                report.scheduler_passes,
-                img_kb,
-                self.runtime.api.lazy_graph_images.len(),
-                last.map(|report| report.program.as_str()),
-                last.map(|report| report.pc),
-            ));
-        }
-        self.runtime.api.presentation_state =
-            self.runtime
-                .api
-                .clock_base_ms
-                .wrapping_add(self.runtime.api.engine_time_ms as u32) as i32;
         self.sync_audio()
     }
     fn close(&mut self) {

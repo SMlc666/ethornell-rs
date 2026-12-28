@@ -1,9 +1,14 @@
-use crate::render::{FontFallback, FontProvider, TextureId};
-use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
-use crate::core::{EthornellError, Result};
-use crate::image::DecodedImage;
+use crate::render::{FontProvider, TextureId};
+use ab_glyph::FontArc;
+use crate::core::Result;
+#[cfg(any(gpu_host, test))]
+use crate::{core::EthornellError, image::DecodedImage, render::FontFallback};
+#[cfg(any(gpu_host, test))]
+use ab_glyph::{Font, PxScale, ScaleFont};
+#[cfg(any(gpu_host, test))]
 use std::collections::HashMap;
 
+#[cfg(any(gpu_host, test))]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct GlyphCacheKey {
     font_ptr: usize,
@@ -14,6 +19,7 @@ struct GlyphCacheKey {
     sub_y: u8,
 }
 
+#[cfg(any(gpu_host, test))]
 struct CachedGlyph {
     min_x: i32,
     min_y: i32,
@@ -25,11 +31,13 @@ struct CachedGlyph {
 /// Bounded per-renderer cache of rasterized glyph coverage bitmaps so
 /// character-by-character dialogue reveal and multi-slot UI menus do not
 /// re-evaluate vector glyph outlines for already-seen characters every frame.
+#[cfg(any(gpu_host, test))]
 #[derive(Default)]
 pub(crate) struct GlyphBitmapCache {
     entries: HashMap<GlyphCacheKey, CachedGlyph>,
 }
 
+#[cfg(any(gpu_host, test))]
 impl GlyphBitmapCache {
     const MAX_ENTRIES: usize = 2048;
 
@@ -110,6 +118,7 @@ pub struct TextGlow {
     pub concentration: u32,
 }
 
+#[cfg(any(gpu_host, test))]
 impl TextGlow {
     pub(crate) fn at_raster_scale(mut self, scale: f32) -> Self {
         if scale != 1.0 {
@@ -120,6 +129,7 @@ impl TextGlow {
     }
 }
 
+#[cfg(any(gpu_host, test))]
 pub(crate) fn text_raster_scale(hidpi_text: bool, scale_x: f32, scale_y: f32) -> f32 {
     if hidpi_text {
         // Round up to eighths to reuse rasterizations while resizing. Bound
@@ -201,6 +211,7 @@ pub enum PresentationScale {
     Center,
 }
 
+#[cfg(any(gpu_host, test))]
 pub(crate) fn presentation_viewport(
     mode: PresentationScale,
     surface_width: f32,
@@ -229,6 +240,7 @@ pub(crate) fn presentation_viewport(
     }
 }
 
+#[cfg(any(gpu_host, test))]
 pub(crate) fn viewport_to_virtual_point(
     x: f32,
     y: f32,
@@ -269,6 +281,7 @@ pub(crate) fn game_clip_to_scissor(
     )
 }
 
+#[cfg(any(gpu_host, test))]
 pub(crate) fn game_clip_to_scissor_in(
     clip: [f32; 4],
     (scale_x, scale_y, offset_x, offset_y): (f32, f32, f32, f32),
@@ -303,6 +316,7 @@ pub(crate) fn game_clip_to_scissor_in(
     (x1 > x0 && y1 > y0).then_some((x0, y0, x1 - x0, y1 - y0))
 }
 
+#[cfg(any(gpu_host, test))]
 pub(crate) fn viewport_transform(
     surface_width: f32,
     surface_height: f32,
@@ -381,6 +395,7 @@ pub(crate) fn rasterize_text(
     rasterize_text_with_cache(font, fallback, text, px_height, line_pitch, color, styles, None)
 }
 
+#[cfg(any(gpu_host, test))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rasterize_text_with_cache(
     font: &FontArc,
@@ -589,6 +604,7 @@ pub(crate) fn rasterize_text_with_cache(
 /// the target's per-glyph records, the halo at (x, y) sums the text's
 /// coverage over x - 2 * radius_x ..= x and y - 2 * radius_y ..= y, and the
 /// text lands at (radius_x, radius_y).
+#[cfg(any(gpu_host, test))]
 pub(crate) fn apply_text_glow(text: &DecodedImage, glow: TextGlow) -> DecodedImage {
     let (text_width, text_height) = (text.width as usize, text.height as usize);
     let (rx, ry) = (glow.radius_x as usize, glow.radius_y as usize);
@@ -663,6 +679,7 @@ pub(crate) fn apply_text_glow(text: &DecodedImage, glow: TextGlow) -> DecodedIma
     }
 }
 
+#[cfg(any(gpu_host, test))]
 fn text_style_at(styles: &[TextStyleSpan], char_index: usize) -> Option<TextStyleSpan> {
     styles
         .iter()
@@ -670,6 +687,7 @@ fn text_style_at(styles: &[TextStyleSpan], char_index: usize) -> Option<TextStyl
         .find(|style| style.start_char <= char_index && char_index < style.end_char)
 }
 
+#[cfg(any(gpu_host, test))]
 fn measure_line(font: &FontArc, fallback: &FontFallback, text: &str, px_height: f32) -> u32 {
     text.chars()
         .map(|ch| fallback.resolve(font, ch).advance(px_height))
@@ -755,6 +773,7 @@ pub(crate) const SYSTEM_CJK_FONT_CANDIDATES: &[&str] = &[
     "C:/Windows/Fonts/msyh.ttc",
 ];
 
+#[cfg(any(gpu_host, test))]
 pub(crate) fn validate_rgba(image: &DecodedImage) -> Result<()> {
     if image.width == 0 || image.height == 0 {
         return Err(EthornellError::Parse("zero-sized texture".into()));

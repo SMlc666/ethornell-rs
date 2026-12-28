@@ -3,17 +3,18 @@
 //! BGI virtual machine and resource codecs for standalone and embedded hosts.
 //!
 //! The default build exposes the VM, script formats, archives and image codecs.
-//! Enable `embedded` for host-driven sessions, rendering and PCM output.
-//! The `runtime` feature also enables device audio and Flash.
+//! Enable `embedded-core` for host-driven CPU sessions, storage and PCM output.
+//! `embedded` also enables the wgpu presentation backend. `runtime` adds
+//! device audio and Flash.
 
-#[cfg(feature = "embedded")]
+#[cfg(feature = "embedded-core")]
 pub mod audio;
-#[cfg(feature = "embedded")]
+#[cfg(feature = "embedded-core")]
 pub mod render;
-#[cfg(feature = "embedded")]
+#[cfg(feature = "embedded-core")]
 pub mod runtime;
 
-#[cfg(feature = "embedded")]
+#[cfg(feature = "embedded-core")]
 pub use runtime::{HostConfig, HostEvent, HostFrame, HostRuntime};
 
 /// Recognize the untagged bootstrap or a supported publisher language variant.
