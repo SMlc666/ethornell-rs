@@ -10,6 +10,7 @@ use crate::core::{
 use crate::image::{DecodedImage, write_rgba_png};
 use crate::render::{FontFallback, FontProvider, ResolvedGlyph, ZERO_WIDTH_SPACE};
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
 
 thread_local! {
     static SESSION_FONT: std::cell::RefCell<Option<FontArc>> = const { std::cell::RefCell::new(None) };
@@ -261,9 +262,29 @@ const SNAPSHOT_HEIGHT: u32 = 720;
 
 #[derive(Clone)]
 pub(crate) struct RuntimeFrameComposition {
-    pub(crate) framebuffer: DecodedImage,
+    framebuffer: Arc<DecodedImage>,
     pub(crate) render_tree_nodes: usize,
-    pub(crate) framebuffer_hash: u64,
+    framebuffer_hash: OnceLock<u64>,
+}
+
+impl RuntimeFrameComposition {
+    pub(crate) fn new(framebuffer: DecodedImage, render_tree_nodes: usize) -> Self {
+        Self {
+            framebuffer: Arc::new(framebuffer),
+            render_tree_nodes,
+            framebuffer_hash: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn framebuffer(&self) -> &Arc<DecodedImage> {
+        &self.framebuffer
+    }
+
+    /// Headless traces request a stable digest when they actually log it.
+    /// Normal host presentation shares immutable pixels without hashing them.
+    pub(crate) fn framebuffer_hash(&self) -> u64 {
+        *self.framebuffer_hash.get_or_init(|| stable_framebuffer_hash(&self.framebuffer))
+    }
 }
 
 pub(crate) fn write_runtime_snapshot(api: &RuntimeTraceApi, path: &Path) -> Result<()> {
@@ -377,12 +398,7 @@ pub(crate) fn compose_runtime_frame_with_diagnostics(
             rasterize_bitmap_text(&mut framebuffer,&text,x as i32,y as i32,size,0.,100.,[0.95,0.95,0.95,1.]);
         }
     }
-    let framebuffer_hash = stable_framebuffer_hash(&framebuffer);
-    RuntimeFrameComposition {
-        framebuffer,
-        render_tree_nodes,
-        framebuffer_hash,
-    }
+    RuntimeFrameComposition::new(framebuffer, render_tree_nodes)
 }
 
 pub(crate) fn stable_framebuffer_hash(framebuffer: &DecodedImage) -> u64 {
@@ -3352,6 +3368,26 @@ mod native_compositor_tests {
             }),
         );
         assert_eq!(destination.rgba, [0, 0, 0, 255, 255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn composition_owns_original_allocation_and_hashes_only_on_demand() {
+        let image = DecodedImage {
+            width: 1280,
+            height: 720,
+            rgba: [17, 31, 63, 255].repeat(1280 * 720),
+        };
+        let pixels = image.rgba.as_ptr();
+        let expected = stable_framebuffer_hash(&image);
+        let frame = super::RuntimeFrameComposition::new(image, 0);
+        assert_eq!(frame.framebuffer().rgba.as_ptr(), pixels);
+        assert!(frame.framebuffer_hash.get().is_none());
+        let retained = frame.clone();
+        assert_eq!(retained.framebuffer().rgba.as_ptr(), pixels);
+        assert!(retained.framebuffer_hash.get().is_none());
+        assert_eq!(frame.framebuffer_hash(), expected);
+        assert_eq!(frame.framebuffer_hash.get(), Some(&expected));
+        assert_eq!(frame.framebuffer_hash(), expected);
     }
 
     #[test]

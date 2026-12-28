@@ -78,7 +78,15 @@ the resource provider read-only.
 ## Present a frame
 
 The default CPU path returns the latest changed RGBA frame from
-`take_frame()`. Keep the previous image when it returns `None`.
+`take_frame_lease()`. Keep the previous lease when it returns `None`.
+The lease owns a shared immutable compositor allocation: `width()`,
+`height()` and `rgba()` expose tightly packed RGBA8 rows without copying
+the CPU frame or tying its lifetime to the next VM step. Cloning the lease
+is cheap. A lease remains valid after further updates or session teardown.
+Upload while the lease is alive, then release it when the consumer is done.
+The historical `take_frame()` API remains compatible for existing hosts
+expecting `Arc<[u8]>`; that representation incurs a full pixel copy only
+when explicitly requested.
 
 With `embedded` (or `gpu-wgpu`) and wgpu 30.0.1, call
 `attach_graphics(&device, &queue, format, width, height)`. After stepping,

@@ -76,7 +76,7 @@ mod host_dialog;
 mod host_installer;
 mod wave_master_installer;
 pub mod host_runtime;
-pub use host_runtime::{HostConfig, HostEvent, HostFrame, HostRuntime};
+pub use host_runtime::{HostConfig, HostEvent, HostFrame, HostFrameLease, HostRuntime};
 mod input_state;
 pub mod launcher_settings;
 #[cfg(all(target_os = "macos", feature = "desktop"))]
@@ -11544,7 +11544,7 @@ fn native_bitmap_clear_color(color: i32) -> [u8; 4] {
 
 #[cfg(test)]
 mod directshow_movie_tests {
-    use super::{DecodedImage, MovieBytes, RuntimeTraceApi, graph_effect, snapshot};
+    use super::{DecodedImage, HostFrameLease, MovieBytes, RuntimeTraceApi, graph_effect, snapshot};
 
     /// A minimal MPEG-1 program stream: one video packet (a sequence header).
     fn tiny_movie() -> Vec<u8> {
@@ -11642,7 +11642,7 @@ mod directshow_movie_tests {
             height: 3,
             rgba: [rgb[0], rgb[1], rgb[2], 255].repeat(12),
         };
-        let pixel = |f: &snapshot::RuntimeFrameComposition| f.framebuffer.rgba[..3].to_vec();
+        let pixel = |f: &snapshot::RuntimeFrameComposition| f.framebuffer().rgba[..3].to_vec();
         api.store_runtime_bitmap(10, solid([0, 0, 200]), 2);
         let mut create = NativeCallFrame::new(
             NativeOpcode {
@@ -11657,8 +11657,22 @@ mod directshow_movie_tests {
         api.graph90_replace_sprite_primary(sprite, 10).unwrap();
         api.set_graph_object_draw_enabled(sprite, true);
         let mut presenter = CpuPresenter::default();
-        assert_eq!(pixel(presenter.frame(&mut api)), [0, 0, 200]);
+        let blue = presenter.frame(&mut api);
+        assert_eq!(pixel(blue), [0, 0, 200]);
+        let scene_lease = HostFrameLease::new(1, blue.framebuffer().clone());
+        assert_eq!(scene_lease.rgba().as_ptr(), blue.framebuffer().rgba.as_ptr());
         api.graph_scheduler_enabled = false;
+        let force = |api: &mut RuntimeTraceApi, mode| {
+            GraphApi::call_graph(
+                api,
+                &mut NativeCallFrame::new(NativeOpcode { group: 0x91, id: 0 }, vec![Value::Int(mode)]),
+            ).unwrap();
+        };
+        force(&mut api, 1);
+        let (forced, changed) = presenter.frame_with_change(&mut api);
+        assert!(changed, "forced submission must still be published");
+        assert_eq!(forced.framebuffer().rgba.as_ptr(), scene_lease.rgba().as_ptr());
+        force(&mut api, 0);
         let deadline = api.graph_next_present_ms;
         api.replace_graph_bitmap_pixels(10, solid([0, 200, 0]));
 
@@ -11694,12 +11708,16 @@ mod directshow_movie_tests {
             bitmap: handle,
             image: solid([200, 0, 0]),
         });
-        assert_eq!(pixel(presenter.frame(&mut api)), [200, 0, 0]);
+        let red = presenter.frame(&mut api);
+        assert_eq!(pixel(red), [200, 0, 0]);
+        let movie_lease = HostFrameLease::new(2, red.framebuffer().clone());
+        assert_eq!(movie_lease.rgba().as_ptr(), red.framebuffer().rgba.as_ptr());
+        assert_ne!(movie_lease.rgba().as_ptr(), scene_lease.rgba().as_ptr());
         assert_eq!(&api.graph_bitmap_image(10).unwrap().rgba[..3], &[0, 200, 0]);
-        let retained = presenter.frame(&mut api).framebuffer.rgba.as_ptr();
+        let retained = presenter.frame(&mut api).framebuffer().rgba.as_ptr();
         api.engine_time_ms += 16;
         assert_eq!(
-            presenter.frame(&mut api).framebuffer.rgba.as_ptr(),
+            presenter.frame(&mut api).framebuffer().rgba.as_ptr(),
             retained,
             "no duplicate composition without a new sample"
         );
@@ -11709,11 +11727,14 @@ mod directshow_movie_tests {
             bitmap: handle,
             image: solid([200, 100, 0]),
         });
-        assert_eq!(pixel(presenter.frame(&mut api)), [200, 100, 0]);
+        let yellow = presenter.frame(&mut api);
+        assert_eq!(pixel(yellow), [200, 100, 0]);
+        assert_ne!(yellow.framebuffer().rgba.as_ptr(), movie_lease.rgba().as_ptr());
+        assert_eq!(&movie_lease.rgba()[..3], &[200, 0, 0]);
         api.global_movie_size = (2, 3);
         let frame = presenter.frame(&mut api);
         assert_eq!(
-            &frame.framebuffer.rgba[12..15],
+            &frame.framebuffer().rgba[12..15],
             &[0, 0, 0],
             "geometry changes repaint without a new sample"
         );
@@ -11724,11 +11745,13 @@ mod directshow_movie_tests {
             0,
             "closing a global movie leaves bitmap video running"
         );
+        let restored = presenter.frame(&mut api);
         assert_eq!(
-            pixel(presenter.frame(&mut api)),
+            pixel(restored),
             [0, 0, 200],
             "restore the submitted scene, not unpresented green pixels"
         );
+        assert_eq!(restored.framebuffer().rgba.as_ptr(), scene_lease.rgba().as_ptr());
 
         // A bitmap movie still follows the script's scene gate and keeps its
         // existing binding generation, unlike a global video sample.
@@ -11741,7 +11764,14 @@ mod directshow_movie_tests {
         assert_eq!(pixel(presenter.frame(&mut api)), [0, 0, 200]);
         api.graph_scheduler_enabled = true;
         api.engine_time_ms += 1000;
-        assert_eq!(pixel(presenter.frame(&mut api)), [200, 200, 0]);
+        let latest = presenter.frame(&mut api);
+        assert_eq!(pixel(latest), [200, 200, 0]);
+        assert_ne!(latest.framebuffer().rgba.as_ptr(), scene_lease.rgba().as_ptr());
+        assert_eq!(&scene_lease.rgba()[..3], &[0, 0, 200]);
+        assert_eq!(&movie_lease.rgba()[..3], &[200, 0, 0]);
+        drop(presenter);
+        assert_eq!(&scene_lease.rgba()[..3], &[0, 0, 200]);
+        assert_eq!(&movie_lease.rgba()[..3], &[200, 0, 0]);
     }
 }
 
@@ -34218,7 +34248,7 @@ fn run_headless(
                 let path = &path;
                 snapshot::write_composed_runtime_snapshot(
                     &runtime.api,
-                    &frame_composition.framebuffer,
+                    frame_composition.framebuffer(),
                     path,
                 )?;
                 frame_snapshot_written = true;
@@ -34250,7 +34280,7 @@ fn run_headless(
                     render_tree_nodes = frame_composition.render_tree_nodes,
                     framebuffer_hash = format_args!(
                         "{:016x}",
-                        frame_composition.framebuffer_hash
+                        frame_composition.framebuffer_hash()
                     ),
                     text_nodes = runtime.api.text_nodes.len(),
                     graph_images = runtime.api.graph_images.len(),
@@ -34320,7 +34350,7 @@ fn run_headless(
         && let (Some(path), Some(runtime)) = (snapshot_path, runtime.as_ref())
     {
         if let Some(output) = presenter.output() {
-            snapshot::write_composed_runtime_snapshot(&runtime.api, &output.framebuffer, &path)?;
+            snapshot::write_composed_runtime_snapshot(&runtime.api, output.framebuffer(), &path)?;
         } else {
             snapshot::write_runtime_snapshot(&runtime.api, &path)?;
         }
