@@ -317,7 +317,6 @@ impl GraphRuntimeDefaults {
         ))
     }
 
-    #[cfg(any(gpu_host, test))]
     pub(crate) fn shadow_for_height(&self, font_height: f32) -> Option<(i32, i32, f32)> {
         let (x_percent, y_percent, concentration) = self.shadow_parameters()?;
         let height = font_height.max(0.0).round() as i32;

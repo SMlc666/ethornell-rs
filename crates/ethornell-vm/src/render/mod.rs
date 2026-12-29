@@ -3,12 +3,12 @@ mod font;
 mod font_fallback;
 #[cfg(target_os = "ios")]
 mod ios_font;
-mod shared;
+pub(crate) mod shared;
 pub use font::FontProvider;
 pub use font_fallback::{FontFallback, ResolvedGlyph, ZERO_WIDTH_SPACE};
 pub(crate) use shared::SYSTEM_CJK_FONT_CANDIDATES;
 pub use shared::{
-    PresentationScale, RenderCommand, TextGlow, TextStyleSpan, TextureHandle, load_system_cjk_font,
+    HostPlanBlend, PresentationScale, RenderCommand, TextGlow, TextStyleSpan, TextureHandle, load_system_cjk_font,
     load_text_font,
 };
 pub type TextureId = u64;

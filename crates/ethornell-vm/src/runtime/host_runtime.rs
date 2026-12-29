@@ -311,6 +311,8 @@ const DEFAULT_BOOTSTRAP: &str = "system.arc:ipl._bp";
 pub struct HostRuntime {
     cpu: Option<presentation::CpuPresenter>,
     frame: Option<HostFrameLease>,
+    plan_presenter: Option<host_render_plan::PacketPresenter>,
+    render_plan: Option<HostRenderPlan>,
     pcm: Vec<[f32; 2]>,
     pcm_remainder: u64,
     runtime: RuntimeEngine,
@@ -318,12 +320,11 @@ pub struct HostRuntime {
     _writer_lock: Option<file_policy::WriterLock>,
     #[cfg(gpu_host)]
     renderer: Option<Renderer<'static>>,
-    #[cfg(gpu_host)]
     hidpi_text: bool,
     #[cfg(gpu_host)]
     textures: BTreeMap<String, CachedGraphTexture>,
     #[cfg(gpu_host)]
-    presenter: frame_presenter::GpuPresenter,
+    presenter: frame_presenter::FramePresenter,
     font: FontArc,
     font_fallback: FontFallback,
     audio: Option<AudioSystem>,
@@ -505,6 +506,8 @@ impl HostRuntime {
         Ok(Self {
             cpu: embedded.then(presentation::CpuPresenter::default),
             frame: None,
+            plan_presenter: None,
+            render_plan: None,
             pcm: Vec::new(),
             pcm_remainder: 0,
             runtime,
@@ -512,12 +515,11 @@ impl HostRuntime {
             _writer_lock: writer_lock,
             #[cfg(gpu_host)]
             renderer: None,
-            #[cfg(gpu_host)]
             hidpi_text: config.hidpi_text,
             #[cfg(gpu_host)]
             textures: BTreeMap::new(),
             #[cfg(gpu_host)]
-            presenter: frame_presenter::GpuPresenter::default(),
+            presenter: frame_presenter::FramePresenter::default(),
             font,
             font_fallback,
             audio,
@@ -549,6 +551,34 @@ impl HostRuntime {
     /// Prefer take_frame_lease for upload or presentation without a CPU copy.
     pub fn take_frame(&mut self) -> Option<HostFrame> {
         self.take_frame_lease().map(HostFrameLease::into_owned_frame)
+    }
+
+    /// Select the backend-neutral native draw plan instead of a complete CPU
+    /// framebuffer, before the first host step. The host owns actual rendering;
+    /// logical CPU bitmap/text generation, input, PCM and the VM remain native.
+    /// HiDPI and transitions between live presenter types require independent
+    /// host support and are not silently substituted.
+    pub fn enable_render_plan(&mut self, texture_sink: Box<dyn HostTextureSink>) -> Result<()> {
+        if self.cpu.is_none() || self.plan_presenter.is_some() || self.has_renderer()
+            || self.last_tick.is_some() || self.engine_frames != 0 || self.closed || self.hidpi_text
+            || texture_sink.stream_id() == 0 || texture_sink.cache_byte_limit() == 0
+        {
+            return Err(EthornellError::Other("render plan requires a fresh logical-resolution embedded session".into()));
+        }
+        self.cpu = None;
+        self.frame = None;
+        self.plan_presenter = Some(host_render_plan::PacketPresenter::new(texture_sink));
+        Ok(())
+    }
+
+    /// Return a newly submitted/forced native plan once, without rendering a
+    /// CPU frame. Retain the previous immutable packet when this returns None.
+    pub fn take_render_plan(&mut self) -> Option<HostRenderPlan> {
+        self.render_plan.take()
+    }
+
+    fn has_logical_presenter(&self) -> bool {
+        self.cpu.is_some() || self.plan_presenter.is_some()
     }
 
     /// Drain interleaved stereo pairs at 48 kHz after each embedded step.
@@ -625,7 +655,7 @@ impl HostRuntime {
         };
         let suspended = !output_ready
             || self.paused != 0
-            || (!self.has_renderer() && self.cpu.is_none())
+            || (!self.has_renderer() && !self.has_logical_presenter())
             || !self.runtime.api.host.pending.is_empty()
             || self.closed;
         if suspended != self.audio_suspended {
@@ -650,7 +680,7 @@ impl HostRuntime {
         h: u32,
         generation: u64,
     ) -> Result<()> {
-        if generation <= self.generation || ptr.is_null() || w == 0 || h == 0 {
+        if self.plan_presenter.is_some() || generation <= self.generation || ptr.is_null() || w == 0 || h == 0 {
             return Err(EthornellError::Other("invalid/stale surface".into()));
         }
         self.renderer = None;
@@ -697,6 +727,9 @@ impl HostRuntime {
         width: u32,
         height: u32,
     ) -> Result<()> {
+        if self.plan_presenter.is_some() {
+            return Err(EthornellError::Other("cannot attach a renderer to an external plan session".into()));
+        }
         let renderer = Renderer::offscreen(
             device, queue, format, width, height, self.font.clone(), self.font_fallback.clone(),
         )?;
@@ -729,7 +762,7 @@ impl HostRuntime {
         h: u32,
         generation: u64,
     ) -> Result<()> {
-        if generation <= self.generation || w == 0 || h == 0 {
+        if self.plan_presenter.is_some() || generation <= self.generation || w == 0 || h == 0 {
             return Err(EthornellError::Other("invalid/stale surface".into()));
         }
         self.renderer = None;
@@ -753,7 +786,7 @@ impl HostRuntime {
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.try_resize(w, h)?;
         }
-        if self.has_renderer() || self.cpu.is_some() {
+        if self.has_renderer() || self.has_logical_presenter() {
             self.runtime.api.window_surface_width = w.min(i32::MAX as u32) as i32;
             self.runtime.api.window_surface_height = h.min(i32::MAX as u32) as i32;
         }
@@ -844,7 +877,7 @@ impl HostRuntime {
         })?;
         self.generation = generation;
         self.frame = None;
-        self.presenter = frame_presenter::GpuPresenter::default();
+        self.presenter = frame_presenter::FramePresenter::default();
         Ok(())
     }
     #[cfg(gpu_host)]
@@ -918,7 +951,7 @@ impl HostRuntime {
         if self.closed || self.paused != 0 || !self.runtime.api.host.pending.is_empty() {
             return Ok(());
         }
-        let point = if self.cpu.is_some() {
+        let point = if self.has_logical_presenter() {
             let [w, h] = self.logical_size();
             ((0.0..=w as f32).contains(&x) && (0.0..=h as f32).contains(&y)).then_some((x, y))
         } else if self.has_renderer() {
@@ -1048,7 +1081,7 @@ impl HostRuntime {
         })
     }
     fn mix_elapsed(&mut self, delta_ns: u64) -> Result<()> {
-        if self.cpu.is_some() && let Some(audio) = self.audio.as_mut() {
+        if self.has_logical_presenter() && let Some(audio) = self.audio.as_mut() {
             // The BP clock has millisecond resolution. The mixer follows
             // the host clock directly, including sub-millisecond callbacks.
             let scaled = u128::from(delta_ns) * 48_000 + u128::from(self.pcm_remainder);
@@ -1211,6 +1244,17 @@ impl HostRuntime {
                     .clock_base_ms
                     .wrapping_add(self.runtime.api.engine_time_ms as u32) as i32;
             return self.sync_audio();
+        }
+        if let Some(presenter) = self.plan_presenter.as_mut() {
+            self.runtime.api.performance_profile.begin();
+            let packet = presenter.frame(&mut self.runtime.api, &self.font, &self.font_fallback, self.engine_frames)?;
+            let changed = packet.is_some();
+            self.runtime.api.performance_profile.end(changed);
+            if let Some(packet) = packet {
+                self.runtime.api.presentation_state = self.runtime.api.clock_base_ms
+                    .wrapping_add(self.runtime.api.engine_time_ms as u32) as i32;
+                self.render_plan = Some(packet);
+            }
         }
         if let Some(cpu) = self.cpu.as_mut() {
             let (composition, changed) = cpu.frame_with_change(&mut self.runtime.api);

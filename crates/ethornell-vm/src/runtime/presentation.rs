@@ -129,7 +129,6 @@ impl DrawResult {
 }
 
 impl FrameSchedule {
-    #[cfg(gpu_host)]
     pub(super) fn showing_movie(&self) -> bool {
         self.movie.is_some()
     }

@@ -15,7 +15,7 @@ pub mod render;
 pub mod runtime;
 
 #[cfg(feature = "embedded-core")]
-pub use runtime::{HostConfig, HostEvent, HostFrame, HostFrameLease, HostRuntime};
+pub use runtime::{HostConfig, HostEvent, HostFrame, HostFrameLease, HostPlanCommand, HostPlanTexture, HostRenderPlan, HostRuntime, HostTexturePixels, HostTextureSink};
 
 /// Recognize the untagged bootstrap or a supported publisher language variant.
 pub fn is_bootstrap_archive(name: &str) -> bool {

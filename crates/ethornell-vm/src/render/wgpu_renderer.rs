@@ -1,7 +1,7 @@
 #[cfg(test)]
 use ab_glyph::Font;
 use ab_glyph::FontArc;
-use crate::core::{EthornellError, NativeBlendPath, Result, classify_native_blend};
+use crate::core::{EthornellError, Result};
 use crate::image::DecodedImage;
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "desktop")]
@@ -111,36 +111,6 @@ struct TextureRecord {
     opaque: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct TextCacheKey {
-    text: String,
-    size_bits: u32,
-    line_height_bits: Option<u32>,
-    color_bits: [u32; 4],
-    styles: Vec<TextStyleSpan>,
-    glow: Option<TextGlow>,
-}
-
-impl TextCacheKey {
-    fn new(
-        text: &str,
-        size: f32,
-        line_height: Option<f32>,
-        color: [f32; 4],
-        styles: &[TextStyleSpan],
-        glow: Option<TextGlow>,
-    ) -> Self {
-        Self {
-            text: text.to_string(),
-            size_bits: size.to_bits(),
-            line_height_bits: line_height.map(f32::to_bits),
-            color_bits: color.map(f32::to_bits),
-            styles: styles.to_vec(),
-            glow,
-        }
-    }
-}
-
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Vertex {
@@ -191,16 +161,14 @@ enum NativePipelineKind {
 }
 
 fn native_pipeline_kind(blend_mode: i32, opacity: f32, texture_opaque: bool) -> NativePipelineKind {
-    match classify_native_blend(blend_mode) {
-        // CDspObj's default copy selector may bypass destination blending only
-        // when the source is provably opaque.  RGBA input remains source-over.
-        NativeBlendPath::DefaultCopy if opacity >= 0.999 && texture_opaque => {
-            NativePipelineKind::Replace
-        }
-        NativeBlendPath::Additive => NativePipelineKind::Additive,
-        NativeBlendPath::Subtractive => NativePipelineKind::Subtractive,
-        NativeBlendPath::ConstantInterpolation => NativePipelineKind::ConstantInterpolation,
-        NativeBlendPath::DefaultCopy | NativeBlendPath::Unrecovered(_) => NativePipelineKind::Alpha,
+    match native_plan_blend(blend_mode, opacity, texture_opaque) {
+        HostPlanBlend::Replace => NativePipelineKind::Replace,
+        HostPlanBlend::Additive => NativePipelineKind::Additive,
+        HostPlanBlend::Subtractive => NativePipelineKind::Subtractive,
+        HostPlanBlend::ConstantInterpolation => NativePipelineKind::ConstantInterpolation,
+        // Preserve standalone compatibility for unrecovered selectors. The
+        // independent host packet retains them as an explicit unsupported path.
+        HostPlanBlend::SourceOver | HostPlanBlend::Unrecovered(_) => NativePipelineKind::Alpha,
     }
 }
 

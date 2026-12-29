@@ -1,5 +1,4 @@
 use ab_glyph::{Font, FontArc, GlyphId, PxScale, ScaleFont};
-#[cfg(any(gpu_host, test, target_os = "ios"))]
 use crate::core::{EthornellError, Result};
 use std::{
     borrow::Cow,
@@ -7,7 +6,6 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-#[cfg(any(gpu_host, test))]
 use std::collections::BTreeSet;
 
 use crate::render::FontProvider;
@@ -172,7 +170,6 @@ impl FontFallback {
         }
     }
 
-    #[cfg(any(gpu_host, test))]
     pub(crate) fn require_coverage(&self, primary: &FontArc, text: &str) -> Result<()> {
         let Some(state) = &self.0 else {
             return FontProvider::require_coverage(primary, text);

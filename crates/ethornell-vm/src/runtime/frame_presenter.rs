@@ -7,8 +7,48 @@ const MAX_FRAME_TEXTURE_BYTES: usize = 256 * 1024 * 1024;
 const MAX_FRAME_TEXT_BYTES: usize = 8 * 1024 * 1024;
 const TEXTURE_CACHE_GRACE_FRAMES: u64 = 120;
 
+/// Texture realization is independent of native frame planning. A renderer
+/// may upload real device objects, or a host may retain immutable texture
+/// revisions for its own compositor. The native draw tree is compiled once.
+pub(crate) trait FrameTextureSink {
+    fn insert_rgba(&mut self, image: &DecodedImage) -> Result<TextureHandle>;
+    fn insert_opaque_rgba(&mut self, image: &DecodedImage) -> Result<TextureHandle>;
+    fn update_rgba(&mut self, handle: &TextureHandle, image: &DecodedImage) -> Result<TextureHandle>;
+    fn update_opaque_rgba(&mut self, handle: &TextureHandle, image: &DecodedImage) -> Result<TextureHandle>;
+    fn remove_texture(&mut self, id: crate::render::TextureId);
+    fn set_raster_wait(&mut self, enabled: bool);
+    fn invalidate_presentation(&mut self);
+    fn retained_invalidation(&self) -> bool;
+    fn retain_idle_textures(&self) -> bool;
+    fn requires_complete_resources(&self) -> bool;
+    fn cache_byte_limit(&self) -> usize;
+}
+
+#[cfg(gpu_host)]
+impl FrameTextureSink for Renderer<'_> {
+    fn insert_rgba(&mut self, image: &DecodedImage) -> Result<TextureHandle> { Renderer::insert_rgba(self, image) }
+    fn insert_opaque_rgba(&mut self, image: &DecodedImage) -> Result<TextureHandle> { Renderer::insert_opaque_rgba(self, image) }
+    fn update_rgba(&mut self, handle: &TextureHandle, image: &DecodedImage) -> Result<TextureHandle> { Renderer::update_rgba(self, handle, image) }
+    fn update_opaque_rgba(&mut self, handle: &TextureHandle, image: &DecodedImage) -> Result<TextureHandle> { Renderer::update_opaque_rgba(self, handle, image) }
+    fn remove_texture(&mut self, id: crate::render::TextureId) { Renderer::remove_texture(self, id); }
+    fn set_raster_wait(&mut self, enabled: bool) {
+        #[cfg(not(console_backend))]
+        Renderer::set_raster_wait(self, enabled);
+        #[cfg(console_backend)]
+        let _ = enabled;
+    }
+    fn invalidate_presentation(&mut self) {
+        #[cfg(not(console_backend))]
+        Renderer::invalidate_presentation(self);
+    }
+    fn retained_invalidation(&self) -> bool { !cfg!(console_backend) }
+    fn retain_idle_textures(&self) -> bool { !cfg!(console_backend) }
+    fn requires_complete_resources(&self) -> bool { false }
+    fn cache_byte_limit(&self) -> usize { MAX_FRAME_TEXTURE_BYTES }
+}
+
 #[derive(Default)]
-pub(crate) struct GpuPresenter {
+pub(crate) struct FramePresenter {
     schedule: presentation::FrameSchedule,
     scene: Vec<RenderCommand>,
     movie_texture: Option<(String, CachedGraphTexture)>,
@@ -22,12 +62,11 @@ fn clear_frame() -> Vec<RenderCommand> {
 /// Keep the last submitted scene while global DirectShow samples own the
 /// presentation surface. Bitmap-backed samples remain ordinary scene inputs.
 pub(crate) fn prepare_frame(
-    renderer: &mut Renderer<'_>,
+    renderer: &mut impl FrameTextureSink,
     api: &mut RuntimeTraceApi,
     textures: &mut BTreeMap<String, CachedGraphTexture>,
-    presenter: &mut GpuPresenter,
+    presenter: &mut FramePresenter,
 ) -> Result<Option<Vec<RenderCommand>>> {
-    #[cfg(not(console_backend))]
     if api.native_system.raster_wait == RasterWaitVariant::Reconfigure {
         renderer.set_raster_wait(api.native_system.raster_wait_enabled != 0);
     }
@@ -35,8 +74,7 @@ pub(crate) fn prepare_frame(
     if !plan.present {
         return Ok(None);
     }
-    #[cfg(not(console_backend))]
-    if !plan.movie_active && api.graph_force_present != 0 {
+    if renderer.retained_invalidation() && !plan.movie_active && api.graph_force_present != 0 {
         renderer.invalidate_presentation();
         if !plan.refresh_scene && !presenter.schedule.showing_movie() {
             return Ok(None);
@@ -125,7 +163,7 @@ fn validate_text(text: &str, size: f32) -> Result<()> {
 /// flattened display priority, bitmap alpha/blending, clipped text and ruby all
 /// originate in the same native display tree.
 fn prepare_scene_frame(
-    renderer: &mut Renderer<'_>,
+    renderer: &mut impl FrameTextureSink,
     api: &mut RuntimeTraceApi,
     textures: &mut BTreeMap<String, CachedGraphTexture>,
     frame_counter: u64,
@@ -195,13 +233,19 @@ fn prepare_scene_frame(
     for key in &used {
         if let Some(image) = image_for(key) {
             texture_bytes = texture_bytes.saturating_add(image_bytes(image)?);
+        } else if renderer.requires_complete_resources() {
+            return Err(EthornellError::Other("native frame draw resource is absent".into()));
         }
     }
     check_frame_budget(command_count, texture_bytes, text_bytes.saturating_mul(2))?;
+    let cache_byte_limit = renderer.cache_byte_limit().min(MAX_FRAME_TEXTURE_BYTES);
+    if texture_bytes > cache_byte_limit {
+        return Err(EthornellError::Other("host texture budget exceeded".into()));
+    }
     // Console backends have finite texture slots that can fill before the
     // byte budget is reached. Free unused slots before uploading this scene.
     // The desktop grace window avoids reuploading sprites that flicker.
-    let retain_idle_textures = !cfg!(console_backend);
+    let retain_idle_textures = renderer.retain_idle_textures();
     let obsolete = textures
         .iter()
         .filter(|(k, cached)| {
@@ -216,6 +260,25 @@ fn prepare_scene_frame(
     for key in obsolete {
         if let Some(cached) = textures.remove(&key) {
             renderer.remove_texture(cached.handle.id);
+        }
+    }
+    // External strict stores reserve before allocating. Preserve the
+    // standalone GPU's established cache/deferred reclamation timing.
+    let mut cached_bytes = texture_bytes.saturating_add(textures.iter()
+        .filter(|(key, _)| !used.contains(key.as_str())).map(|(_, c)| c.bytes)
+        .fold(0usize, usize::saturating_add));
+    if renderer.requires_complete_resources() && cached_bytes > cache_byte_limit {
+        let mut unused_lru = textures.iter()
+            .filter(|(key, _)| !used.contains(key.as_str()))
+            .map(|(key, c)| (c.last_used_frame, key.clone()))
+            .collect::<Vec<_>>();
+        unused_lru.sort_unstable_by_key(|(frame, _)| *frame);
+        for (_, key) in unused_lru {
+            if cached_bytes <= cache_byte_limit { break; }
+            if let Some(cached) = textures.remove(&key) {
+                cached_bytes = cached_bytes.saturating_sub(cached.bytes);
+                renderer.remove_texture(cached.handle.id);
+            }
         }
     }
     for key in &used {
@@ -251,20 +314,18 @@ fn prepare_scene_frame(
             }
         }
     }
-    let mut cached_bytes: usize = textures.values().map(|c| c.bytes).sum();
-    if cached_bytes > MAX_FRAME_TEXTURE_BYTES {
-        let mut unused_lru = textures
-            .iter()
-            .filter(|(k, _)| !used.contains(k.as_str()))
-            .map(|(k, c)| (c.last_used_frame, k.clone()))
+    // Existing standalone cache retirement after actual device uploads.
+    let mut actual_cached_bytes: usize = textures.values().map(|c| c.bytes).sum();
+    if actual_cached_bytes > cache_byte_limit {
+        let mut unused_lru = textures.iter()
+            .filter(|(key, _)| !used.contains(key.as_str()))
+            .map(|(key, c)| (c.last_used_frame, key.clone()))
             .collect::<Vec<_>>();
         unused_lru.sort_unstable_by_key(|(frame, _)| *frame);
         for (_, key) in unused_lru {
-            if cached_bytes <= MAX_FRAME_TEXTURE_BYTES {
-                break;
-            }
+            if actual_cached_bytes <= cache_byte_limit { break; }
             if let Some(cached) = textures.remove(&key) {
-                cached_bytes = cached_bytes.saturating_sub(cached.bytes);
+                actual_cached_bytes = actual_cached_bytes.saturating_sub(cached.bytes);
                 renderer.remove_texture(cached.handle.id);
             }
         }
