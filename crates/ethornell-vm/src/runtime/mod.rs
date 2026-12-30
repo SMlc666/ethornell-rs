@@ -78,7 +78,7 @@ mod wave_master_installer;
 pub mod host_runtime;
 mod host_render_plan;
 pub use host_render_plan::{HostPlanCommand, HostPlanTexture, HostRenderPlan, HostTexturePixels, HostTextureSink};
-pub use host_runtime::{HostConfig, HostEvent, HostFrame, HostFrameLease, HostRuntime};
+pub use host_runtime::{HostConfig, HostEvent, HostFrame, HostFrameLease, HostMessageKind, HostMessagePrompt, HostRuntime};
 mod input_state;
 pub mod launcher_settings;
 #[cfg(all(target_os = "macos", feature = "desktop"))]
@@ -25881,9 +25881,11 @@ impl crate::SysApi for RuntimeTraceApi {
         request: &crate::HostRequest,
     ) -> crate::VmResult<Option<u64>> {
         use crate::{HostRequest, Value, VmError};
-        let (text, outputs) = match request {
-            HostRequest::Confirmation { text, .. } => (text.clone(), 1),
-            HostRequest::Message { text } => (text.clone(), 0),
+        let (text, kind, default_first, caption) = match request {
+            HostRequest::Confirmation { text, default_yes } =>
+                (text.clone(), HostMessageKind::YesNo, *default_yes, String::new()),
+            HostRequest::Message { text } =>
+                (text.clone(), HostMessageKind::Acknowledge, true, String::new()),
             HostRequest::UserDialog(request) => {
                 if self.host.pending.len() >= 16 {
                     return Err(VmError::Runtime("host request queue limit".into()));
@@ -25927,18 +25929,17 @@ impl crate::SysApi for RuntimeTraceApi {
                     ));
                 }
                 if g == 0xB0 && matches!(id, 0x80..=0x82) {
-                    (
-                        args.iter()
-                            .find_map(|v| {
-                                if let Value::Str(s) = v {
-                                    Some(s.clone())
-                                } else {
-                                    None
-                                }
-                            })
-                            .unwrap_or_default(),
-                        if id == 0x80 { 0 } else { 1 },
-                    )
+                    let (text, kind, default_first) = match (id, args.as_slice()) {
+                        (0x80, [Value::Str(text)]) =>
+                            (text.clone(), HostMessageKind::Acknowledge, true),
+                        (0x81, [Value::Str(text), Value::Int(default_first)]) =>
+                            (text.clone(), HostMessageKind::YesNo, *default_first != 0),
+                        (0x82, [Value::Str(text), Value::Int(kind), Value::Int(default_first)]) =>
+                            (text.clone(), if *kind == 1 { HostMessageKind::OkCancel } else { HostMessageKind::YesNo },
+                             *default_first != 0),
+                        _ => return Err(VmError::Runtime("invalid native host message argument shape".into())),
+                    };
+                    (text, kind, default_first, self.native_user.message_box_caption())
                 } else if g == 0xB0 && matches!(id, 0x84..=0x8F) {
                     self.last_native_call = Some(*opcode);
                     return Err(VmError::Runtime(
@@ -25952,7 +25953,7 @@ impl crate::SysApi for RuntimeTraceApi {
         if self.host.pending.len() >= 16 {
             return Err(VmError::Runtime("host request queue limit".into()));
         }
-        Ok(Some(self.host.request(text, outputs)))
+        Ok(Some(self.host.request_message(text, HostMessagePrompt { kind, default_first, caption })))
     }
     fn game_id(&self) -> &str {
         &self.game_id
