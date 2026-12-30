@@ -21,6 +21,7 @@ pub(crate) trait FrameTextureSink {
     fn retained_invalidation(&self) -> bool;
     fn retain_idle_textures(&self) -> bool;
     fn requires_complete_resources(&self) -> bool;
+    fn supports_direct_rgbx_transition(&self) -> bool { false }
     fn cache_byte_limit(&self) -> usize;
 }
 
@@ -111,7 +112,7 @@ pub(crate) fn prepare_frame(
                 }
             }
             let (_, cached) = presenter.movie_texture.as_ref().expect("movie texture");
-            commands.push(texture_command(&item, &cached.handle, graph_render_z(item.z)));
+            commands.push(texture_command(&item, &cached.handle, graph_render_z(item.z), None));
         }
         commands
     } else {
@@ -224,11 +225,25 @@ fn prepare_scene_frame(
             items.push(item);
         }
     }
+    // The external renderer owns the direct two-source native operation.
+    // Bind each real bitmap allocation, not the CPU-combined cache. Standalone
+    // renderers that have not implemented it retain their prior behavior.
+    let direct = if renderer.supports_direct_rgbx_transition() {
+        items.iter().filter_map(|item| api.direct_rgbx_transition_sources(item)
+            .map(|sources| (item.key.clone(), sources))).collect::<BTreeMap<_,_>>()
+    } else { BTreeMap::new() };
+    for sources in direct.values() {
+        api.ensure_graph_image_materialized(&sources.primary_key);
+        api.ensure_graph_image_materialized(&sources.secondary_key);
+    }
     let image_for = |key: &str| planes.get(key).or_else(|| api.graph_images.get(key));
-    let used = items
-        .iter()
-        .map(|i| i.key.as_str())
-        .collect::<BTreeSet<_>>();
+    let mut used = BTreeSet::new();
+    for item in &items {
+        if let Some(sources)=direct.get(&item.key) {
+            used.insert(sources.primary_key.as_str());
+            used.insert(sources.secondary_key.as_str());
+        } else { used.insert(item.key.as_str()); }
+    }
     let mut texture_bytes = 0usize;
     for key in &used {
         if let Some(image) = image_for(key) {
@@ -330,7 +345,7 @@ fn prepare_scene_frame(
             }
         }
     }
-    compose_commands(api, items, textures, &masked_nodes)
+    compose_commands(api, items, textures, &masked_nodes, &direct)
 }
 
 fn compose_commands(
@@ -338,12 +353,28 @@ fn compose_commands(
     items: Vec<crate::runtime::graph::RuntimeGraphDrawItem>,
     textures: &BTreeMap<String, CachedGraphTexture>,
     masked_nodes: &BTreeSet<i32>,
+    direct: &BTreeMap<String, graph::DirectRgbxTransitionSources>,
 ) -> Result<Vec<RenderCommand>> {
     let mut commands = vec![RenderCommand::Clear {
         color: [0.0, 0.0, 0.0, 1.0],
     }];
     let mut flattened_z = i32::MIN;
     for item in items {
+        if let Some(sources)=direct.get(&item.key) {
+            let primary=&textures.get(&sources.primary_key).ok_or_else(||EthornellError::Other("native direct RGBX source absent".into()))?.handle;
+            let secondary=&textures.get(&sources.secondary_key).ok_or_else(||EthornellError::Other("native direct RGBX second source absent".into()))?.handle;
+            flattened_z=item.z.max(flattened_z);
+            let mut draw=texture_command(&item,primary,graph_render_z(flattened_z),None);
+            let RenderCommand::DrawTexture {src_x,src_y,src_width,src_height,native_rgbx_transition,linear_sampling,..}=&mut draw else {unreachable!()};
+            let normalized=|region:RuntimeClipRect, texture:&TextureHandle| [region.x/texture.width as f32,region.y/texture.height as f32,
+                region.width/texture.width as f32,region.height/texture.height as f32];
+            [*src_x,*src_y,*src_width,*src_height]=normalized(sources.primary_rect,primary);
+            *native_rgbx_transition=Some(crate::render::shared::NativeRgbxTransition {secondary_texture:secondary.id,
+                secondary_src:normalized(sources.secondary_rect,secondary),mix:sources.mix,parameter:sources.parameter});
+            *linear_sampling=false;
+            commands.push(draw);
+            continue;
+        }
         let Some(cached) = textures.get(&item.key) else {
             continue;
         };
@@ -351,13 +382,13 @@ fn compose_commands(
         if item.key.starts_with(snapshot::MASKED_WINDOW_TEXT_PREFIX)
             || item.key.starts_with(snapshot::WINDOW_TEXT_BITMAP_PREFIX)
         {
-            commands.push(texture_command(&item, texture, text_render_z(item.z)));
+            commands.push(texture_command(&item, texture, text_render_z(item.z), None));
             continue;
         }
         // Preserve the recovered BackF exception for projected Sprite 5/6:
         // stable renderer z sorting must not undo native display-tree order.
         flattened_z = item.z.max(flattened_z);
-        commands.push(texture_command(&item, texture, graph_render_z(flattened_z)));
+        commands.push(texture_command(&item, texture, graph_render_z(flattened_z), api.legacy_rgb_alpha7_draw(&item)));
     }
     for node in api
         .text_nodes
@@ -551,6 +582,7 @@ fn texture_command(
     item: &crate::runtime::graph::RuntimeGraphDrawItem,
     texture: &TextureHandle,
     z: i32,
+    legacy_rgb_alpha7: Option<u16>,
 ) -> RenderCommand {
     RenderCommand::DrawTexture {
         texture: texture.id,
@@ -565,6 +597,8 @@ fn texture_command(
         opacity: item.opacity,
         ignore_source_alpha: item.ignore_source_alpha,
         blend_mode: item.blend_mode,
+        legacy_rgb_alpha7,
+        native_rgbx_transition: None,
         rotation_degrees: item.rotation_degrees,
         destination_quad: item.destination_quad,
         linear_sampling: item.linear_sampling,
@@ -678,7 +712,7 @@ mod tests {
             },
         )]);
         let nodes = plane.nodes.into_iter().collect();
-        let commands = compose_commands(&api, vec![plane.item], &textures, &nodes).unwrap();
+        let commands = compose_commands(&api, vec![plane.item], &textures, &nodes, &BTreeMap::new()).unwrap();
         let mut textures = 0;
         let mut highlights = 0;
         for command in commands {
@@ -711,7 +745,7 @@ mod tests {
             },
         )]);
         let commands =
-            compose_commands(&api(), vec![item(100), item(40), item(i32::MAX)], &textures, &BTreeSet::new()).unwrap();
+            compose_commands(&api(), vec![item(100), item(40), item(i32::MAX)], &textures, &BTreeSet::new(), &BTreeMap::new()).unwrap();
         let mut zs = Vec::new();
         for command in commands.into_iter().skip(1) {
             let RenderCommand::DrawTexture {
@@ -789,7 +823,7 @@ mod tests {
         api.surface_text_states.entry(window).or_default().font_size = 28;
         api.start_native_message("ab\ncd".into(), Some(window));
         api.reveal_text_on_input();
-        let commands = compose_commands(&api, Vec::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+        let commands = compose_commands(&api, Vec::new(), &BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new()).unwrap();
         let pitches = commands
             .iter()
             .filter_map(|command| match command {
@@ -838,7 +872,7 @@ mod tests {
         };
         let layout = api.formatted_text_layout(&node);
         api.text_nodes.insert(2, node.clone());
-        let commands = compose_commands(&api, Vec::new(), &BTreeMap::new(), &BTreeSet::new()).unwrap();
+        let commands = compose_commands(&api, Vec::new(), &BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new()).unwrap();
         assert_eq!(commands.len(), 5);
         let RenderCommand::DrawText {
             text,

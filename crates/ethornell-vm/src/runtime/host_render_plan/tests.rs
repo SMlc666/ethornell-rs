@@ -96,6 +96,8 @@ fn draws(texture: TextureId) -> Vec<RenderCommand> {
         opacity,
         ignore_source_alpha: opaque,
         blend_mode: mode,
+        legacy_rgb_alpha7: None,
+        native_rgbx_transition: None,
         rotation_degrees: angle,
         destination_quad: quad,
         linear_sampling: linear,
@@ -502,6 +504,7 @@ fn write_generated_oracle(
                 HostPlanBlend::Replace=>"replace", HostPlanBlend::SourceOver=>"source_over",
                 HostPlanBlend::Additive=>"additive",HostPlanBlend::Subtractive=>"subtractive",
                 HostPlanBlend::ConstantInterpolation=>"constant_interpolation",
+                HostPlanBlend::LegacyRgbAlpha7 | HostPlanBlend::LegacyRgbxTransition=>panic!("legacy RGBX oracle requires separate integer reference"),
                 HostPlanBlend::Unrecovered(_)=>panic!("test fixture must use recovered blends"),
             };
             let desc = state.textures[texture].0;

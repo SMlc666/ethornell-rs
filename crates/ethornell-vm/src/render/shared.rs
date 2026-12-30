@@ -172,6 +172,13 @@ pub enum HostPlanBlend {
     Additive,
     Subtractive,
     ConstantInterpolation,
+    /// Exact native format-1 or format-2 plain bitmap blit into the RGBX display. This
+    /// requires integer, destination-dependent 7-bit RGB arithmetic.
+    LegacyRgbAlpha7,
+    /// Exact direct native mode-1 two-ARGB-source interpolation into RGBX.
+    /// Premultiplication/truncation precede the destination blend; a rounded
+    /// intermediate RGBA texture is not equivalent.
+    LegacyRgbxTransition,
     Unrecovered(i32),
 }
 
@@ -185,6 +192,14 @@ pub(crate) fn native_plan_blend(selector: i32, opacity: f32, opaque: bool) -> Ho
         NativeBlendPath::ConstantInterpolation => HostPlanBlend::ConstantInterpolation,
         NativeBlendPath::Unrecovered(raw) => HostPlanBlend::Unrecovered(raw),
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NativeRgbxTransition {
+    pub secondary_texture: TextureId,
+    pub secondary_src: [f32; 4],
+    pub mix: u16,
+    pub parameter: u16,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -211,6 +226,12 @@ pub enum RenderCommand {
         /// Native CDspObj blend selector. Common recovered modes are routed
         /// to dedicated pipelines; unknown values retain ordinary alpha.
         blend_mode: i32,
+        /// The native graph producer proved the exact format-1/2 to RGBX plain
+        /// sprite path, with the authoritative native integer parameter;
+        /// never inferred from the selector number or rounded host opacity.
+        legacy_rgb_alpha7: Option<u16>,
+        /// Two actual immutable source textures for the native direct branch.
+        native_rgbx_transition: Option<NativeRgbxTransition>,
         rotation_degrees: f32,
         /// Optional affine destination footprint in virtual/game coordinates,
         /// ordered TL, BL, BR, TR. Native mode 5 supplies this directly from

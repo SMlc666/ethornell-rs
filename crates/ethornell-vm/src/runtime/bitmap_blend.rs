@@ -1469,6 +1469,53 @@ mod tests {
     }
 
     #[test]
+    fn rgbx_alpha_family_exact_integer_pair_tail_and_clipped_oracle() {
+        // Independent elementary integer arithmetic, matching the native RGBX
+        // presentation's RGB lanes. Bytes in the fourth X lane are not alpha.
+        let src = image(&[[15,220,5,1],[230,20,180,254],[17,240,3,255],
+            [250,0,70,254],[2,5,240,127],[200,10,40,0],[0,200,120,255]]);
+        let baseline = [198,36,99,255];
+        for format in [1,2] {
+            for mode in [0,1,0x20] {
+                for parameter in [0,1,229,255,256] {
+                    for x in [0,-2,2] {
+                        let mut actual=image(&[baseline;7]);
+                        let mut expected=actual.clone();
+                        assert!(blit_mode(&mut actual,1,&src,format,x,0,mode,parameter));
+                        let begin=x.max(0) as usize;
+                        let end=(x+7).min(7) as usize;
+                        let extent=end-begin;
+                        let coverage=if mode==0 {256} else {256-parameter};
+                        for col in 0..extent {
+                            let dst=(begin+col)*4;
+                            let source=(begin as i32+col as i32-x) as usize*4;
+                            let alpha=i32::from(src.rgba[source+3]);
+                            if coverage==0 {continue;}
+                            let pair=col^1;
+                            let copy=coverage==256 && (format==1 || (alpha>=254 && (pair>=extent
+                                || src.rgba[(begin as i32+pair as i32-x) as usize*4+3]>=254)));
+                            for c in 0..3 {
+                                let s=i32::from(src.rgba[source+c]);
+                                let d=i32::from(expected.rgba[dst+c]);
+                                let value=if copy {s} else if format==1 {
+                                    s+((d-s)*((256-coverage)/2)).div_euclid(128)
+                                } else {
+                                    d+((s-d)*((alpha/2)*coverage/256)).div_euclid(128)
+                                };
+                                expected.rgba[dst+c]=value as u8;
+                            }
+                        }
+                        for i in 0..7 {
+                            assert_eq!(actual.rgba[i*4..i*4+3],expected.rgba[i*4..i*4+3],
+                                "format={format} mode={mode} p={parameter} clip={x} pixel={i}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn rgb_over_rgb_interpolates_from_source_towards_destination() {
         let mut dst = image(&[[200, 0, 0, 0]]);
         let src = image(&[[0, 0, 100, 0]]);

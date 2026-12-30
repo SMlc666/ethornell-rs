@@ -8360,6 +8360,9 @@ impl RuntimeTraceApi {
             return false;
         };
         surface.resource_id = Some(surface_id);
+        // sub_42B2A0 retains the Window's own straight-alpha backing, not a
+        // public bitmap entry. The RGBA canvas has transparent padding.
+        surface.own_buffer_format = Some(2);
         trace_graph!(
             self,
             "surface #{surface_id} retained bitmap #{bitmap_id} as {}x{} backing",
@@ -8870,7 +8873,9 @@ impl RuntimeTraceApi {
     }
 
     fn update_transition_node_image(&mut self, node: i32) -> Option<String> {
-        let transition = *self.graph_transition_nodes.get(&node)?;
+        let state = self.graph_transition_nodes.get_mut(&node)?;
+        state.materialized_format = None;
+        let transition = *state;
         if let Some((pk, _)) = self
             .resource_image_region(transition.primary_resource)
             .map(|(k, r)| (k.to_string(), r))
@@ -8896,6 +8901,7 @@ impl RuntimeTraceApi {
             .filter(|format| {
                 self.bitmap_formats.get(&transition.secondary_resource) == Some(format)
             });
+        let mut exact_format = None;
         let image = {
             let primary = self.graph_bitmap_pixels(transition.primary_resource)?;
             let secondary = self.graph_bitmap_pixels(transition.secondary_resource)?;
@@ -8927,11 +8933,13 @@ impl RuntimeTraceApi {
                     transition.alpha_multiplier.clamp(0, 256),
                 )
             {
+                exact_format = Some(fmt);
                 out_image
             } else {
                 crossfade_decoded_images(&primary, &secondary, transition.alpha_multiplier)
             }
         };
+        self.graph_transition_nodes.get_mut(&node)?.materialized_format = exact_format;
         let width = image.width as f32;
         let height = image.height as f32;
         self.store_graph_image(key.clone(), image);
@@ -9145,6 +9153,7 @@ impl RuntimeTraceApi {
             alpha_parameter: alpha_parameter.clamp(0, 256),
             render_priority,
             blend_selector,
+            materialized_format: None,
         };
         self.graph_transition_nodes.insert(node, transition);
         let Some(key) = self.update_transition_node_image(node) else {
@@ -9412,6 +9421,111 @@ impl RuntimeTraceApi {
             .and_then(|properties| properties.format_resource)
             .and_then(|bitmap| self.bitmap_formats.get(&bitmap).copied())
             == Some(1)
+    }
+
+    /// The target's ordinary mode-0 Sprite and directly attached Window
+    /// own-buffer blit (sub_42B520) both invoke the bitmap blitter. Their
+    /// display destination is RGBX (format 1), not a format-2 bitmap requiring
+    /// normalized straight-alpha composition. Keep transforms, masks, child
+    /// surfaces, BackF and synthetic planes explicitly unrecovered.
+    /// Preserve the native raw integer transparency before presentation.
+    /// A composed host float that disagrees with the recovered native
+    /// parameter (for example an additional unproved layer factor) cannot
+    /// be reverse-rounded into a purported exact bitmap operation.
+    fn native_rgbx_parameter(&self,item: &RuntimeGraphDrawItem) -> Option<u16> {
+        let owner=item.owner_object?;
+        let own=self.graph_object_properties.get(&owner)?.transparency_parameter();
+        let parameter=if self.display_tree.kind(owner)==Some(NativeDisplayKind::Window) {
+            let (enabled,global)=self.graph_config.window_buffer;
+            if enabled==0 || !(0..=256).contains(&global) {return None;}
+            256-(((256-global as i32)*(256-own))>>8)
+        } else {own};
+        ((0..=256).contains(&parameter) && item.opacity*256.0==(256-parameter) as f32)
+            .then_some(parameter as u16)
+    }
+
+    fn legacy_rgb_alpha7_draw(&self, item: &RuntimeGraphDrawItem) -> Option<u16> {
+        if !self.is_legacy_rgbx_draw(item) {return None;}
+        self.native_rgbx_parameter(item)
+    }
+
+    fn is_legacy_rgbx_draw(&self, item: &RuntimeGraphDrawItem) -> bool {
+        if !matches!(item.blend_mode,0|1|0x20) || item.rotation_degrees != 0.0
+            || item.destination_quad.is_some() || item.width != item.src_width
+            || item.height != item.src_height || item.width <= 0.0 || item.height <= 0.0
+            || ![item.x, item.y, item.width, item.height, item.src_x, item.src_y]
+                .iter().all(|value| value.is_finite() && value.fract() == 0.0)
+            || item.clip.is_some_and(|c| ![c.x,c.y,c.width,c.height]
+                .iter().all(|v| v.is_finite() && v.fract() == 0.0))
+            || !(0.0..=1.0).contains(&item.opacity) || (item.opacity * 256.0).fract() != 0.0
+        { return false; }
+        let Some(owner) = item.owner_object else { return false; };
+        if self.display_tree.kind(owner) == Some(NativeDisplayKind::Window) {
+            // push_surface_draw_items retains the actual window buffer's
+            // resource, integer viewport crop, clip and quantized global *
+            // own opacity. Do not accidentally admit its text or controls.
+            return self.graph_surfaces.get(&owner).is_some_and(|surface| {
+                surface.display_attached && surface.parent_surface.is_none()
+                    && surface.resource_id.is_some_and(|bitmap| {
+                        let format = self.bitmap_formats.get(&bitmap).copied()
+                            .or_else(|| (bitmap == owner).then_some(surface.own_buffer_format).flatten());
+                        format == Some(if item.ignore_source_alpha { 1 } else { 2 })
+                            && self.resolve_resource_key(bitmap).is_some_and(|key| key == item.key)
+                    })
+            });
+        }
+        let Some(layer) = self.graph_layers.get(&owner) else { return false; };
+        if self.display_tree.kind(owner) != Some(NativeDisplayKind::Sprite)
+            || layer.target_surface.is_some() || layer.scale_x != 1.0 || layer.scale_y != 1.0
+            || self.native_sprite_masks.contains_key(&owner)
+            || self.aux_masked_sprites.contains_key(&owner)
+            || self.native_filters.contains_key(&owner)
+        { return false; }
+        let expected_format = if item.ignore_source_alpha {1} else {2};
+        match self.graph90_sprite_mode(owner) {
+            Some(0) => self.graph_object_properties.get(&owner).and_then(|p| p.format_resource)
+                .is_some_and(|bitmap| self.bitmap_formats.get(&bitmap)==Some(&expected_format)
+                    && self.resolve_resource_key(bitmap).is_some_and(|key|key==item.key)),
+            _ => false,
+        }
+    }
+
+    /// Sprite mode 1, raw 0/1/20, with no mask/filter calls the direct
+    /// two-ARGB-source RGBX kernel. Its premultiply/mix/over arithmetic is
+    /// *not* the same as a rounded private cache followed by a normal blit.
+    /// Other transition branches stay unrecovered, rather than reusing this.
+    fn direct_rgbx_transition_sources(&self, item: &RuntimeGraphDrawItem) -> Option<graph::DirectRgbxTransitionSources> {
+        let owner = item.owner_object?;
+        if self.display_tree.kind(owner)!=Some(NativeDisplayKind::Sprite)
+            || self.graph90_sprite_mode(owner)!=Some(1) || !matches!(item.blend_mode,0|1|0x20)
+            || item.ignore_source_alpha || item.rotation_degrees!=0.0 || item.destination_quad.is_some()
+            || item.width!=item.src_width || item.height!=item.src_height || item.width<=0.0 || item.height<=0.0
+            || ![item.x,item.y,item.width,item.height,item.src_x,item.src_y].iter().all(|v|v.is_finite()&&v.fract()==0.0)
+            || item.clip.is_some_and(|c| ![c.x,c.y,c.width,c.height].iter().all(|v|v.is_finite()&&v.fract()==0.0))
+            || !(0.0..=1.0).contains(&item.opacity) || (item.opacity*256.0).fract()!=0.0
+            || self.native_sprite_masks.contains_key(&owner) || self.aux_masked_sprites.contains_key(&owner)
+            || self.native_filters.contains_key(&owner) || self.native_sprite_filtered_draws.contains_key(&owner)
+            || self.linked_sprite_draws.contains_key(&owner)
+        { return None; }
+        let layer=self.graph_layers.get(&owner)?;
+        let properties=self.graph_object_properties.get(&owner)?;
+        if layer.target_surface.is_some() || layer.scale_x!=1.0 || layer.scale_y!=1.0
+            || item.key!=layer.key || properties.properties.range(0x1100..=0x110f)
+                .any(|(_, &(packed,_))| ((packed as u32>>8)&255)!=0)
+        { return None; }
+        let transition=self.graph_transition_nodes.get(&owner)?;
+        if transition.materialized_format!=Some(2) || !matches!(transition.blend_selector,-1..=3)
+            || !(0..=256).contains(&transition.alpha_multiplier)
+        { return None; }
+        let (primary_key,primary_rect)=self.resource_image_region(transition.primary_resource)?;
+        let (secondary_key,secondary_rect)=self.resource_image_region(transition.secondary_resource)?;
+        if self.bitmap_formats.get(&transition.primary_resource)!=Some(&2)
+            || self.bitmap_formats.get(&transition.secondary_resource)!=Some(&2)
+            || [primary_rect,secondary_rect].iter().any(|r| r.width!=item.width||r.height!=item.height
+                || ![r.x,r.y,r.width,r.height].iter().all(|v|v.is_finite()&&v.fract()==0.0))
+        { return None; }
+        Some(graph::DirectRgbxTransitionSources { primary_key:primary_key.to_owned(), primary_rect,
+            secondary_key:secondary_key.to_owned(), secondary_rect, mix:transition.alpha_multiplier as u16, parameter:self.native_rgbx_parameter(item)? })
     }
 
     fn graph_draw_items(&self) -> Vec<RuntimeGraphDrawItem> {
@@ -16543,6 +16657,10 @@ mod input_tests {
             .find(|item| item.owner_object == Some(sprite))
             .expect("mode-1 sprite must materialize as a draw item");
         assert!((item.opacity - 0.75).abs() < 0.0001);
+        let direct=api.direct_rgbx_transition_sources(&item).expect("real same-format unfiltered mode1 requires two native source leases");
+        assert_eq!(direct.mix,64);
+        assert_ne!(direct.primary_key,direct.secondary_key);
+        assert!(api.legacy_rgb_alpha7_draw(&item).is_none(),"rounded cache must not masquerade as exact direct blend");
 
         // sub_428380 selector 1 changes +0x240 only; the base CDspObj
         // transparency at +0xAC must remain untouched.
@@ -29389,6 +29507,7 @@ impl crate::GraphApi for RuntimeTraceApi {
             .insert(window, RuntimeGraphResource::whole(composite_key.clone()));
         if let Some(surface) = self.graph_surfaces.get_mut(&window) {
             surface.resource_id = Some(window);
+            surface.own_buffer_format = Some(2);
         }
 
         let mut drawn = 0_usize;
@@ -29933,6 +30052,7 @@ impl crate::GraphApi for RuntimeTraceApi {
                     self.graph_resources.remove(&window);
                     self.graph_surfaces.get_mut(&window).is_some_and(|surface| {
                         surface.resource_id = None;
+                        surface.own_buffer_format = None;
                         true
                     })
                 } else {
@@ -34394,6 +34514,8 @@ fn push_fit_texture_command(
         opacity: 1.0,
         ignore_source_alpha: false,
         blend_mode: 128,
+        legacy_rgb_alpha7: None,
+        native_rgbx_transition: None,
         rotation_degrees: 0.0,
         destination_quad: None,
         linear_sampling: true,

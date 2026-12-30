@@ -246,6 +246,16 @@ pub(crate) struct RuntimeGraphResource {
     pub(crate) capture_revision: Option<u64>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct DirectRgbxTransitionSources {
+    pub(crate) primary_key: String,
+    pub(crate) primary_rect: RuntimeClipRect,
+    pub(crate) secondary_key: String,
+    pub(crate) secondary_rect: RuntimeClipRect,
+    pub(crate) mix: u16,
+    pub(crate) parameter: u16,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RuntimeGraphTransitionNode {
     pub(crate) primary_resource: i32,
@@ -261,6 +271,9 @@ pub(crate) struct RuntimeGraphTransitionNode {
     pub(crate) render_priority: i32,
     /// Raw native blend selector supplied to the transition constructor.
     pub(crate) blend_selector: i32,
+    /// The recovered crossfade producer successfully materialized this exact
+    /// same-format source cache. A fallback or failed regeneration clears it.
+    pub(crate) materialized_format: Option<i32>,
 }
 
 impl RuntimeGraphResource {
@@ -365,6 +378,9 @@ pub(crate) struct RuntimeSurface {
     pub(crate) valid_right: i32,
     pub(crate) valid_bottom: i32,
     pub(crate) resource_id: Option<i32>,
+    /// The actual Window owns a private generated bitmap separate from the
+    /// public bitmap table. Record its known native format at the producer.
+    pub(crate) own_buffer_format: Option<i32>,
     /// CDspObjWindow+0x3C0/+0x3C4/+0x3C8. The target stores one of six
     /// permutations of the three window composition passes.
     pub(crate) composition_order: [i32; 3],
@@ -406,6 +422,7 @@ impl RuntimeSurface {
             valid_right: width.max(1.0).round() as i32 - 1,
             valid_bottom: height.max(1.0).round() as i32 - 1,
             resource_id: None,
+            own_buffer_format: None,
             composition_order: [0, 1, 2],
             blend_mode: 0,
             punch_items: false,

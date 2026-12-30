@@ -247,6 +247,7 @@ impl frame_presenter::FrameTextureSink for PlanSink<'_> {
     fn requires_complete_resources(&self) -> bool {
         true
     }
+    fn supports_direct_rgbx_transition(&self) -> bool { true }
     fn cache_byte_limit(&self) -> usize {
         self.textures.cache_byte_limit().min(MAX_TEXTURE_BYTES)
     }
@@ -392,14 +393,26 @@ impl PacketPresenter {
                     opacity,
                     ignore_source_alpha,
                     blend_mode,
+                    legacy_rgb_alpha7,
+                    native_rgbx_transition,
                     ..
                 } => {
                     let image = self
                         .sink
                         .texture_info(texture)
                         .ok_or_else(|| error("host render texture absent"))?;
-                    let blend =
-                        native_plan_blend(blend_mode, opacity, image.opaque || ignore_source_alpha);
+                    let blend = if let Some(transition)=native_rgbx_transition {
+                        if !matches!(blend_mode,0|1|0x20) || ignore_source_alpha || transition.mix>256 || transition.parameter>256
+                            || !transition.secondary_src.iter().all(|v|v.is_finite())
+                            || self.sink.texture_info(transition.secondary_texture).is_none()
+                        { return Err(error("invalid native direct RGBX transition source")); }
+                        used.insert(transition.secondary_texture);
+                        HostPlanBlend::LegacyRgbxTransition
+                    } else if legacy_rgb_alpha7.is_some() && matches!(blend_mode, 0 | 1 | 0x20) {
+                        HostPlanBlend::LegacyRgbAlpha7
+                    } else {
+                        native_plan_blend(blend_mode, opacity, image.opaque || ignore_source_alpha)
+                    };
                     used.insert(texture);
                     (cmd, Some(blend), false)
                 }
@@ -489,6 +502,8 @@ impl PacketPresenter {
                             opacity: 1.0,
                             ignore_source_alpha: false,
                             blend_mode: 1,
+                            legacy_rgb_alpha7: None,
+                            native_rgbx_transition: None,
                             rotation_degrees: 0.0,
                             destination_quad: None,
                             linear_sampling: true,
