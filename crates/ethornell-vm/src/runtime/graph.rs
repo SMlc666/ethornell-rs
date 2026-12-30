@@ -449,14 +449,18 @@ impl DirectBackfMaskSources {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct DirectRgbxTransitionSources {
+pub(crate) struct NativeMode1Sources {
     pub(crate) primary_key: String,
     pub(crate) primary_rect: RuntimeClipRect,
     pub(crate) secondary_key: String,
     pub(crate) secondary_rect: RuntimeClipRect,
     pub(crate) mix: u16,
     pub(crate) parameter: u16,
+    pub(crate) kind:NativeTransitionKind,
 }
+
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub(crate) enum NativeTransitionKind{DirectArgb,RgbCache,DirectNoop}
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RuntimeGraphTransitionNode {
@@ -476,6 +480,8 @@ pub(crate) struct RuntimeGraphTransitionNode {
     /// The recovered crossfade producer successfully materialized this exact
     /// same-format source cache. A fallback or failed regeneration clears it.
     pub(crate) materialized_format: Option<i32>,
+    /// Strict host source descriptor generations from the actual configure.
+    pub(crate) native_generations:Option<[u64;2]>,
 }
 
 impl RuntimeGraphResource {

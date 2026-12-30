@@ -176,6 +176,7 @@ fn prepare_scene_frame(
         0,
         0,
     )?;
+    api.refresh_native_transition_sources();
     api.materialize_active_draw_images();
     let mut items = api.graph_output_draw_items();
     if api.native_host_plan_enabled {
@@ -184,6 +185,16 @@ fn prepare_scene_frame(
                 && item.key!=native_background::BACK_INACTIVE_FILL_KEY&&api.direct_backn_source_format(item).is_none() {
                 return Err(EthornellError::UnsupportedFormat("unqualified native BackN display source".into()));
             }
+            if item.owner_object.is_some_and(|owner|api.graph90_sprite_mode(owner)==Some(1))&&api.native_mode1_sources(item).is_none(){
+                return Err(EthornellError::UnsupportedFormat(format!("unqualified native Sprite mode1 selector {}",item.blend_mode)));
+            }
+            if item.owner_object.is_some_and(|owner|api.graph90_sprite_mode(owner)==Some(4))&&api.native_sprite_vector_draw(item).is_none(){
+                return Err(EthornellError::UnsupportedFormat("unqualified native Sprite mode4 source".into()));
+            }
+            if item.owner_object.is_some_and(|owner|api.graph90_sprite_mode(owner)==Some(3))&&
+                api.native_sprite_mask_draw(item).is_none()&&api.native_rgbx_parameter_draw(item).is_none(){
+                return Err(EthornellError::UnsupportedFormat(format!("unqualified native Sprite mode3 selector {}",item.blend_mode)));
+            }
             if item.owner_object.and_then(|owner|api.graph_surfaces.get(&owner)).is_some_and(|surface|
                 api.direct_native_window_buffer(surface)&&api.resolve_resource_key(surface.id).is_some_and(|key|key==item.key))
                 &&matches!(item.blend_mode,0|1|0x20|2|3|4|5|6|7|8|9|0x21..=0x27|0x40|0x41|0x80|0xc0|0xc1|0xf0|0xff)
@@ -191,7 +202,8 @@ fn prepare_scene_frame(
                 return Err(EthornellError::UnsupportedFormat(format!("unqualified native Window own-buffer selector {}",item.blend_mode)));
             }
         }
-        items.retain(|item|api.direct_backn_source_format(item).is_none_or(|format|matches!(format,1|2)));
+        items.retain(|item|api.direct_backn_source_format(item).is_none_or(|format|matches!(format,1|2))
+            &&api.native_mode1_sources(item).is_none_or(|sources|sources.kind!=graph::NativeTransitionKind::DirectNoop));
     }
     items.extend(api.native_control_draw_items());
     for item in &items {
@@ -244,8 +256,11 @@ fn prepare_scene_frame(
     // Bind each real bitmap allocation, not the CPU-combined cache. Standalone
     // renderers that have not implemented it retain their prior behavior.
     let direct = if renderer.supports_direct_rgbx_transition() {
-        items.iter().filter_map(|item| api.direct_rgbx_transition_sources(item)
-            .map(|sources| (item.key.clone(), sources))).collect::<BTreeMap<_,_>>()
+        items.iter().filter_map(|item|{
+            let owner=item.owner_object?;
+            let sources=if api.native_host_plan_enabled{api.native_mode1_sources(item)}else{api.direct_rgbx_transition_sources(item)}?;
+            (sources.kind!=graph::NativeTransitionKind::DirectNoop).then_some((owner,sources))
+        }).collect::<BTreeMap<_,_>>()
     } else { BTreeMap::new() };
     for sources in direct.values() {
         api.ensure_graph_image_materialized(&sources.primary_key);
@@ -273,11 +288,24 @@ fn prepare_scene_frame(
             // registry, and shares the normal native texture leases.
             let (key,_)=planes.get_key_value(&mask.coefficient_key()).expect("registered table");
             used.insert(key.as_str());
-        }else if let Some(sources)=direct.get(&item.key) {
+        }else if let Some(sources)=transition_for_item(api,item,&direct) {
             used.insert(sources.primary_key.as_str());
             used.insert(sources.secondary_key.as_str());
         } else {
             used.insert(item.key.as_str());
+            if api.native_sprite_vector_draw(item).is_some(){
+                let owner=item.owner_object.expect("vector owner");
+                for role in ["map","waves"]{
+                    let (key,_)=api.graph_images.get_key_value(&format!("runtime:sprite-mode4:{owner}:{role}"))
+                        .ok_or_else(||EthornellError::Other("native Sprite vector input absent".into()))?;
+                    used.insert(key.as_str());
+                }
+            }
+            if let Some(mask)=api.native_sprite_mask_draw(item){
+                let (key,_)=api.graph_images.get_key_value(&format!("runtime:sprite-mask-source:{}",mask.owner))
+                    .ok_or_else(||EthornellError::Other("native Sprite retained mask absent".into()))?;
+                used.insert(key.as_str());
+            }
             if let Some(owner)=item.owner_object.filter(|owner|api.graph_mode5_render_states.get(owner).is_some_and(|s|s.native_deform_extent.is_some())){
                 let (key,_)=api.graph_images.get_key_value(&format!("runtime:sprite-mode5-deform:{owner}"))
                     .ok_or_else(||EthornellError::Other("native row coefficient table absent".into()))?;
@@ -396,12 +424,28 @@ fn prepare_scene_frame(
     compose_commands(api, items, textures, &masked_nodes, &direct, &masks)
 }
 
+/// Both roles are owner-qualified. A second normal draw sharing the
+/// primary bitmap, or a separate overlay owned by the Sprite, cannot
+/// accidentally borrow the transition descriptor.
+fn transition_for_item<'a>(api:&RuntimeTraceApi,item:&graph::RuntimeGraphDrawItem,
+    direct:&'a BTreeMap<i32,graph::NativeMode1Sources>)->Option<&'a graph::NativeMode1Sources>{
+    let owner=item.owner_object?;
+    let source=direct.get(&owner)?;
+    let matches=if api.native_host_plan_enabled{
+        item.hit_id==owner&&item.key==source.primary_key&&item.src_x==source.primary_rect.x&&item.src_y==source.primary_rect.y
+            &&item.src_width==source.primary_rect.width&&item.src_height==source.primary_rect.height
+            &&item.width==source.primary_rect.width&&item.height==source.primary_rect.height
+            &&item.destination_quad.is_none()&&item.rotation_degrees==0.0
+    }else{api.graph_layers.get(&owner).is_some_and(|layer|layer.key==item.key)};
+    matches.then_some(source)
+}
+
 fn compose_commands(
     api: &RuntimeTraceApi,
     items: Vec<crate::runtime::graph::RuntimeGraphDrawItem>,
     textures: &BTreeMap<String, CachedGraphTexture>,
     masked_nodes: &BTreeSet<i32>,
-    direct: &BTreeMap<String, graph::DirectRgbxTransitionSources>,
+    direct: &BTreeMap<i32, graph::NativeMode1Sources>,
     masks:&BTreeMap<i32,graph::DirectBackfMaskSources>,
 ) -> Result<Vec<RenderCommand>> {
     let mut commands = vec![RenderCommand::Clear {
@@ -423,21 +467,22 @@ fn compose_commands(
             let RenderCommand::DrawTexture {native_rgbx_mask,linear_sampling,..}=&mut draw else {unreachable!()};
             *native_rgbx_mask=Some(crate::render::shared::NativeRgbxMask{mask_texture:mask_texture.id,
                 mask_src:[mask.mask_rect.x/mask_texture.width as f32,mask.mask_rect.y/mask_texture.height as f32,
-                    mask.mask_rect.width/mask_texture.width as f32,mask.mask_rect.height/mask_texture.height as f32],coefficient_texture:coefficients.id});
+                    mask.mask_rect.width/mask_texture.width as f32,mask.mask_rect.height/mask_texture.height as f32],kind:crate::render::shared::NativeRgbxMaskKind::Backf{coefficient_texture:coefficients.id}});
             *linear_sampling=false;
             commands.push(draw);continue;
         }
-        if let Some(sources)=direct.get(&item.key) {
+        if let Some(sources)=transition_for_item(api,&item,direct) {
             let primary=&textures.get(&sources.primary_key).ok_or_else(||EthornellError::Other("native direct RGBX source absent".into()))?.handle;
             let secondary=&textures.get(&sources.secondary_key).ok_or_else(||EthornellError::Other("native direct RGBX second source absent".into()))?.handle;
             flattened_z=item.z.max(flattened_z);
-            let mut draw=texture_command(&item,primary,graph_render_z(flattened_z),None);
+            let rgb_cache=sources.kind==graph::NativeTransitionKind::RgbCache;
+            let mut draw=texture_command(&item,primary,graph_render_z(flattened_z),rgb_cache.then_some(sources.parameter));
             let RenderCommand::DrawTexture {src_x,src_y,src_width,src_height,native_rgbx_transition,linear_sampling,..}=&mut draw else {unreachable!()};
             let normalized=|region:RuntimeClipRect, texture:&TextureHandle| [region.x/texture.width as f32,region.y/texture.height as f32,
                 region.width/texture.width as f32,region.height/texture.height as f32];
             [*src_x,*src_y,*src_width,*src_height]=normalized(sources.primary_rect,primary);
             *native_rgbx_transition=Some(crate::render::shared::NativeRgbxTransition {secondary_texture:secondary.id,
-                secondary_src:normalized(sources.secondary_rect,secondary),mix:sources.mix,parameter:sources.parameter});
+                secondary_src:normalized(sources.secondary_rect,secondary),mix:sources.mix,parameter:sources.parameter,rgb_cache});
             *linear_sampling=false;
             commands.push(draw);
             continue;
@@ -455,6 +500,30 @@ fn compose_commands(
         // Preserve the recovered BackF exception for projected Sprite 5/6:
         // stable renderer z sorting must not undo native display-tree order.
         flattened_z = item.z.max(flattened_z);
+        if let Some((state,parameter))=api.native_sprite_vector_draw(&item){
+            let owner=item.owner_object.expect("vector owner");
+            let input=|role|textures.get(&format!("runtime:sprite-mode4:{owner}:{role}"))
+                .map(|cached|cached.handle.id).ok_or_else(||EthornellError::Other("native Sprite vector input absent".into()));
+            let mut draw=texture_command(&item,texture,graph_render_z(flattened_z),Some(parameter));
+            let RenderCommand::DrawTexture{native_rgbx_vector_sample,linear_sampling,..}=&mut draw else{unreachable!()};
+            *native_rgbx_vector_sample=Some(crate::render::shared::NativeRgbxVectorSample{
+                map_texture:input("map")?,wave_texture:input("waves")?,wave_count:state.wave_count,clip_xy:state.clip_xy});
+            *linear_sampling=false;
+            commands.push(draw);continue;
+        }
+        if let Some(mask)=api.native_sprite_mask_draw(&item){
+            let retained=&textures.get(&format!("runtime:sprite-mask-source:{}",mask.owner))
+                .ok_or_else(||EthornellError::Other("native Sprite retained mask absent".into()))?.handle;
+            if !mask.direct{item.ignore_source_alpha=false;}
+            let mut draw=texture_command(&item,texture,graph_render_z(flattened_z),Some(mask.parameter));
+            let RenderCommand::DrawTexture{native_rgbx_mask,linear_sampling,..}=&mut draw else{unreachable!()};
+            *native_rgbx_mask=Some(crate::render::shared::NativeRgbxMask{
+                mask_texture:retained.id,mask_src:[0.0,0.0,1.0,1.0],
+                kind:crate::render::shared::NativeRgbxMaskKind::Sprite{
+                    source_format:mask.source_format,threshold:mask.threshold,shift:mask.shift,direct:mask.direct}});
+            *linear_sampling=false;
+            commands.push(draw);continue;
+        }
         let native_parameter=api.native_rgbx_parameter_draw(&item);
         let affine_sample=api.native_sprite_fixed16_sample(&item,true);
         if api.native_host_plan_enabled&&native_parameter.is_none()
@@ -705,6 +774,7 @@ fn texture_command(
         native_rgbx_transition: None,
         native_rgbx_mask: None,
         native_rgbx_fixed16_sample: None,
+        native_rgbx_vector_sample: None,
         rotation_degrees: item.rotation_degrees,
         destination_quad: item.destination_quad,
         linear_sampling: item.linear_sampling,

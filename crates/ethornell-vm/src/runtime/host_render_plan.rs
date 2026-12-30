@@ -397,6 +397,7 @@ impl PacketPresenter {
                     native_rgbx_transition,
                     native_rgbx_mask,
                     native_rgbx_fixed16_sample,
+                    native_rgbx_vector_sample,
                     ..
                 } => {
                     let image = self
@@ -406,7 +407,7 @@ impl PacketPresenter {
                     if let Some(axis)=native_rgbx_fixed16_sample {
                         if axis.destination[2]<0||axis.destination[3]<0||ignore_source_alpha
                             ||!matches!(axis.source_format,1|2)||axis.direct_alpha!=(axis.source_format==2&&matches!(blend_mode,0|1|0x20))
-                            ||native_rgbx_parameter.is_none()||native_rgbx_mask.is_some()||native_rgbx_transition.is_some()
+                            ||native_rgbx_parameter.is_none()||native_rgbx_mask.is_some()||native_rgbx_transition.is_some()||native_rgbx_vector_sample.is_some()
                             ||!matches!(blend_mode,0|1|0x20|2|3|4|5|6|7|8|9|0x21..=0x27|0x40|0x41|0x80|0xc0|0xc1|0xf0|0xff){
                             return Err(error("invalid native fixed16 RGBX source"));
                         }
@@ -426,21 +427,65 @@ impl PacketPresenter {
                             used.insert(mix.secondary_texture);
                         }
                     }
-                    let blend = if let Some(mask)=native_rgbx_mask {
-                        let table=self.sink.texture_info(mask.coefficient_texture).ok_or_else(||error("native mask coefficient table absent"))?;
-                        if native_rgbx_transition.is_some()||native_rgbx_parameter.is_some()||blend_mode!=1||!ignore_source_alpha||opacity!=1.0
-                            ||!mask.mask_src.iter().all(|v|v.is_finite())||self.sink.texture_info(mask.mask_texture).is_none()
-                            ||table.width!=256||table.height!=1 {return Err(error("invalid native RGBX mask sources"));}
-                        used.insert(mask.mask_texture);used.insert(mask.coefficient_texture);
-                        HostPlanBlend::LegacyRgbxMasked
-                    }else if let Some(transition)=native_rgbx_transition {
-                        if !matches!(blend_mode,0|1|0x20) || ignore_source_alpha || transition.mix>256 || transition.parameter>256
-                            || !transition.secondary_src.iter().all(|v|v.is_finite())
-                            || self.sink.texture_info(transition.secondary_texture).is_none()
-                        { return Err(error("invalid native direct RGBX transition source")); }
+                    if let Some(vector)=native_rgbx_vector_sample{
+                        let map=self.sink.texture_info(vector.map_texture).ok_or_else(||error("native vector map absent"))?;
+                        let waves=self.sink.texture_info(vector.wave_texture).ok_or_else(||error("native vector waves absent"))?;
+                        let distinct=vector.map_texture!=texture&&vector.wave_texture!=texture&&vector.map_texture!=vector.wave_texture;
+                        if native_rgbx_fixed16_sample.is_some()||native_rgbx_mask.is_some()||native_rgbx_transition.is_some()
+                            ||native_rgbx_parameter.is_none()||blend_mode!=1||!distinct||vector.wave_count==0||vector.wave_count>65536
+                            ||u64::from(waves.width)*u64::from(waves.height)<u64::from(vector.wave_count)
+                            ||map.width==0||map.height==0{
+                            return Err(error("invalid native vector input ownership"));
+                        }
+                        used.insert(vector.map_texture);used.insert(vector.wave_texture);
+                    }
+                    use crate::render::shared::NativeRgbxMaskKind;
+                    let mut direct_sprite_mask=false;
+                    let mut backf_mask=false;
+                    if let Some(mask)=native_rgbx_mask{
+                        let source=self.sink.texture_info(mask.mask_texture).ok_or_else(||error("native mask source absent"))?;
+                        if native_rgbx_transition.is_some()||native_rgbx_fixed16_sample.is_some()||mask.mask_texture==texture
+                            ||!mask.mask_src.iter().all(|v|v.is_finite()){
+                            return Err(error("invalid native mask ownership"));
+                        }
+                        used.insert(mask.mask_texture);
+                        match mask.kind{
+                            NativeRgbxMaskKind::Backf{coefficient_texture}=>{
+                                let table=self.sink.texture_info(coefficient_texture).ok_or_else(||error("native mask coefficient table absent"))?;
+                                if native_rgbx_parameter.is_some()||blend_mode!=1||!ignore_source_alpha||opacity!=1.0||table.width!=256||table.height!=1{
+                                    return Err(error("invalid native RGBX mask sources"));
+                                }
+                                used.insert(coefficient_texture);backf_mask=true;
+                            }
+                            NativeRgbxMaskKind::Sprite{source_format,threshold,shift,direct}=>{
+                                if native_rgbx_parameter.is_none()||!matches!(source_format,1|2)||threshold>=256
+                                    ||shift>if direct{31}else{6}||direct!=matches!(blend_mode,0|1|0x20)
+                                    ||ignore_source_alpha!=(direct&&source_format==1)||source.width==0||source.height==0
+                                    ||mask.mask_src!=[0.0,0.0,1.0,1.0]{
+                                    return Err(error("invalid native Sprite mask sources"));
+                                }
+                                direct_sprite_mask=direct;
+                            }
+                        }
+                    }
+                    let mut direct_transition=false;
+                    if let Some(transition)=native_rgbx_transition{
+                        if transition.mix>256 || transition.parameter>256 || !transition.secondary_src.iter().all(|v|v.is_finite())
+                            ||self.sink.texture_info(transition.secondary_texture).is_none()||native_rgbx_mask.is_some()
+                            ||native_rgbx_fixed16_sample.is_some()||native_rgbx_vector_sample.is_some()
+                            ||if transition.rgb_cache{
+                                !ignore_source_alpha||native_rgbx_parameter!=Some(transition.parameter)
+                                    ||!matches!(blend_mode,2|3|4|5|6|7|8|9|0x21..=0x27|0x40|0x41|0x80|0xc0|0xc1|0xf0|0xff)
+                            }else{!matches!(blend_mode,0|1|0x20)||ignore_source_alpha||native_rgbx_parameter.is_some()}{
+                            return Err(error("invalid native RGBX two-source transition"));
+                        }
                         used.insert(transition.secondary_texture);
-                        HostPlanBlend::LegacyRgbxTransition
-                    } else if native_rgbx_parameter.is_some() && matches!(blend_mode, 0 | 1 | 0x20) {
+                        direct_transition=!transition.rgb_cache;
+                    }
+                    let blend=if backf_mask{HostPlanBlend::LegacyRgbxMasked}
+                    else if direct_sprite_mask{HostPlanBlend::LegacyRgbxSpriteMask}
+                    else if direct_transition{HostPlanBlend::LegacyRgbxTransition}
+                    else if native_rgbx_parameter.is_some() && matches!(blend_mode, 0 | 1 | 0x20) {
                         HostPlanBlend::LegacyRgbAlpha7
                     } else if native_rgbx_parameter.is_some() && matches!(blend_mode, 2|3|4|6|7|8|9|0x21..=0x27) {
                         HostPlanBlend::LegacyRgbxArithmetic
@@ -546,6 +591,7 @@ impl PacketPresenter {
                             native_rgbx_transition: None,
                             native_rgbx_mask: None,
                             native_rgbx_fixed16_sample: None,
+                            native_rgbx_vector_sample: None,
                             rotation_degrees: 0.0,
                             destination_quad: None,
                             linear_sampling: true,

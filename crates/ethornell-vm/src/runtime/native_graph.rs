@@ -38,6 +38,15 @@ pub(crate) struct BackfPrimaryCache {
     rgb_preserved: bool,
 }
 
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub(super) struct NativeSpriteVectorState{
+    pub map_revision:u64,
+    pub extent:[u32;2],
+    pub max_phase:u16,
+    pub wave_count:u32,
+    pub clip_xy:bool,
+}
+
 impl RuntimeTraceApi {
     fn wave_master_blit_window(
         &mut self,
@@ -219,6 +228,14 @@ impl RuntimeTraceApi {
     fn graph90_begin_sprite_configuration(&mut self, object: i32, mode: i32) {
         self.graph_transition_nodes.remove(&object);
         self.native_sprite_masks.remove(&object);
+        let mask_key=format!("runtime:sprite-mask-source:{object}");
+        self.graph_images.remove(&mask_key);self.graph_image_revisions.remove(&mask_key);
+        self.native_sprite_vectors.remove(&object);
+        self.native_vm_effect_bindings.remove(&object);
+        for role in ["map","waves"]{
+            let key=format!("runtime:sprite-mode4:{object}:{role}");
+            self.graph_images.remove(&key);self.graph_image_revisions.remove(&key);
+        }
         self.native_mode6_rasters.remove(&object);
         self.native_projection_mips.remove(&object);
         for role in ["primary","secondary"]{
@@ -1975,6 +1992,14 @@ impl RuntimeTraceApi {
     }
 
     pub(super) fn graph90_refresh_vm_effect(&mut self, object: i32) -> std::result::Result<bool, String> {
+        self.graph90_refresh_vm_effect_internal(object,true)
+    }
+
+    pub(super) fn graph90_refresh_vm_effect_inputs(&mut self,object:i32)->std::result::Result<bool,String>{
+        self.graph90_refresh_vm_effect_internal(object,false)
+    }
+
+    fn graph90_refresh_vm_effect_internal(&mut self,object:i32,refresh_waves:bool)->std::result::Result<bool,String>{
         let Some(properties) = self.graph_object_properties.get(&object) else { return Ok(false); };
         let background = self.graph90_background_class(object) == Some(NativeBackgroundClass::BackRpl);
         let sprite = !background && properties.named_properties.get("target-object-mode") == Some(&4);
@@ -1993,6 +2018,15 @@ impl RuntimeTraceApi {
         if vector_info.format != 6 { return Err("VM auxiliary bitmap must have format 6".into()); }
         let size = if background { [self.screen_width.max(1) as u32, self.screen_height.max(1) as u32] } else { [source_info.width,source_info.height] };
         if (background && (vector_info.width < size[0] || vector_info.height < size[1])) || (!background && (vector_info.width != size[0] || vector_info.height != size[1])) { return Err("VM vector bitmap dimensions do not match the drawable".into()); }
+        if sprite && self.native_host_plan_enabled{
+            if !self.native_vm_effect_bindings_current(object){return Err("stale native VM vector descriptor".into());}
+            // 42C960 stores an owned wave allocation. Only the actual
+            // configuration/SetAlpha/wave-offset setter (42D4A2) refills
+            // it; redefining the global wave table is not a live edit.
+            let waves=if refresh_waves{Some(self.effects.vm_wave_samples(slot,count,offset,alpha)
+                .ok_or("VM wave slot is absent or too short")?)}else{None};
+            return self.prepare_native_sprite_vector(object,vector,size,waves.as_deref());
+        }
         let waves = self.effects.vm_wave_samples(slot,count,offset,alpha).ok_or("VM wave slot is absent or too short")?;
         let source = self.graph_bitmap_image(primary).ok_or("missing VM primary pixels")?;
         let image = self.effects.warp_vector_map(vector,&source,&waves,origin,size,!background,filter).ok_or("missing VM vector pixels")?;
@@ -2011,6 +2045,71 @@ impl RuntimeTraceApi {
         }
         self.graph_redraw_requested=Some(false);
         Ok(true)
+    }
+
+    pub(super) fn native_vm_effect_bindings_current(&self,object:i32)->bool{
+        self.native_vm_effect_bindings.get(&object).is_some_and(|bindings|{
+            bindings.iter().all(|&(bitmap,generation)|self.graph_resources.get(&bitmap).is_some_and(|r|r.generation==generation))
+        })
+    }
+
+    fn prepare_native_sprite_vector(&mut self,object:i32,vector:i32,extent:[u32;2],waves:Option<&[i16]>)->std::result::Result<bool,String>{
+        let revision=self.effects.native_vector_revision(vector).ok_or("missing VM vector pixels")?;
+        let prior=self.native_sprite_vectors.get(&object).copied();
+        let wave_count=waves.map(|w|w.len().min(65536)).or_else(||prior.map(|s|s.wave_count as usize))
+            .ok_or("native Sprite wave descriptor absent")?;
+        let mut state=if let Some(state)=prior.filter(|state|state.map_revision==revision&&state.extent==extent){state}
+        else{
+            let (map,max_phase)=self.effects.native_vector_table(vector).ok_or("unsupported native vector allocation")?;
+            if usize::from(max_phase)>=wave_count{return Err("native vector phase exceeds wave descriptor".into());}
+            self.store_graph_image(format!("runtime:sprite-mode4:{object}:map"),map);
+            NativeSpriteVectorState{map_revision:revision,extent,max_phase,wave_count:0,clip_xy:false}
+        };
+        if usize::from(state.max_phase)>=wave_count{return Err("native vector phase exceeds wave descriptor".into());}
+        // This bounded input table is O(wave samples), not O(display pixels).
+        // A map-only/clip-only refresh retains the exact previous wave allocation.
+        let mut changed=false;
+        if let Some(waves)=waves{
+            let width=wave_count.min(256);
+            let height=wave_count.div_ceil(width);
+            let mut rgba=vec![0;width*height*4];
+            for (i,wave) in waves[..wave_count].iter().enumerate(){rgba[i*4..i*4+2].copy_from_slice(&wave.to_le_bytes());}
+            let wave=DecodedImage{width:width as u32,height:height as u32,rgba};
+            let key=format!("runtime:sprite-mode4:{object}:waves");
+            changed=self.graph_images.get(&key)!=Some(&wave);
+            if changed{self.store_graph_image(key,wave);}
+        }
+        state.wave_count=wave_count as u32;
+        state.clip_xy=self.effects.clip_vectors_xy;
+        if changed||prior!=Some(state){self.graph_redraw_requested=Some(false);}
+        self.native_sprite_vectors.insert(object,state);
+        Ok(true)
+    }
+
+    pub(super) fn native_sprite_vector_draw(&self,item:&RuntimeGraphDrawItem)->Option<(NativeSpriteVectorState,u16)>{
+        let owner=item.owner_object?;
+        if !self.native_host_plan_enabled||self.graph90_sprite_mode(owner)!=Some(4)||item.blend_mode!=1
+            ||!self.native_vm_effect_bindings_current(owner)||self.native_filters.contains_key(&owner)
+            ||self.aux_masked_sprites.contains_key(&owner)||item.rotation_degrees!=0.0||item.destination_quad.is_some()
+            ||item.width!=item.src_width||item.height!=item.src_height
+            ||![item.x,item.y,item.width,item.height,item.src_x,item.src_y].iter().all(|v|v.is_finite()&&v.fract()==0.0)
+            ||item.clip.is_some_and(|c|![c.x,c.y,c.width,c.height].iter().all(|v|v.is_finite()&&v.fract()==0.0)){return None;}
+        let layer=self.graph_layers.get(&owner)?;
+        if layer.target_surface.is_some()||layer.opacity!=1.0||layer.scale_x!=1.0||layer.scale_y!=1.0{return None;}
+        let p=self.graph_object_properties.get(&owner)?;
+        if p.aux_resource.is_some()||p.properties.keys().any(|key|(0x1100..0x1110).contains(key))
+            ||!(0..=256).contains(&p.mask_alpha)||!(0..=256).contains(&p.alpha_multiplier){return None;}
+        let state=*self.native_sprite_vectors.get(&owner)?;
+        let vector=*p.named_properties.get("mode4-effect-resource")?;
+        if self.effects.native_vector_revision(vector)!=Some(state.map_revision)||self.effects.clip_vectors_xy!=state.clip_xy{return None;}
+        let primary=p.format_resource?;
+        let (key,region)=self.resource_image_region(primary)?;
+        let format=*self.bitmap_formats.get(&primary)?;
+        if !matches!(format,1|2)||item.ignore_source_alpha!=(format==1)||item.key!=key
+            ||item.src_x!=region.x||item.src_y!=region.y||item.src_width!=region.width||item.src_height!=region.height
+            ||state.extent!=[region.width as u32,region.height as u32]{return None;}
+        let effective=(p.alpha_multiplier*(256-p.mask_alpha))>>8;
+        (item.opacity*256.0==effective as f32).then_some((state,(256-effective) as u16))
     }
 
     fn graph90_sync_mode4_primary_layer(&mut self, args: &[i32]) -> bool {

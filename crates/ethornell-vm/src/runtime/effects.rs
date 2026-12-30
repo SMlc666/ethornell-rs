@@ -241,8 +241,9 @@ impl RuntimeEffects {
 
     pub(crate) fn create_vector_map(&mut self, bitmap: i32, width: u32, height: u32) {
         self.vector_revision = self.vector_revision.wrapping_add(1);
-        self.vector_maps
-            .insert(bitmap, VectorMap::blank(width, height));
+        let mut map=VectorMap::blank(width,height);
+        map.revision=self.vector_revision;
+        self.vector_maps.insert(bitmap,map);
     }
 
     pub(crate) fn create_displacement_map(&mut self, bitmap: i32, width: u32, height: u32) {
@@ -260,7 +261,8 @@ impl RuntimeEffects {
     pub(crate) fn clone_bitmap(&mut self, destination: i32, source: i32) {
         self.vector_revision = self.vector_revision.wrapping_add(1);
         match self.vector_maps.get(&source).cloned() {
-            Some(map) => {
+            Some(mut map) => {
+                map.revision=self.vector_revision;
                 self.vector_maps.insert(destination, map);
             }
             None => {
@@ -282,6 +284,7 @@ impl RuntimeEffects {
         let mut cleared = false;
         if let Some(map) = self.vector_maps.get_mut(&bitmap) {
             map.samples.fill(VectorSample::default());
+            map.revision=self.vector_revision;
             cleared = true;
         }
         if let Some(map) = self.displacement_maps.get_mut(&bitmap) {
@@ -307,6 +310,7 @@ impl RuntimeEffects {
             return false;
         }
         map.generate_radial(direction, center_x, center_y, period);
+        map.revision=self.vector_revision;
         true
     }
 
@@ -319,6 +323,7 @@ impl RuntimeEffects {
             return false;
         }
         map.generate_axis(mode);
+        map.revision=self.vector_revision;
         true
     }
 
@@ -335,6 +340,7 @@ impl RuntimeEffects {
             && let Some(destination) = self.vector_maps.get_mut(&destination)
         {
             destination.blit(&source, x, y);
+            destination.revision=self.vector_revision;
             copied = true;
         }
         if let Some(source) = self.displacement_maps.get(&source).cloned()
@@ -427,6 +433,31 @@ impl RuntimeEffects {
         let start = usize::try_from(start).ok()?;
         let end = start.checked_add(count as usize * 4)?;
         Some(table.samples.get(start..end)?.iter().map(|s| (i32::from(s[0]).wrapping_mul(alpha) >> 8) as i16).collect())
+    }
+
+    pub(super) fn native_vector_revision(&self,bitmap:i32)->Option<u64>{
+        Some(self.vector_maps.get(&bitmap)?.revision)
+    }
+
+    /// Packed editable native input, not an output pixel raster. Two
+    /// texels per map sample carry signed XY and the unsigned wave index.
+    pub(super) fn native_vector_table(&self,bitmap:i32)->Option<(DecodedImage,u16)>{
+        let map=self.vector_maps.get(&bitmap)?;
+        let count=map.samples.len().checked_mul(2)?;
+        if count==0{return None;}
+        let width=count.min(8192);
+        let height=count.div_ceil(width);
+        if height>8192{return None;}
+        let mut rgba=vec![0; width.checked_mul(height)?.checked_mul(4)?];
+        let mut max_phase=0;
+        for (i,sample) in map.samples.iter().enumerate(){
+            let at=i*8;
+            rgba[at..at+2].copy_from_slice(&sample.x.to_le_bytes());
+            rgba[at+2..at+4].copy_from_slice(&sample.y.to_le_bytes());
+            rgba[at+4..at+6].copy_from_slice(&sample.phase.to_le_bytes());
+            max_phase=max_phase.max(sample.phase);
+        }
+        Some((DecodedImage{width:width as u32,height:height as u32,rgba},max_phase))
     }
 
     /// Scalar equivalent of the vector-address arithmetic in 414300 and
@@ -591,6 +622,7 @@ struct VectorSample {
 struct VectorMap {
     width: u32,
     height: u32,
+    revision:u64,
     samples: Vec<VectorSample>,
 }
 
@@ -938,6 +970,7 @@ impl VectorMap {
         Self {
             width,
             height,
+            revision:0,
             samples: vec![VectorSample::default(); width as usize * height as usize],
         }
     }

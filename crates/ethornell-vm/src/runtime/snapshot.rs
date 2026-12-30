@@ -699,6 +699,7 @@ pub(super) fn capture_runtime_region(
         return Err(missing());
     }
     api.clear_bitmap_text(bitmap);
+    if api.native_host_plan_enabled{api.refresh_pending_vm_effect_sources();api.refresh_native_transition_sources();}
     api.refresh_aux_masked_mode5_sprites();
     api.refresh_linked_sprite_masks();
     api.refresh_native_sprite_filters();
@@ -765,7 +766,7 @@ fn draw_runtime_region(
         // same source operation on demand. Ordinary strict GPU presentation
         // never enters this CPU snapshot path or materializes a faded copy.
         if composite_direct_backf_mask(api,out,src,&item,origin)||composite_direct_backf_sentinel(api,out,src,&item,origin)
-            ||composite_native_fixed16_sprite(api,out,src,&item,origin) {continue;}
+            ||composite_native_mode1(api,out,src,&item,origin)||composite_native_sprite_mask(api,out,src,&item,origin)||composite_native_sprite_vector(api,out,src,&item,origin)||composite_native_fixed16_sprite(api,out,src,&item,origin) {continue;}
         let item = translated_item(item, origin);
         composite_runtime_item(out, src, &item);
     }
@@ -1161,6 +1162,175 @@ fn composite_direct_backf_sentinel(
     for y in y0 as usize..y1 as usize {
         let row=(y*out.width as usize+x0 as usize)*4;
         for pixel in out.rgba[row..row+(x1-x0) as usize*4].as_chunks_mut::<4>().0 {pixel[3]=255;}
+    }
+    true
+}
+
+/// Source-qualified native mode1 on an explicitly requested RGBX capture.
+fn composite_native_mode1(api:&RuntimeTraceApi,out:&mut DecodedImage,src:&DecodedImage,item:&RuntimeGraphDrawItem,origin:[i32;2])->bool{
+    use super::graph::NativeTransitionKind;
+    if !api.native_host_plan_enabled||!item.owner_object.is_some_and(|owner|api.graph90_sprite_mode(owner)==Some(1)){return false;}
+    let Some(sources)=api.native_mode1_sources(item) else{record_raster_error("Unqualified native Sprite mode1 capture");return true;};
+    if sources.kind==NativeTransitionKind::DirectNoop{return true;}
+    let Some(second)=api.graph_images.get(&sources.secondary_key) else{record_raster_error("Native mode1 second capture source absent");return true;};
+    let item=translated_item(item.clone(),origin);
+    let (mut x0,mut y0)=(item.x.max(0.0),item.y.max(0.0));
+    let (mut x1,mut y1)=((item.x+item.width).min(out.width as f32),(item.y+item.height).min(out.height as f32));
+    if let Some(clip)=item.clip{x0=x0.max(clip.x);y0=y0.max(clip.y);x1=x1.min(clip.x+clip.width);y1=y1.min(clip.y+clip.height);}
+    let (x0,y0,x1,y1)=(x0 as i32,y0 as i32,x1 as i32,y1 as i32);
+    if x1<=x0||y1<=y0{return true;}
+    let direct=sources.kind==NativeTransitionKind::DirectArgb;
+    let mut cache=(!direct).then(||DecodedImage{width:(x1-x0) as u32,height:(y1-y0) as u32,rgba:Vec::with_capacity(((x1-x0)*(y1-y0)*4) as usize)});
+    let p=if direct&&item.blend_mode==0{0}else{i32::from(sources.parameter)};
+    let t=i32::from(sources.mix);
+    for y in y0..y1{for x in x0..x1{
+        let (px,py)=((x-item.x as i32) as usize,(y-item.y as i32) as usize);
+        let i=((sources.primary_rect.y as usize+py)*src.width as usize+sources.primary_rect.x as usize+px)*4;
+        let j=((sources.secondary_rect.y as usize+py)*second.width as usize+sources.secondary_rect.x as usize+px)*4;
+        let a=&src.rgba[i..i+4];let b=&second.rgba[j..j+4];
+        let mix=|a:i32,b:i32|a+(((b-a)*t)>>8);
+        if let Some(cache)=cache.as_mut(){
+            cache.rgba.extend((0..4).map(|i|mix(i32::from(a[i]),i32::from(b[i])) as u8));
+            continue;
+        }
+        let aw=(i32::from(a[3])*(256-p))>>8;let bw=(i32::from(b[3])*(256-p))>>8;
+        let alpha=mix(aw,bw);
+        if alpha==0{continue;}
+        let at=(y as usize*out.width as usize+x as usize)*4;
+        for i in 0..3{
+            let source=mix((i32::from(a[i])*aw)>>8,(i32::from(b[i])*bw)>>8);
+            out.rgba[at+i]=(((i32::from(out.rgba[at+i])*(256-alpha))>>8)+source).clamp(0,255) as u8;
+        }
+        out.rgba[at+3]=255;
+    }}
+    if let Some(cache)=cache{
+        let ok=if item.blend_mode==0xc1{super::bitmap_blend::blit_display_white(out,1,&cache,1,x0,y0,p)}
+        else{super::bitmap_blend::blit_mode(out,1,&cache,1,x0,y0,item.blend_mode,p)};
+        if !ok{record_raster_error("Unsupported native RGB1 mode1 cache capture");return true;}
+        for y in y0..y1{for x in x0..x1{out.rgba[(y as usize*out.width as usize+x as usize)*4+3]=255;}}
+    }
+    true
+}
+
+/// An explicit Graph91 request may materialize the same-format sampled
+/// region, not an ordinary CPU display image.
+fn composite_native_sprite_vector(api:&RuntimeTraceApi,out:&mut DecodedImage,src:&DecodedImage,item:&RuntimeGraphDrawItem,origin:[i32;2])->bool{
+    let Some((state,p))=api.native_sprite_vector_draw(item) else{
+        if api.native_host_plan_enabled&&item.owner_object.is_some_and(|owner|api.graph90_sprite_mode(owner)==Some(4)){
+            record_raster_error("Unqualified native Sprite vector snapshot");return true;
+        }
+        return false;
+    };
+    let owner=item.owner_object.unwrap();
+    let (Some(map),Some(waves))=(api.graph_images.get(&format!("runtime:sprite-mode4:{owner}:map")),
+        api.graph_images.get(&format!("runtime:sprite-mode4:{owner}:waves"))) else{
+        record_raster_error("Native Sprite vector snapshot data absent");return true;
+    };
+    let item=translated_item(item.clone(),origin);
+    let (mut x0,mut y0)=(item.x.max(0.0),item.y.max(0.0));
+    let (mut x1,mut y1)=((item.x+item.width).min(out.width as f32),(item.y+item.height).min(out.height as f32));
+    if let Some(clip)=item.clip{x0=x0.max(clip.x);y0=y0.max(clip.y);x1=x1.min(clip.x+clip.width);y1=y1.min(clip.y+clip.height);}
+    let (x0,y0,x1,y1)=(x0 as i32,y0 as i32,x1 as i32,y1 as i32);
+    if x1<=x0||y1<=y0{return true;}
+    let (w,h)=(state.extent[0] as i32,state.extent[1] as i32);
+    let fetch=|x:i32,y:i32|->[u8;4]{
+        if state.clip_xy&&(x<0||y<0||x>=w||y>=h){return [0;4];}
+        let index=y*w+x;
+        if index<0||index>=w*h{return [0;4];}
+        let at=((item.src_y as i32+index/w) as usize*src.width as usize+(item.src_x as i32+index%w) as usize)*4;
+        src.rgba[at..at+4].try_into().unwrap()
+    };
+    let mut intermediate=DecodedImage{width:(x1-x0) as u32,height:(y1-y0) as u32,rgba:Vec::with_capacity(((x1-x0)*(y1-y0)*4) as usize)};
+    for y in y0..y1{for x in x0..x1{
+        let (px,py)=(x-item.x as i32,y-item.y as i32);
+        let at=((py*w+px)*8) as usize;
+        let (vx,vy,phase)=(i16::from_le_bytes(map.rgba[at..at+2].try_into().unwrap()),
+            i16::from_le_bytes(map.rgba[at+2..at+4].try_into().unwrap()),u16::from_le_bytes(map.rgba[at+4..at+6].try_into().unwrap()));
+        let phase=usize::from(phase)*4;
+        let wave=i16::from_le_bytes(waves.rgba[phase..phase+2].try_into().unwrap());
+        let (qx,qy)=(i32::from(vx)*i32::from(wave),i32::from(vy)*i32::from(wave));
+        let (sx,sy)=(px+(qx>>16),py+(qy>>16));let (fx,fy)=((qx>>12)&15,(qy>>12)&15);
+        let (a,b,c,d)=(fetch(sx,sy),fetch(sx+1,sy),fetch(sx,sy+1),fetch(sx+1,sy+1));
+        let lerp=|a:i32,b:i32,t:i32|a+(((b-a)*t)>>4);
+        for i in 0..4{
+            let top=lerp(i32::from(a[i]),i32::from(b[i]),fx);
+            let bot=lerp(i32::from(c[i]),i32::from(d[i]),fx);
+            intermediate.rgba.push(lerp(top,bot,fy) as u8);
+        }
+    }}
+    let sf=if item.ignore_source_alpha{1}else{2};
+    if !super::bitmap_blend::blit_mode(out,1,&intermediate,sf,x0,y0,1,i32::from(p)){
+        record_raster_error("Unsupported native Sprite vector capture");return true;
+    }
+    for y in y0..y1{for x in x0..x1{out.rgba[(y as usize*out.width as usize+x as usize)*4+3]=255;}}
+    true
+}
+
+/// Explicit Graph91 RGBX snapshot, not an ordinary display-frame raster.
+fn composite_native_sprite_mask(api:&RuntimeTraceApi,out:&mut DecodedImage,src:&DecodedImage,item:&RuntimeGraphDrawItem,origin:[i32;2])->bool{
+    let Some(mask)=api.native_sprite_mask_draw(item) else{
+        if !api.native_host_plan_enabled||!item.owner_object.is_some_and(|owner|api.graph90_sprite_mode(owner)==Some(3)){return false;}
+        let Some(p)=api.native_rgbx_parameter_draw(item) else{record_raster_error("Unqualified native Sprite mask snapshot");return true;};
+        let item=translated_item(item.clone(),origin);
+        let (mut x0,mut y0)=(item.x.max(0.0),item.y.max(0.0));
+        let (mut x1,mut y1)=((item.x+item.width).min(out.width as f32),(item.y+item.height).min(out.height as f32));
+        if let Some(clip)=item.clip{x0=x0.max(clip.x);y0=y0.max(clip.y);x1=x1.min(clip.x+clip.width);y1=y1.min(clip.y+clip.height);}
+        let (x0,y0,x1,y1)=(x0 as i32,y0 as i32,x1 as i32,y1 as i32);
+        if x1<=x0||y1<=y0{return true;}
+        let (w,h)=((x1-x0) as u32,(y1-y0) as u32);
+        let mut pixels=Vec::with_capacity(w as usize*h as usize*4);
+        for y in y0..y1{
+            let from=((item.src_y as i32+y-item.y as i32) as usize*src.width as usize+(item.src_x as i32+x0-item.x as i32) as usize)*4;
+            pixels.extend_from_slice(&src.rgba[from..from+w as usize*4]);
+        }
+        let source=DecodedImage{width:w,height:h,rgba:pixels};
+        let format=if item.ignore_source_alpha{1}else{2};
+        let ok=if item.blend_mode==0xc1{super::bitmap_blend::blit_display_white(out,1,&source,format,x0,y0,i32::from(p))}
+        else{super::bitmap_blend::blit_mode(out,1,&source,format,x0,y0,item.blend_mode,i32::from(p))};
+        if !ok{record_raster_error("Unsupported native plain Sprite mask endpoint snapshot");return true;}
+        for y in y0..y1{for x in x0..x1{out.rgba[(y as usize*out.width as usize+x as usize)*4+3]=255;}}
+        return true;
+    };
+    let Some(retained)=api.graph_images.get(&format!("runtime:sprite-mask-source:{}",mask.owner)) else{
+        record_raster_error("Native Sprite mask snapshot source absent");return true;
+    };
+    let item=translated_item(item.clone(),origin);
+    let (mut x0,mut y0)=(item.x.max(0.0),item.y.max(0.0));
+    let (mut x1,mut y1)=((item.x+item.width).min(out.width as f32),(item.y+item.height).min(out.height as f32));
+    if let Some(clip)=item.clip{x0=x0.max(clip.x);y0=y0.max(clip.y);x1=x1.min(clip.x+clip.width);y1=y1.min(clip.y+clip.height);}
+    let (x0,y0,x1,y1)=(x0 as i32,y0 as i32,x1 as i32,y1 as i32);
+    if x1<=x0||y1<=y0{return true;}
+    let (w,h)=((x1-x0) as u32,(y1-y0) as u32);
+    let mut intermediate=(!mask.direct).then(||DecodedImage{width:w,height:h,rgba:vec![0;w as usize*h as usize*4]});
+    for y in y0..y1{for x in x0..x1{
+        let (mx,my)=((x-item.x as i32) as usize,(y-item.y as i32) as usize);
+        let from=((item.src_y as usize+my)*src.width as usize+item.src_x as usize+mx)*4;
+        let p=&src.rgba[from..from+4];
+        let q=i32::from(retained.rgba[(my*retained.width as usize+mx)*4]);
+        let t=i32::from(mask.threshold);
+        let cover=t.wrapping_shl(u32::from(mask.shift)).wrapping_add(t)
+            .wrapping_sub(q.wrapping_shl(u32::from(mask.shift))).clamp(0,if mask.direct{256}else{255});
+        if let Some(intermediate)=intermediate.as_mut(){
+            if t==0{continue;}
+            let at=(((y-y0) as usize)*w as usize+(x-x0) as usize)*4;
+            intermediate.rgba[at..at+3].copy_from_slice(&p[..3]);
+            intermediate.rgba[at+3]=if mask.source_format==1{cover as u8}else{((i32::from(p[3])*cover)>>8) as u8};
+        }else{
+            let k=if mask.source_format==1{cover>>1}else{(i32::from(p[3])*cover)>>9};
+            let coeff=(k*(256-i32::from(mask.parameter)))>>3;
+            let at=(y as usize*out.width as usize+x as usize)*4;
+            for (c,&v) in p.iter().take(3).enumerate(){
+                let d=i32::from(out.rgba[at+c]);
+                out.rgba[at+c]=(d+(((i32::from(v)-d)*coeff)>>12)) as u8;
+            }
+            out.rgba[at+3]=255;
+        }
+    }}
+    if let Some(intermediate)=intermediate{
+        let ok=if item.blend_mode==0xc1{super::bitmap_blend::blit_display_white(out,1,&intermediate,2,x0,y0,i32::from(mask.parameter))}
+        else{super::bitmap_blend::blit_mode(out,1,&intermediate,2,x0,y0,item.blend_mode,i32::from(mask.parameter))};
+        if !ok{record_raster_error("Unsupported native Sprite intermediate mask snapshot");return true;}
+        for y in y0..y1{for x in x0..x1{out.rgba[(y as usize*out.width as usize+x as usize)*4+3]=255;}}
     }
     true
 }

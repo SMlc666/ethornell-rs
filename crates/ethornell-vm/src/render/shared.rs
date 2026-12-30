@@ -191,6 +191,8 @@ pub enum HostPlanBlend {
     LegacyRgbxTransition,
     /// Native format-3 masked interpolation of original RGBX source pixels.
     LegacyRgbxMasked,
+    /// Exact native Sprite mode3 direct mask composition.
+    LegacyRgbxSpriteMask,
     Unrecovered(i32),
 }
 
@@ -212,15 +214,34 @@ pub struct NativeRgbxTransition {
     pub secondary_src: [f32; 4],
     pub mix: u16,
     pub parameter: u16,
+    /// The original 40D2C0 RGB1 virtual intermediate preceding the
+    /// final raw native bitmap operation, not 40CE20 ARGB composition.
+    pub rgb_cache:bool,
 }
 
 #[derive(Debug,Clone,Copy,PartialEq)]
 pub struct NativeRgbxMask {
     pub mask_texture:TextureId,
     pub mask_src:[f32;4],
-    pub coefficient_texture:TextureId,
+    pub kind:NativeRgbxMaskKind,
 }
 
+#[derive(Debug,Clone,Copy,PartialEq)]
+pub enum NativeRgbxMaskKind{
+    Backf{coefficient_texture:TextureId},
+    Sprite{source_format:u8,threshold:u16,shift:u8,direct:bool},
+}
+
+/// Native mode4 same-format source sampling, before the plain RGBX
+/// destination operation. Two immutable inputs are source data (signed
+/// XY/phase map and signed wave table), not CPU-composited frame pixels.
+#[derive(Debug,Clone,Copy,PartialEq)]
+pub struct NativeRgbxVectorSample{
+    pub map_texture:TextureId,
+    pub wave_texture:TextureId,
+    pub wave_count:u32,
+    pub clip_xy:bool,
+}
 /// Native intermediate sampling before the existing exact RGBX router.
 /// Source-qualified fixed16 inverse map at the actual clipped raster.
 /// Original nearest and signed two-stage Q4 bilinear are explicit, never
@@ -283,6 +304,7 @@ pub enum RenderCommand {
         native_rgbx_transition: Option<NativeRgbxTransition>,
         native_rgbx_mask: Option<NativeRgbxMask>,
         native_rgbx_fixed16_sample: Option<NativeRgbxFixed16Sample>,
+        native_rgbx_vector_sample: Option<NativeRgbxVectorSample>,
         rotation_degrees: f32,
         /// Optional affine destination footprint in virtual/game coordinates,
         /// ordered TL, BL, BR, TR. Native mode 5 supplies this directly from

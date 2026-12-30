@@ -1394,6 +1394,7 @@ struct RuntimeTraceApi {
     native_projection_mips: BTreeMap<i32, native_projected_source::ProjectionMipCache>,
     native_mode6_rasters: BTreeMap<i32, native_sprite_perspective::Mode6Raster>,
     native_vm_effect_bindings: BTreeMap<i32, [(i32, u64); 2]>,
+    native_sprite_vectors:BTreeMap<i32,native_graph::NativeSpriteVectorState>,
     icon_input_chains: BTreeMap<i32, native_input_chain::InputChain>,
     native_sprite_masks: BTreeMap<i32, native_sprite_mask::SpriteMask>,
     native_vm_effect_revision: u64,
@@ -1918,6 +1919,7 @@ impl RuntimeTraceApi {
             native_projection_mips: BTreeMap::new(),
             native_mode6_rasters: BTreeMap::new(),
             native_vm_effect_bindings: BTreeMap::new(),
+            native_sprite_vectors:BTreeMap::new(),
             icon_input_chains: BTreeMap::new(),
             native_sprite_masks: BTreeMap::new(),
             native_vm_effect_revision: 0,
@@ -5041,6 +5043,8 @@ impl RuntimeTraceApi {
             }
             removed = true;
         }
+        self.native_sprite_vectors.remove(&object);
+        self.native_vm_effect_bindings.remove(&object);
         for key in [
             format!("runtime:backf:{object}:primary"),
             format!("runtime:backf:{object}:secondary"),
@@ -5049,6 +5053,7 @@ impl RuntimeTraceApi {
             format!("runtime:effector:{object}"),
             format!("runtime:sprite-filter:{object}"),
             format!("runtime:sprite-mask:{object}"),
+            format!("runtime:sprite-mask-source:{object}"),
             format!("runtime:sprite-mode6:{object}"),
             format!("runtime:sprite-mode5:{object}:cache"),
             format!("runtime:sprite-mode5-raster:{object}"),
@@ -5059,6 +5064,8 @@ impl RuntimeTraceApi {
             format!("runtime:backml:{object}"),
             format!("runtime:background-effect:{object}"),
             format!("runtime:vm-effect:{object}"),
+            format!("runtime:sprite-mode4:{object}:map"),
+            format!("runtime:sprite-mode4:{object}:waves"),
             format!("runtime:masked-node:{object}"),
             format!("runtime:transition:{object}"),
         ] {
@@ -7706,9 +7713,10 @@ impl RuntimeTraceApi {
         self.audio_requests.extend(commands);
     }
 
-    fn tick_timelines(&mut self, elapsed_ms: u64) {
-        self.tick_mode6_rasters();
-        self.flush_native_backml();
+    // A VM-side vector/wave mutation may precede a Graph91 capture in
+    // the same interpreter step. Resolve its actual input descriptors
+    // once before either requested capture or ordinary presentation.
+    fn refresh_pending_vm_effect_sources(&mut self){
         if self.native_vm_effect_revision != self.effects.vector_revision {
             self.native_vm_effect_revision = self.effects.vector_revision;
             let objects = self
@@ -7717,9 +7725,15 @@ impl RuntimeTraceApi {
                 .copied()
                 .collect::<Vec<_>>();
             for object in objects {
-                let _ = self.graph90_refresh_vm_effect(object);
+                let _ = self.graph90_refresh_vm_effect_inputs(object);
             }
         }
+    }
+
+    fn tick_timelines(&mut self, elapsed_ms: u64) {
+        self.tick_mode6_rasters();
+        self.flush_native_backml();
+        self.refresh_pending_vm_effect_sources();
         let maps = self.native_maps.keys().copied().collect::<Vec<_>>();
         for object in maps {
             self.refresh_native_map(object);
@@ -8901,6 +8915,22 @@ impl RuntimeTraceApi {
         let state = self.graph_transition_nodes.get_mut(&node)?;
         state.materialized_format = None;
         let transition = *state;
+        if self.native_host_plan_enabled{
+            // Actual native mode1 consumes live bitmap descriptors. The
+            // strict renderer binds both directly; do not generate a
+            // rounded CPU crossfade merely to label the Sprite layer.
+            if !self.native_transition_bindings_current(node){return None;}
+            let (key,region)=self.resource_image_region(transition.primary_resource).map(|(k,r)|(k.to_owned(),r))?;
+            let (second,other)=self.resource_image_region(transition.secondary_resource).map(|(k,r)|(k.to_owned(),r))?;
+            if region.width!=other.width||region.height!=other.height{return None;}
+            self.ensure_graph_image_materialized(&key);self.ensure_graph_image_materialized(&second);
+            if let Some(layer)=self.graph_layers.get_mut(&node){
+                layer.key=key.clone();layer.width=region.width;layer.height=region.height;layer.src_x=region.x;layer.src_y=region.y;
+            }
+            if let Some(source)=self.graph_node_sources.get_mut(&node){*source=(key.clone(),region);}
+            self.graph_redraw_requested.get_or_insert(false);
+            return Some(key);
+        }
         if let Some((pk, _)) = self
             .resource_image_region(transition.primary_resource)
             .map(|(k, r)| (k.to_string(), r))
@@ -9179,17 +9209,20 @@ impl RuntimeTraceApi {
             render_priority,
             blend_selector,
             materialized_format: None,
+            native_generations:if self.native_host_plan_enabled{
+                let (Some(p),Some(s))=(self.graph_resources.get(&primary_resource),self.graph_resources.get(&secondary_resource))else{return false;};
+                Some([p.generation,s.generation])
+            }else{None},
         };
         self.graph_transition_nodes.insert(node, transition);
         let Some(key) = self.update_transition_node_image(node) else {
             self.graph_transition_nodes.remove(&node);
             return false;
         };
-        let (width, height) = self
-            .graph_images
-            .get(&key)
-            .map(|image| (image.width as f32, image.height as f32))
-            .unwrap_or_default();
+        let region=if self.native_host_plan_enabled{self.resource_image_region(primary_resource).map(|(_,r)|r)}
+            else{self.graph_images.get(&key).map(|image|RuntimeClipRect{x:0.0,y:0.0,width:image.width as f32,height:image.height as f32})};
+        let Some(region)=region else{return false;};
+        let (width,height)=(region.width,region.height);
         self.text_nodes.remove(&node);
         // 90:58 configures the existing CDspObjSprite itself. It does not
         // allocate a child/generic transition node under current_graph_object.
@@ -9212,8 +9245,8 @@ impl RuntimeTraceApi {
                 y: y as f32,
                 width,
                 height,
-                src_x: 0.0,
-                src_y: 0.0,
+                src_x: region.x,
+                src_y: region.y,
                 opacity: 1.0,
                 z: render_priority,
                 // 90:58 configures a real CDspObjSprite. Visibility belongs
@@ -9238,12 +9271,7 @@ impl RuntimeTraceApi {
         self.record_graph_node_source(
             node,
             layer_key,
-            RuntimeClipRect {
-                x: 0.0,
-                y: 0.0,
-                width,
-                height,
-            },
+            region,
         );
         let has_text = self.configure_transition_bitmap_text_node(
             node,
@@ -9453,6 +9481,9 @@ impl RuntimeTraceApi {
                     _=>None,
                 })==Some(&1);
         }
+        if self.native_host_plan_enabled&&let Some(transition)=self.graph_transition_nodes.get(&display_object){
+            return self.bitmap_formats.get(&transition.primary_resource)==Some(&1);
+        }
         self.graph_object_properties
             .get(&display_object)
             .and_then(|properties| properties.format_resource)
@@ -9564,6 +9595,7 @@ impl RuntimeTraceApi {
     fn sprite_uses_plain_bitmap_draw(&self,owner:i32)->bool {
         match self.graph90_sprite_mode(owner) {
             Some(0)=>true,
+            Some(3)=>self.native_host_plan_enabled&&self.sprite_mask_binding_current(owner)&&self.sprite_mask_threshold(owner).is_some_and(|p|p>=256),
             Some(2)=>self.graph_object_properties.get(&owner).is_some_and(|p|
                 p.mode2_native_raster.is_some_and(|r|r.identity())
                 &&p.mode2_primary_generation.is_some_and(|generation|p.format_resource.and_then(|bitmap|
@@ -9795,7 +9827,7 @@ impl RuntimeTraceApi {
             || (matches!(item.blend_mode,2|3|4|5|6|7|8|9|0x21..=0x27|0x40|0x41|0x80|0xc0|0xc1|0xf0|0xff)
                 && (!self.graph_object_is_drawable(owner)||layer.opacity!=1.0))
             || layer.target_surface.is_some() || layer.scale_x != 1.0 || layer.scale_y != 1.0
-            || self.native_sprite_masks.contains_key(&owner)
+            || (self.native_sprite_masks.contains_key(&owner)&&!self.sprite_uses_plain_bitmap_draw(owner))
             || self.aux_masked_sprites.contains_key(&owner)
             || self.native_filters.contains_key(&owner)
         { return false; }
@@ -9853,7 +9885,65 @@ impl RuntimeTraceApi {
             parameter:state.mask_parameter,transparency,control})
     }
 
-    fn direct_rgbx_transition_sources(&self, item: &RuntimeGraphDrawItem) -> Option<graph::DirectRgbxTransitionSources> {
+    fn refresh_native_transition_sources(&mut self){
+        if !self.native_host_plan_enabled{return;}
+        let changed=self.graph_transition_nodes.iter().filter_map(|(&owner,transition)|{
+            if !self.native_transition_bindings_current(owner){return None;}
+            let (key,region)=self.resource_image_region(transition.primary_resource)?;
+            let layer=self.graph_layers.get(&owner)?;
+            (layer.key!=key||layer.src_x!=region.x||layer.src_y!=region.y||layer.width!=region.width||layer.height!=region.height).then_some(owner)
+        }).collect::<Vec<_>>();
+        for owner in changed{self.update_transition_node_image(owner);}
+    }
+
+    fn native_transition_bindings_current(&self,owner:i32)->bool{
+        self.graph_transition_nodes.get(&owner).is_none_or(|transition|transition.native_generations.is_none_or(|generations|
+            [transition.primary_resource,transition.secondary_resource].iter().zip(generations)
+                .all(|(id,generation)|self.graph_resources.get(id).is_some_and(|r|r.generation==generation))))
+    }
+
+    /// Original 42AEF9 unfiltered main-display mode1. Raw 0/1/20
+    /// enters 40CE20 even when it refuses non-format2 inputs; other
+    /// selectors use the same-format intermediate 40D1D0.
+    fn native_mode1_sources(&self,item:&RuntimeGraphDrawItem)->Option<graph::NativeMode1Sources>{
+        let owner=item.owner_object?;
+        if !self.native_host_plan_enabled||self.display_tree.kind(owner)!=Some(NativeDisplayKind::Sprite)
+            ||self.graph90_sprite_mode(owner)!=Some(1)||item.hit_id!=owner||!self.native_transition_bindings_current(owner)
+            ||item.rotation_degrees!=0.0||item.destination_quad.is_some()
+            ||item.width!=item.src_width||item.height!=item.src_height||item.width<=0.0||item.height<=0.0
+            ||![item.x,item.y,item.width,item.height,item.src_x,item.src_y].iter().all(|v|v.is_finite()&&v.fract()==0.0)
+            ||item.clip.is_some_and(|c|![c.x,c.y,c.width,c.height].iter().all(|v|v.is_finite()&&v.fract()==0.0))
+            ||self.native_sprite_masks.contains_key(&owner)||self.aux_masked_sprites.contains_key(&owner)
+            ||self.native_filters.contains_key(&owner)||self.native_sprite_filtered_draws.contains_key(&owner)
+            ||self.linked_sprite_draws.contains_key(&owner){return None;}
+        let layer=self.graph_layers.get(&owner)?;
+        let properties=self.graph_object_properties.get(&owner)?;
+        if layer.target_surface.is_some()||layer.opacity!=1.0||layer.scale_x!=1.0||layer.scale_y!=1.0
+            ||properties.aux_resource.is_some()||properties.properties.range(0x1100..=0x110f)
+                .any(|(_, &(packed,_))| ((packed as u32>>8)&255)!=0){return None;}
+        let transition=self.graph_transition_nodes.get(&owner)?;
+        if transition.native_generations.is_none()||!matches!(transition.blend_selector,-1..=3)||!(0..=256).contains(&transition.alpha_multiplier){return None;}
+        let (primary_key,primary_rect)=self.resource_image_region(transition.primary_resource)?;
+        let (secondary_key,secondary_rect)=self.resource_image_region(transition.secondary_resource)?;
+        let sf=*self.bitmap_formats.get(&transition.primary_resource)?;
+        let tf=*self.bitmap_formats.get(&transition.secondary_resource)?;
+        if !matches!(sf,1|2)||!matches!(tf,1|2)||item.ignore_source_alpha!=(sf==1)||item.key!=primary_key
+            ||item.src_x!=primary_rect.x||item.src_y!=primary_rect.y
+            ||[primary_rect,secondary_rect].iter().any(|r|r.width!=item.width||r.height!=item.height
+                ||![r.x,r.y].iter().all(|v|v.is_finite()&&v.fract()==0.0)){return None;}
+        let parameter=self.native_rgbx_parameter(item)?;
+        let kind=if matches!(item.blend_mode,0|1|0x20){
+            if sf==2&&tf==2{graph::NativeTransitionKind::DirectArgb}else{graph::NativeTransitionKind::DirectNoop}
+        }else if sf==1&&tf==1&&matches!(item.blend_mode,2|3|4|5|6|7|8|9|0x21..=0x27|0x40|0x41|0x80|0xc0|0xc1|0xf0|0xff)
+            &&!(item.blend_mode==0xff&&parameter==3){
+            graph::NativeTransitionKind::RgbCache
+        }else{return None;};
+        Some(graph::NativeMode1Sources {primary_key:primary_key.to_owned(),primary_rect,
+            secondary_key:secondary_key.to_owned(),secondary_rect,mix:transition.alpha_multiplier as u16,parameter,kind})
+    }
+
+    fn direct_rgbx_transition_sources(&self, item: &RuntimeGraphDrawItem) -> Option<graph::NativeMode1Sources> {
+        if self.native_host_plan_enabled{return self.native_mode1_sources(item).filter(|s|s.kind==graph::NativeTransitionKind::DirectArgb);}
         let owner = item.owner_object?;
         if self.display_tree.kind(owner)!=Some(NativeDisplayKind::Sprite)
             || self.graph90_sprite_mode(owner)!=Some(1) || !matches!(item.blend_mode,0|1|0x20)
@@ -9883,8 +9973,8 @@ impl RuntimeTraceApi {
             || [primary_rect,secondary_rect].iter().any(|r| r.width!=item.width||r.height!=item.height
                 || ![r.x,r.y,r.width,r.height].iter().all(|v|v.is_finite()&&v.fract()==0.0))
         { return None; }
-        Some(graph::DirectRgbxTransitionSources { primary_key:primary_key.to_owned(), primary_rect,
-            secondary_key:secondary_key.to_owned(), secondary_rect, mix:transition.alpha_multiplier as u16, parameter:self.native_rgbx_parameter(item)? })
+        Some(graph::NativeMode1Sources { primary_key:primary_key.to_owned(), primary_rect,
+            secondary_key:secondary_key.to_owned(), secondary_rect, mix:transition.alpha_multiplier as u16, parameter:self.native_rgbx_parameter(item)?,kind:graph::NativeTransitionKind::DirectArgb })
     }
 
     fn graph_draw_items(&self) -> Vec<RuntimeGraphDrawItem> {
@@ -10246,8 +10336,10 @@ impl RuntimeTraceApi {
             // intensity (not invisible). Keep that endpoint only for the
             // source-proven untransformed native Sprite route.
             let visible_native_endpoint=matches!(item.blend_mode,0|2|3|4|5|6|7|8|9|0x40|0x41|0x80|0xc0|0xc1|0xff)
-                && self.native_rgbx_parameter_draw(&item)==Some(256)
-                &&!(item.blend_mode==0&&self.native_sprite_fixed16_sample(&item,true).is_some_and(|sample|sample.direct_alpha));
+                && ((self.native_rgbx_parameter_draw(&item)==Some(256)
+                    &&!(item.blend_mode==0&&self.native_sprite_fixed16_sample(&item,true).is_some_and(|sample|sample.direct_alpha)))
+                    ||self.native_mode1_sources(&item).is_some_and(|source|source.parameter==256)
+                    ||self.native_sprite_mask_draw(&item).is_some_and(|source|!source.direct&&source.parameter==256));
             // The real plain mode-0 0x80 router discards p altogether;
             // a still-drawable Sprite at p256 is a copy, not hidden. F0
             // p256 is a no-op; C0/C1 p256 are the fade endpoints.
@@ -10706,6 +10798,7 @@ impl RuntimeTraceApi {
             return false;
         }
         if let Some(object) = layer.owner_object {
+            if !self.native_transition_bindings_current(object){return false;}
             if !self.projected_bindings_current(object) {
                 return false;
             }
@@ -10714,8 +10807,7 @@ impl RuntimeTraceApi {
             {
                 return false;
             }
-            if layer.key.starts_with("runtime:sprite-mask:")
-                && !self.sprite_mask_binding_current(object)
+            if !self.sprite_mask_binding_current(object)
             {
                 return false;
             }
@@ -10724,7 +10816,7 @@ impl RuntimeTraceApi {
             {
                 return false;
             }
-            if layer.key.starts_with("runtime:vm-effect:")
+            if (layer.key.starts_with("runtime:vm-effect:")||self.native_host_plan_enabled&&self.graph90_sprite_mode(object)==Some(4))
                 && self
                     .native_vm_effect_bindings
                     .get(&object)
@@ -10805,6 +10897,14 @@ impl RuntimeTraceApi {
             || node.text.is_empty()
         {
             return false;
+        }
+        if self.native_host_plan_enabled&&let Some(owner)=node.owner_object
+            &&let Some(transition)=self.graph_transition_nodes.get(&owner){
+            if !self.native_transition_bindings_current(owner){return false;}
+            if self.graph_object_properties.get(&owner).is_some_and(|p|matches!(p.blend_mode,0|1|0x20))
+                &&[transition.primary_resource,transition.secondary_resource].iter().any(|id|self.bitmap_formats.get(id)!=Some(&2)){
+                return false;
+            }
         }
         if node.target_surface.is_some_and(|surface| {
             !self.window_text_visible(surface) || self.graph_surfaces
@@ -17678,6 +17778,186 @@ mod input_tests {
             assert_eq!([item.x as i32,item.y as i32,item.width as i32,item.height as i32],rect,"{label}");
             let affine=api.native_sprite_fixed16_sample(&item,true).unwrap();
             assert_eq!((affine.destination,affine.start_q16,affine.step_x_q16,affine.step_y_q16),(dest,start,dx,dy),"{label}");
+        }
+    }
+
+    #[test]
+    fn strict_native_mode1_source_roles_noop_and_cache_capture(){
+        use super::graph::NativeTransitionKind;
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.screen_width=6;api.screen_height=2;
+        let call=|api:&mut super::RuntimeTraceApi,group,id,args:&[i32]|call_graph(api,group,id,&mut args.iter().copied().map(Value::Int).collect()).unwrap();
+        let bg=[30u8,180,90,255];
+        api.store_runtime_bitmap(1400,DecodedImage{width:6,height:2,rgba:bg.repeat(12)},1);
+        call(&mut api,0x90,0x40,&[1400]);call(&mut api,0x90,0x4c,&[1,1]);
+        let a=[[220u8,25,80,200],[10,220,200,255],[200,40,250,1],[5,90,200,128],[50,90,10,254],[100,90,60,0]];
+        let b=[[20u8,200,150,0],[180,20,30,128],[90,60,10,255],[211,40,36,1],[200,10,210,200],[240,220,160,253]];
+        let c=[[120u8,40,100,90];6];
+        for (id,sf,data) in [(1401,1,a),(1402,1,b),(1403,2,a),(1404,2,b),(1405,1,c)]{
+            api.store_runtime_bitmap(id,DecodedImage{width:3,height:2,rgba:data.concat()},sf);
+        }
+        let Value::Int(sprite)=call(&mut api,0x90,0x50,&[])else{panic!("Sprite");};
+        let Value::Int(other)=call(&mut api,0x90,0x50,&[])else{panic!("Sprite");};
+        for (first,second,raw,t,p,kind) in [
+            (1401,1402,1,27,27,NativeTransitionKind::DirectNoop),(1401,1402,0,256,256,NativeTransitionKind::DirectNoop),
+            (1401,1404,0x20,128,0,NativeTransitionKind::DirectNoop),
+            (1401,1402,0x80,0,128,NativeTransitionKind::RgbCache),(1401,1402,0x80,27,0,NativeTransitionKind::RgbCache),
+            (1401,1402,0x80,128,0,NativeTransitionKind::RgbCache),(1401,1402,0x80,255,0,NativeTransitionKind::RgbCache),
+            (1401,1402,0x80,256,0,NativeTransitionKind::RgbCache),(1401,1402,0xf0,27,128,NativeTransitionKind::RgbCache),
+            (1403,1404,1,0,27,NativeTransitionKind::DirectArgb),(1403,1404,1,128,27,NativeTransitionKind::DirectArgb),
+            (1403,1404,0,255,256,NativeTransitionKind::DirectArgb),
+            (1403,1404,0x20,256,0,NativeTransitionKind::DirectArgb),
+            (1401,1402,2,128,256,NativeTransitionKind::RgbCache),(1401,1402,0xc1,27,128,NativeTransitionKind::RgbCache),
+            (1401,1402,0xff,128,0,NativeTransitionKind::RgbCache)]{
+            call(&mut api,0x90,0x58,&[sprite,-1,0,first,second,t,p,100,0]);
+            call(&mut api,0x90,0x38,&[sprite,1,raw,0]);
+            call(&mut api,0x90,0x54,&[sprite,1]);
+            api.sync_display_tree_from_runtime();
+            let item=api.graph_output_draw_items().into_iter().find(|i|i.owner_object==Some(sprite)).unwrap_or_else(||panic!("real mode1 Sprite raw{raw} pair{first}/{second} mix{t} p{p}, layer={:?}, drawable={}, current={}, properties={:?}",
+                api.graph_layers.get(&sprite),api.graph_object_is_drawable(sprite),api.native_transition_bindings_current(sprite),api.graph_object_properties.get(&sprite)));
+            let receipt=api.native_mode1_sources(&item).expect("exact source role");
+            assert_eq!((receipt.kind,receipt.mix),(kind,t as u16));
+            assert_eq!(receipt.primary_key,api.resolve_resource_key(first).unwrap());
+            assert_eq!(receipt.secondary_key,api.resolve_resource_key(second).unwrap());
+            assert!(!api.graph_images.contains_key(&format!("runtime:transition:{sprite}")));
+            // Another owner sharing the exact same primary, but distinct
+            // secondary role and parameter, must never alias this draw.
+            call(&mut api,0x90,0x58,&[other,3,0,1401,1405,128,0,101,0]);
+            call(&mut api,0x90,0x38,&[other,1,0x80,0]);
+            call(&mut api,0x90,0x54,&[other,1]);api.sync_display_tree_from_runtime();
+            let item=api.graph_output_draw_items().into_iter().find(|i|i.owner_object==Some(other)).unwrap();
+            let second_role=api.native_mode1_sources(&item).unwrap();
+            assert_eq!(second_role.secondary_key,api.resolve_resource_key(1405).unwrap());
+            call(&mut api,0x90,0x11,&[1406,6,2,1]);
+            assert_eq!(call(&mut api,0x91,0x05,&[1406,0,0,32767]),Value::Int(0));
+            let mut expected=bg.repeat(12);
+            let mix=|a:i32,b:i32,t:i32|a+(((b-a)*t)>>8);
+            for y in 0..2usize{for x in 0..2usize{
+                let i=y*3+x+1;let at=(y*6+x)*4;
+                if kind==NativeTransitionKind::RgbCache{
+                    for k in 0..3{
+                        let m=mix(i32::from(a[i][k]),i32::from(b[i][k]),t);
+                        expected[at+k]=match raw{
+                            0xf0=>(m+(((i32::from(bg[k])-m)*(p>>1))>>7)) as u8,
+                            2=>(i32::from(bg[k])+((m*p)>>8)).min(255) as u8,
+                            0xc1=>((m*(256-p)+255*p)>>8) as u8,
+                            0xff=>if k==2{m as u8}else{0},
+                            _=>m as u8,
+                        };
+                    }
+                }else if kind==NativeTransitionKind::DirectArgb{
+                    let p=if raw==0{0}else{p};
+                    let aw=(i32::from(a[i][3])*(256-p))>>8;let bw=(i32::from(b[i][3])*(256-p))>>8;
+                    let alpha=mix(aw,bw,t);if alpha==0{continue;}
+                    for k in 0..3{
+                        let color=mix((i32::from(a[i][k])*aw)>>8,(i32::from(b[i][k])*bw)>>8,t);
+                        expected[at+k]=(((i32::from(bg[k])*(256-alpha))>>8)+color) as u8;
+                    }
+                }
+            }}
+            for y in 0..2usize{for x in 0..3usize{
+                let i=y*3+x;let at=(y*6+x+3)*4;
+                for k in 0..3{expected[at+k]=mix(i32::from(a[i][k]),i32::from(c[i][k]),128) as u8;}
+            }}
+            assert_eq!(api.graph_bitmap_pixels(1406).unwrap().rgba,expected,"raw{raw} pair{first}/{second} mix{t} p{p}");
+        }
+        call(&mut api,0x90,0x58,&[sprite,0,0,1403,1404,128,0,100,0]);
+        call(&mut api,0x90,0x38,&[sprite,1,0x80,0]);api.sync_display_tree_from_runtime();
+        let item=api.graph_output_draw_items().into_iter().find(|i|i.owner_object==Some(sprite)).unwrap();
+        assert!(api.native_mode1_sources(&item).is_none(),"hardware-dependent ARGB cache must not be approved");
+        call(&mut api,0x90,0x11,&[1406,6,2,1]);
+        let rejected=call_graph(&mut api,0x91,0x05,&mut [1406,0,0,32767].map(Value::Int).to_vec());
+        assert!(rejected.is_err(),"unknown native ARGB cache must not silently complete an explicit capture");
+        let _=super::snapshot::take_raster_error();
+        call(&mut api,0x90,0x11,&[1403,3,2,2]);
+        api.sync_display_tree_from_runtime();
+        assert!(api.graph_output_draw_items().iter().all(|i|i.owner_object!=Some(sprite)));
+    }
+
+    #[test]
+    fn actual_native_mode4_vector_q4_capture_and_input_lifetimes(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.screen_width=5;api.screen_height=3;
+        let call=|api:&mut super::RuntimeTraceApi,group,id,args:&[i32]|call_graph(api,group,id,&mut args.iter().copied().map(Value::Int).collect()).unwrap();
+        let bg=[30u8,180,90,255];
+        api.store_runtime_bitmap(1300,DecodedImage{width:5,height:3,rgba:bg.repeat(15)},1);
+        call(&mut api,0x90,0x40,&[1300]);call(&mut api,0x90,0x4c,&[1,1]);
+        let source:Vec<u8>=(0..15).flat_map(|i|[17*i+1,200-7*i,3+11*i,20+13*i].map(|v|v as u8)).collect();
+        call(&mut api,0x90,0x11,&[1302,5,3,6]);
+        // 16-sample sine cycle repeated twice. Authored axis phases
+        // are multiples of four, thus exactly [0,6,0,-6].
+        call(&mut api,0x92,0x00,&[0,4,6,1,2]);
+        let Value::Int(sprite)=call(&mut api,0x90,0x50,&[])else{panic!("Sprite");};
+        for sf in [1,2]{
+            api.store_runtime_bitmap(1301,DecodedImage{width:5,height:3,rgba:source.clone()},sf);
+            call(&mut api,0x92,0x11,&[1302,0]);
+            call(&mut api,0x90,0x5b,&[sprite,-1,0,1301,1302,5,0,256,128,100]);
+            call(&mut api,0x90,0x54,&[sprite,1]);
+            let map_key=format!("runtime:sprite-mode4:{sprite}:map");
+            let wave_key=format!("runtime:sprite-mode4:{sprite}:waves");
+            let mut prev_mode=0;
+            let mut map_revision=api.graph_image_revisions[&map_key];
+            for (mode,clip,amp,offset) in [(0,0,256,0),(0,1,128,1),(1,0,256,0),(2,1,128,1),(3,0,27,0),(3,1,256,1)]{
+                if prev_mode!=mode{call(&mut api,0x92,0x11,&[1302,mode]);}
+                call(&mut api,0x91,0x0a,&[0x80111600u32 as i32,clip]);
+                call(&mut api,0x90,0x38,&[sprite,0x100,amp,offset]);
+                call(&mut api,0x90,0x11,&[1303,5,3,1]);
+                // No tick: Graph91 must refresh actual changed input
+                // descriptors within this interpreter operation.
+                assert_eq!(call(&mut api,0x91,0x05,&[1303,0,0,32767]),Value::Int(0));
+                api.sync_display_tree_from_runtime();
+                let item=api.graph_output_draw_items().into_iter().find(|i|i.owner_object==Some(sprite)).expect("visible vector Sprite");
+                let (receipt,p)=api.native_sprite_vector_draw(&item).expect("qualified mode4");
+                assert_eq!(p,128);assert_eq!(receipt.clip_xy,clip==1);assert_eq!(receipt.wave_count,20);
+                assert_eq!(item.key,api.resolve_resource_key(1301).unwrap());
+                assert_eq!(api.graph_images[&item.key].rgba,source);
+                assert!(!api.graph_images.contains_key(&format!("runtime:vm-effect:{sprite}")));
+                assert_eq!(api.graph_image_revisions[&map_key]==map_revision,prev_mode==mode);
+                map_revision=api.graph_image_revisions[&map_key];prev_mode=mode;
+                let waves=&api.graph_images[&wave_key].rgba;
+                assert_eq!(waves.len(),80);
+                let mut expected=bg.repeat(15);
+                let fetch=|x:i32,y:i32|->[u8;4]{
+                    if clip!=0&&(x<0||x>=5||y<0||y>=3){return [0;4];}
+                    let index=y*5+x;if !(0..15).contains(&index){return [0;4];}
+                    source[index as usize*4..index as usize*4+4].try_into().unwrap()
+                };
+                for y in 0..3i32{for x in 0..4i32{
+                    let vx=x+1;
+                    let phase=if matches!(mode,0|3){y}else{vx};
+                    let phase=(phase-offset).rem_euclid(4);
+                    let wave=([0,6,0,-6][phase as usize]*amp)>>8;
+                    let q=wave*32767;let shift=q>>16;let fraction=(q>>12)&15;
+                    let (dx,dy,fx,fy)=if matches!(mode,0|2){(shift,0,fraction,0)}else{(0,shift,0,fraction)};
+                    let (sx,sy)=(vx+dx,y+dy);
+                    let a=fetch(sx,sy);let b=fetch(sx+1,sy);let c=fetch(sx,sy+1);let d=fetch(sx+1,sy+1);
+                    let lerp=|a:i32,b:i32,t:i32|a+(((b-a)*t)>>4);
+                    let sample:[i32;4]=std::array::from_fn(|i|lerp(lerp(i32::from(a[i]),i32::from(b[i]),fx),
+                        lerp(i32::from(c[i]),i32::from(d[i]),fx),fy));
+                    let at=(y as usize*5+x as usize)*4;
+                    for i in 0..3{
+                        let dst=i32::from(bg[i]);
+                        expected[at+i]=if sf==1{(sample[i]+(((dst-sample[i])*64)>>7)) as u8}
+                            else{(dst+(((sample[i]-dst)*((sample[3]>>1)>>1))>>7)) as u8};
+                    }
+                }}
+                assert_eq!(api.graph_bitmap_pixels(1303).unwrap().rgba,expected,"sf{sf} mode{mode} clip{clip} amp{amp} offset{offset}");
+            }
+            let prior_wave=api.graph_images[&wave_key].clone();
+            let prior_wave_revision=api.graph_image_revisions[&wave_key];
+            call(&mut api,0x92,0x00,&[0,4,20,1,2]);
+            call(&mut api,0x92,0x11,&[1302,0]);
+            api.refresh_pending_vm_effect_sources();
+            assert_eq!(api.graph_images[&wave_key],prior_wave);
+            assert_eq!(api.graph_image_revisions[&wave_key],prior_wave_revision);
+            call(&mut api,0x90,0x38,&[sprite,0x100,256,1]);
+            assert_ne!(api.graph_images[&wave_key],prior_wave);
+            call(&mut api,0x92,0x00,&[0,4,6,1,2]);
+            call(&mut api,0x90,0x11,&[1301,5,3,sf]);
+            api.sync_display_tree_from_runtime();
+            assert!(api.graph_output_draw_items().iter().all(|i|i.owner_object!=Some(sprite)));
         }
     }
 
@@ -35862,6 +36142,7 @@ fn push_fit_texture_command(
         native_rgbx_transition: None,
         native_rgbx_mask: None,
         native_rgbx_fixed16_sample: None,
+        native_rgbx_vector_sample: None,
         rotation_degrees: 0.0,
         destination_quad: None,
         linear_sampling: true,
