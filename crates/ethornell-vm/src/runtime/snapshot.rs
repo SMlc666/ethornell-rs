@@ -765,7 +765,7 @@ fn draw_runtime_region(
         // same source operation on demand. Ordinary strict GPU presentation
         // never enters this CPU snapshot path or materializes a faded copy.
         if composite_direct_backf_mask(api,out,src,&item,origin)||composite_direct_backf_sentinel(api,out,src,&item,origin)
-            ||composite_native_mode2_axis(api,out,src,&item,origin) {continue;}
+            ||composite_native_fixed16_sprite(api,out,src,&item,origin) {continue;}
         let item = translated_item(item, origin);
         composite_runtime_item(out, src, &item);
     }
@@ -1168,11 +1168,11 @@ fn composite_direct_backf_sentinel(
 /// Script-visible RGBX capture must use the same original sampled
 /// descriptor as ordinary GPU presentation. Only an explicitly requested
 /// bitmap capture allocates this cropped temporary (never a display frame).
-fn composite_native_mode2_axis(
+fn composite_native_fixed16_sprite(
     api:&RuntimeTraceApi,out:&mut DecodedImage,src:&DecodedImage,
     item:&RuntimeGraphDrawItem,origin:[i32;2],
 )->bool{
-    let Some(raster)=api.native_mode2_raster(item,true) else{return false;};
+    let Some(raster)=api.native_sprite_fixed16_raster(item,true) else{return false;};
     let Some(parameter)=api.native_rgbx_parameter_draw(item) else{return false;};
     let item=translated_item(item.clone(),origin);
     let mut x0=item.x.max(0.0);

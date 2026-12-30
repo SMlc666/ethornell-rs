@@ -6,15 +6,19 @@ use std::borrow::Cow;
 pub(crate) struct ProjectionMipCache {
     bindings: Vec<(i32, u64, Vec<DecodedImage>)>,
     materialized: bool,
+    host_level: Option<u32>,
 }
 pub(super) struct ProjectedSource {
     pub image: Option<DecodedImage>,
     pub level: u32,
     pub anchor_shift: i32,
     pub deformed: bool,
+    pub host_mip: Option<[u32;2]>,
 }
 
-/// 419220 averages byte lanes independently, truncating each successive level.
+/// 41DD40/41DD60 averages every byte lane using two PAVGB stages:
+/// rounded vertical pairs, then a rounded horizontal pair. Odd edges
+/// repeat only the available pixel/row, equivalent to one-axis PAVGB.
 fn half_region(source: &DecodedImage, x: usize, y: usize, width: usize, height: usize) -> DecodedImage {
     let mut out = crate::runtime::native_map_filter::blank(width.div_ceil(2) as u32, height.div_ceil(2) as u32);
     if out.width == 0 || out.height == 0 {
@@ -35,11 +39,9 @@ fn half_region(source: &DecodedImage, x: usize, y: usize, width: usize, height: 
                 // Repeating an odd edge preserves the native average.
                 let right = a.len() - 1;
                 for lane in 0..4 {
-                    let total = u16::from(a[0][lane])
-                        + u16::from(a[right][lane])
-                        + u16::from(b[0][lane])
-                        + u16::from(b[right][lane]);
-                    pixel[lane] = (total >> 2) as u8;
+                    let left=(u16::from(a[0][lane])+u16::from(b[0][lane])+1)>>1;
+                    let right=(u16::from(a[right][lane])+u16::from(b[right][lane])+1)>>1;
+                    pixel[lane]=((left+right+1)>>1) as u8;
                 }
             }
         }
@@ -301,14 +303,28 @@ impl RuntimeTraceApi {
                 })
                 .collect::<Option<Vec<_>>>()?;
             self.native_projection_mips
-                .insert(object, ProjectionMipCache { bindings, materialized: !lazy_ok });
+                .insert(object, ProjectionMipCache { bindings, materialized: !lazy_ok, host_level:None });
         }
         let cache = &self.native_projection_mips[&object];
         let level = selected_level(scale).min(cache.bindings[0].2.len() as u32);
         // Mode 5 reads the original GPU texture at level zero. Build its
         // native mip snapshot even on the first bind, without copying level zero.
         if allow_geometry_only && level == 0 && !needs_deformation {
-            return Some(ProjectedSource { image: None, level, anchor_shift: 0, deformed: false });
+            return Some(ProjectedSource { image: None, level, anchor_shift: 0, deformed: false, host_mip:None });
+        }
+        if self.native_host_plan_enabled&&allow_geometry_only&&secondary==-1&&level>0&&!needs_deformation {
+            // The original descriptor's selected mip is a retained source,
+            // not a transformed framebuffer. Publish the exact bitmap only
+            // on cache replacement, selected level change or explicit Graph90:53.
+            let key=format!("runtime:sprite-mode5-mip:{object}");
+            let image=&cache.bindings[0].2[(level-1) as usize];
+            let dimensions=[image.width,image.height];
+            if cache.host_level!=Some(level)||!self.graph_images.contains_key(&key){
+                let image=image.clone();
+                self.store_graph_image(key,image);
+                self.native_projection_mips.get_mut(&object)?.host_level=Some(level);
+            }
+            return Some(ProjectedSource{image:None,level,anchor_shift:0,deformed:false,host_mip:Some(dimensions)});
         }
         let at_level = |i: usize| {
             if level == 0 {
@@ -348,7 +364,11 @@ impl RuntimeTraceApi {
             level,
             anchor_shift,
             deformed,
+            host_mip:None,
         })
+    }
+    pub(super) fn projected_host_mip_current(&self,object:i32,level:u32)->bool {
+        self.projected_bindings_current(object)&&self.native_projection_mips.get(&object).is_some_and(|cache|cache.host_level==Some(level))
     }
     pub(super) fn invalidate_projected_mips(&mut self, object: i32, rect: [i32; 4]) {
         let Some(mut cache) = self.native_projection_mips.remove(&object) else {
@@ -358,6 +378,7 @@ impl RuntimeTraceApi {
             self.native_projection_mips.insert(object, cache);
             return;
         }
+        cache.host_level=None;
         for (id, generation, levels) in &mut cache.bindings {
             if self
                 .graph_resources
@@ -408,6 +429,24 @@ impl RuntimeTraceApi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_mip_odd_edges_and_mixed_byte_lanes_match_two_pavgb_stages(){
+        // Actual original pure bitmap routine (format1 and 2 have the
+        // identical four-byte reduction). Nonuniform 3x3 includes odd
+        // right/bottom edges and asymmetric rounding along each axis.
+        let source=DecodedImage{width:3,height:3,rgba:vec![
+            0,1,2,3, 1,2,3,4, 7,8,9,10,
+            2,3,4,5, 0,0,0,0, 255,254,253,252,
+            10,11,12,13, 11,12,13,14, 80,90,100,110,
+        ]};
+        let first=half(&source);
+        assert_eq!((first.width,first.height),(2,2));
+        assert_eq!(first.rgba,vec![1,2,3,3,131,131,131,131,11,12,13,14,80,90,100,110]);
+        let second=half(&first);
+        assert_eq!((second.width,second.height),(1,1));
+        assert_eq!(second.rgba,vec![56,59,62,65]);
+    }
 
     #[test]
     fn gpu_only_moves_skip_pixels_but_keep_eager_mips_and_mode6_source() {

@@ -804,7 +804,12 @@ fn authored_window_rgbx_reference_matrix(){
 #[test]
 fn authored_mode2_axis_reference_matrix(){
     use serde_json::json;
-    let output=std::env::var_os("ETHORNELL_MODE2_AXIS_REFERENCE_DIR").map(std::path::PathBuf::from);
+    let projected_output=std::env::var_os("ETHORNELL_MODE5_RAW_REFERENCE_DIR").map(std::path::PathBuf::from);
+    let mip_output=std::env::var_os("ETHORNELL_MODE5_MIP_REFERENCE_DIR").map(std::path::PathBuf::from);
+    let projected=projected_output.is_some();
+    let mip=mip_output.is_some();
+    assert!(!(projected&&mip),"Independent reference outputs must not alias");
+    let output=mip_output.or(projected_output).or_else(||std::env::var_os("ETHORNELL_MODE2_AXIS_REFERENCE_DIR").map(std::path::PathBuf::from));
     if let Some(dir)=&output{std::fs::create_dir_all(dir).unwrap();}
     let source=[[[200,0,0,128],[0,200,0,255],[0,0,200,64]],[[121,43,181,254];3]];
     let cases=[
@@ -915,7 +920,78 @@ fn authored_mode2_axis_reference_matrix(){
                 "rect":rect,"destination":dest,"start":start,"step_x":dx,"step_y":dy,"filter":1,"source_format":2,
                 "submission":!matches!(label,"pending-pivot"|"pending-offset"|"pending-coefficients"|"invalid-retained")})));
     }
+    if projected {
+        let mut selected:Vec<_>=[27,29,36,43,44,46,47,49,54,57,61,68].iter().map(|&i|{
+            let mut row=all[i].clone();
+            row.8["mode2_reference_index"]=json!(i);
+            row
+        }).collect();
+        // Exact independently evaluated native projected bounds and
+        // inverse starts consume the *fractional* display origin.
+        for (mode,p,sf,vector,pivot,rotation,rect,dest,start,dx,dy) in [
+            (4,128,2,[-12926976,-9625600],[0,0],0,[5,6,5,3],[5,6,5,3],[-16384,-8192],[32768,0],[0,32768]),
+            (0,256,1,[-13123584,-9756672],[0,0],0,[-1,2,5,3],[0,2,4,3],[16384,-8192],[32768,0],[0,32768]),
+            (1,27,2,[13090816,9773056],[1,0],2949120,[797,596,6,6],[797,596,3,4],[59743,-110059],[23170,23170],[-23170,23170]),
+        ]{
+            selected.push((mode,p,1,sf,dest,start,dx,dy,json!({
+                "mode":mode,"effective":p,"source_format":sf,"vector_q16":vector,"pivot":pivot,"rotation":rotation,
+                "rect":rect,"destination":dest,"start":start,"step_x":dx,"step_y":dy,"filter":1
+            })));
+        }
+        all=selected;
+    }
+    let mut mip_sources=Vec::new();
+    if mip{
+        // Pure original 41DD40 both-format source receipts, independently
+        // verified on odd dimensions and every byte lane; no production
+        // mip builder or producer IR is invoked by this oracle.
+        let mut raw=Vec::new();
+        for y in 0..35{for x in 0..33{raw.extend([x*17+y*3+1,x*5+y*13+2,x*7+y*11+3,x*9+y*2+4].map(|v|v as u8));}}
+        let (mut w,mut h)=(33usize,35usize);
+        for expected in [0x65a70defe520050du64,0x38e5cf7991d7ec3d,0xcf733db7a1691af9,0xac1ae8ecddbcefe4]{
+            let (nw,nh)=(w.div_ceil(2),h.div_ceil(2));
+            let mut reduced=Vec::new();
+            for y in 0..nh{for x in 0..nw{
+                let (x0,x1,y0,y1)=(x*2,(x*2+1).min(w-1),y*2,(y*2+1).min(h-1));
+                for c in 0..4{
+                    let a=u16::from(raw[(y0*w+x0)*4+c]);let b=u16::from(raw[(y0*w+x1)*4+c]);
+                    let d=u16::from(raw[(y1*w+x0)*4+c]);let e=u16::from(raw[(y1*w+x1)*4+c]);
+                    reduced.push((((a+d+1)/2+(b+e+1)/2+1)/2) as u8);
+                }
+            }}
+            assert_eq!(reduced.iter().fold(14695981039346656037u64,|h,&b|(h^u64::from(b)).wrapping_mul(1099511628211)),expected);
+            mip_sources.push(DecodedImage{width:nw as u32,height:nh as u32,rgba:reduced.clone()});
+            raw=reduced;w=nw;h=nh;
+        }
+        // Original 42E2D0 bounds computed from the full raw descriptor,
+        // and 419A10 inverse using the actual selected mip pivot/scale.
+        all.clear();
+        for (mode,p,sf,level,x,y,pivot,rotation,filter,rect,dest,start,dx,dy) in [
+            (4,128,2,1,5,7,[0,0],0,0,[5,7,17,18],[5,7,17,18],[0,0],[65536,0],[0,65536]),
+            (1,27,2,2,797,596,[2,1],2949120,1,[796,590,13,13],[796,590,4,10],[264472,-308002],[46340,46340],[-46340,46340]),
+            (128,0,2,3,0,5,[1,2],-5898240,0,[-4,4,5,6],[0,4,1,6],[-57344,16383],[0,-65536],[65536,0]),
+            (0,128,2,4,3,2,[0,0],-2949120,1,[1,2,4,4],[1,2,4,4],[-92681,92681],[46340,-46340],[46340,46340]),
+            (0,256,1,1,4,6,[2,1],2949120,1,[2,-5,25,24],[2,0,25,19],[250899,-337959],[46340,46340],[-46340,46340]),
+            (2,256,1,2,-1,0,[0,1],0,0,[-1,-1,9,10],[0,0,8,9],[65536,16384],[65536,0],[0,65536]),
+            (255,3,1,3,10,11,[3,2],8847360,0,[7,5,7,8],[7,5,7,8],[441644,155406],[-46340,46340],[-46340,-46340]),
+            (192,85,1,4,799,599,[1,1],0,1,[798,598,4,4],[798,598,2,2],[-61440,-61440],[65536,0],[0,65536]),
+        ]{
+            all.push((mode,p,filter,sf,dest,start,dx,dy,json!({"mode":mode,"effective":p,"source_format":sf,"mip_level":level,
+                "x":x,"y":y,"pivot":pivot,"rotation":rotation,"rect":rect,"destination":dest,"start":start,"step_x":dx,"step_y":dy,"filter":filter})));
+        }
+    }
     for (i,(mode,p,filter,sf,dest,start,step_x,step_y,mut metadata)) in all.into_iter().enumerate(){
+        let pixel=|x:i32,y:i32,sf:i32|-> [u8;4] {
+            if !mip{return pixel(x,y,sf);}
+            let level=metadata["mip_level"].as_u64().unwrap() as usize;
+            let image=&mip_sources[level-1];
+            if x<0||y<0||x>=image.width as i32||y>=image.height as i32{return [0;4];}
+            let at=((y as u32*image.width+x as u32)*4) as usize;
+            let mut p:[u8;4]=image.rgba[at..at+4].try_into().unwrap();
+            if sf==1{p[3]=255;}
+            p
+        };
+
         let [x,y,width,height]=dest;
         let mut rgba=Vec::new();
         for row in 0..height {for col in 0..width{
@@ -935,7 +1011,7 @@ fn authored_mode2_axis_reference_matrix(){
             };
             rgba.extend_from_slice(&sample);
         }}
-        if i==0{assert_eq!(&rgba[..20],&[source[0][0],source[0][1],source[0][1],source[0][2],source[0][2]].concat());}
+        if i==0&&!projected&&!mip{assert_eq!(&rgba[..20],&[source[0][0],source[0][1],source[0][1],source[0][2],source[0][2]].concat());}
         let intermediate=DecodedImage{width:width as u32,height:height as u32,rgba};
         let mut expected=DecodedImage{width:800,height:600,rgba:[30,180,90,255].repeat(800*600)};
         let before=expected.rgba.clone();
@@ -962,10 +1038,10 @@ fn authored_mode2_axis_reference_matrix(){
         metadata["file"]=json!(file);
         records.push(metadata);
     }
-    assert_eq!(records.len(),91);assert!(changed>=75);
+    assert_eq!(records.len(),if mip{8}else if projected{15}else{91});assert!(changed>=if mip{5}else if projected{11}else{75});
     if let Some(dir)=output{
         std::fs::write(dir.join("manifest.json"),serde_json::to_vec_pretty(&json!({
-            "schema":"ethornell.native-mode2-axis-oracle.v1","reference_backend":"native_q16_q4_and_bitmap_blend",
+            "schema":if mip{"ethornell.native-mode5-mip-oracle.v1"}else if projected{"ethornell.native-mode5-raw-oracle.v1"}else{"ethornell.native-mode2-axis-oracle.v1"},"reference_backend":"native_q16_q4_and_bitmap_blend",
             "width":800,"height":600,"cases":records,
         })).unwrap()).unwrap();
     }

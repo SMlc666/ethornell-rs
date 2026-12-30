@@ -22,25 +22,36 @@ pub(crate) const NATIVE_SCREEN_BITMAP: i32 = 3790;
 /// common 42E2D0 bounds routine; 419A10 computes the inverse 16.16 map
 /// independently at the clipped raster origin, then truncates each step.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) struct NativeMode2Raster {
+pub(crate) struct NativeFixed16Raster {
     pub origin:[i32;2],
     pub extent:[i32;2],
     pub source_extent:[i32;2],
+    /// Actual projected fractional destination position consumed by
+    /// 42B767; mode2 always has zero.
+    pub display_fraction_q16:[i32;2],
     pub pivot_q16:[i32;2],
     pub rotation:i32,
     pub scales:[i32;2],
     pub bilinear_q4:bool,
 }
-impl NativeMode2Raster {
+impl NativeFixed16Raster {
     pub(crate) fn from_fixed(width:f32,height:f32,pivot_q16:[i32;2],rotation:i32,scales:[i32;2],bilinear_q4:bool)->Option<Self>{
+        Self::from_projected_fixed(width,height,pivot_q16,rotation,scales,bilinear_q4,[0;2],[0;2])
+    }
+    /// Same 42E2D0 raster bounds for the unadjusted projected source.
+    /// The source uses scaled low words of resolved position for bounds;
+    /// the inverse-map input separately consumes the projected fractional
+    /// display position. Do not conflate the two.
+    pub(crate) fn from_projected_fixed(width:f32,height:f32,pivot_q16:[i32;2],rotation:i32,scales:[i32;2],
+        bilinear_q4:bool,bounds_position:[i32;2],display_fraction_q16:[i32;2])->Option<Self>{
         // Native uses signed 16.16 pivots and positive 16.16 stretch.
         // Bound the actual source/raster and each coordinate before the
         // host's integer shader to avoid truncation/overflow ambiguity.
         if ![width,height].iter().all(|v|v.is_finite()&&v.fract()==0.0&&(1.0..=8192.0).contains(v))
-            || !scales.iter().all(|v|*v>=0) {return None;}
+            || !scales.iter().all(|v|*v>=0)
+            || !display_fraction_q16.iter().all(|v|(0..=65535).contains(v)) {return None;}
         let radians=f64::from(rotation)*std::f64::consts::PI/11_796_480.0;
-        // Use deterministic portable libm (no architecture feature) rather
-        // than the host CRT, whose one-ULP diagonal drift changes Q16/Q4.
+        // Deterministic native-compatible trigonometry across host CRTs.
         let sin=libm::sin(radians);let cos=libm::cos(radians);
         let sx=f64::from(scales[0])/65536.0;let sy=f64::from(scales[1])/65536.0;
         let pivot=pivot_q16.map(|v|f64::from(v)/65536.0);
@@ -54,6 +65,9 @@ impl NativeMode2Raster {
         ];
         let (mut min_x,mut max_x,mut min_y,mut max_y)=(f64::INFINITY,f64::NEG_INFINITY,f64::INFINITY,f64::NEG_INFINITY);
         for (x,y) in corners {min_x=min_x.min(x);max_x=max_x.max(x);min_y=min_y.min(y);max_y=max_y.max(y);}
+        let fraction=|position:i32,scale:i32|f64::from(((i64::from(position)*i64::from(scale)>>16)&65535) as u16)/65536.0;
+        max_x+=fraction(bounds_position[0],scales[0]);
+        min_y-=fraction(bounds_position[1],scales[1]);
         // Original 42E62C..42E6AC checks the low word of the
         // truncated Q16 value, not mathematical floor/ceil on f64.
         // Tiny cardinal-angle residuals must not expand the raster.
@@ -65,7 +79,7 @@ impl NativeMode2Raster {
         let extent=[right-left+1.0,top-bottom+1.0];
         if !origin.iter().all(|v|v.is_finite()&&(-8192.0..=8192.0).contains(v))
             ||!extent.iter().all(|v|v.is_finite()&&(1.0..=8192.0).contains(v)){return None;}
-        Some(Self{origin:origin.map(|v|v as i32),extent:extent.map(|v|v as i32),source_extent:[width as i32,height as i32],pivot_q16,rotation,scales,bilinear_q4})
+        Some(Self{origin:origin.map(|v|v as i32),extent:extent.map(|v|v as i32),source_extent:[width as i32,height as i32],display_fraction_q16,pivot_q16,rotation,scales,bilinear_q4})
     }
     pub(crate) fn identity(self)->bool{self.rotation==0&&self.scales==[65536;2]}
     pub(crate) fn sample(self, raster_xy:[i32;2],dest:[i32;4],source_format:u8,direct_alpha:bool)->Option<crate::render::shared::NativeRgbxFixed16Sample>{
@@ -79,8 +93,8 @@ impl NativeMode2Raster {
         let cos=libm::cos(theta);let sin=libm::sin(theta);
         let inverse_x=65536.0/f64::from(self.scales[0]);
         let inverse_y=65536.0/f64::from(self.scales[1]);
-        let dx=f64::from(dest[0]-raster_xy[0]-self.origin[0]);
-        let dy=f64::from(dest[1]-raster_xy[1]-self.origin[1]);
+        let dx=f64::from(dest[0]-raster_xy[0]-self.origin[0])-f64::from(self.display_fraction_q16[0])/65536.0;
+        let dy=f64::from(dest[1]-raster_xy[1]-self.origin[1])-f64::from(self.display_fraction_q16[1])/65536.0;
         let start=[
             (f64::from(self.pivot_q16[0])/65536.0+(dx*cos+dy*sin)*inverse_x)*65536.0,
             (f64::from(self.pivot_q16[1])/65536.0- (dx*sin-dy*cos)*inverse_y)*65536.0,
@@ -168,7 +182,7 @@ pub(crate) struct RuntimeGraphObjectProperties {
     /// Actual applied mode2 effective transform and raster. 0x40/80/81/82
     /// setters are pending until the original's immediate rebuild trigger;
     /// never derive drawing from a not-yet-applied coefficient.
-    pub(crate) mode2_native_raster: Option<NativeMode2Raster>,
+    pub(crate) mode2_native_raster: Option<NativeFixed16Raster>,
     /// CDspObjSprite +0x13C auxiliary bitmap installed by Graph90:55 /
     /// sub_427F80. This modifies Sprite rendering but is not its primary.
     pub(crate) aux_resource: Option<i32>,
@@ -1282,6 +1296,11 @@ pub(crate) struct RuntimeMode5RenderState {
     pub(crate) linear_sampling: bool,
     /// Live bitmap binding when the draw uses a source bitmap directly.
     pub(crate) display_resource: i32,
+    /// Source-qualified raw level-0 projected Sprite. Other mip/cache/
+    /// auxiliary/effect branches retain their existing separate paths.
+    pub(crate) native_fixed_raster: Option<NativeFixed16Raster>,
+    pub(crate) native_source_generation: Option<u64>,
+    pub(crate) native_source_level: u32,
 }
 
 impl NativeMode5NodeArgs {
