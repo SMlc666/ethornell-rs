@@ -8327,7 +8327,7 @@ impl RuntimeTraceApi {
     }
 
     fn retain_surface_backing(&mut self, surface_id: i32, bitmap_id: i32) -> bool {
-        let Some(mut source) = self.graph_bitmap_image(bitmap_id) else {
+        let Some(source) = self.graph_bitmap_image(bitmap_id) else {
             return false;
         };
         // sub_42B2A0 clears the window's back bitmap (window size) and copies
@@ -8340,16 +8340,30 @@ impl RuntimeTraceApi {
         }) else {
             return false;
         };
-        if self.native_abi.graph90 == crate::NativeAbiProfile::WaveMaster2
-            && self.bitmap_formats.get(&bitmap_id) == Some(&1)
-        {
-            // XRGB has no coverage channel. Set it before the canvas blit
-            // so the RGB bytes survive and padding stays transparent.
-            for pixel in source.rgba.chunks_exact_mut(4) {
-                pixel[3] = 255;
-            }
-        }
-        let image = fit_decoded_image_canvas(&source, width, height);
+        let declared_format=self.bitmap_formats.get(&bitmap_id).copied()
+            .or_else(||self.graph_surfaces.get(&bitmap_id).and_then(|surface|surface.own_buffer_format))
+            .or_else(||self.resource_image_region(bitmap_id).and_then(|(key,_)|self.graph_image_formats.get(key).copied()));
+        let source_format=declared_format.unwrap_or(2);
+        let proven_format=matches!(declared_format,Some(1|2));
+        let image=if source_format==2 && source.width==width && source.height==height {
+            // Same-format, equal-size mode128 is a raw copy; the recovered
+            // source is already independently owned by this operation.
+            source
+        } else if matches!(source_format,1|2) {
+            // Native Window own backing is format2. Its clear then copy
+            // uses mode128 (1->2 forces opaque, 2->2 preserves all four
+            // lanes, even hidden RGB under alpha0). Generic fitted alpha
+            // compositing incorrectly changes clipped ARGB colors.
+            let mut image=DecodedImage{width,height,rgba:vec![0;width as usize*height as usize*4]};
+            let copied=bitmap_blend::blit_copy(&mut image,2,&source,source_format,0,0);
+            debug_assert!(copied);
+            image
+        } else {
+            // Other native format conversions were not recovered here;
+            // preserve the legacy materialization but do not qualify it as
+            // a strict native RGBX display operand.
+            fit_decoded_image_canvas(&source,width,height)
+        };
         let key = format!("runtime:surface:{surface_id}:backing");
         let dimensions = (image.width, image.height);
         self.store_graph_image(key.clone(), image);
@@ -8362,7 +8376,7 @@ impl RuntimeTraceApi {
         surface.resource_id = Some(surface_id);
         // sub_42B2A0 retains the Window's own straight-alpha backing, not a
         // public bitmap entry. The RGBA canvas has transparent padding.
-        surface.own_buffer_format = Some(2);
+        surface.own_buffer_format = proven_format.then_some(2);
         trace_graph!(
             self,
             "surface #{surface_id} retained bitmap #{bitmap_id} as {}x{} backing",
@@ -14127,6 +14141,38 @@ mod input_tests {
         assert_eq!(api.graph_surfaces[&child].parent_surface, None);
         assert!(!api.surface_text_states.contains_key(&parent));
         assert!(!api.surface_text_buffers.contains_key(&parent));
+    }
+
+    #[test]
+    fn retained_window_backing_is_native_copy_not_alpha_composite_when_cropped_or_padded() {
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        // Deliberately nonzero hidden RGB, fractional source alpha and
+        // opaque samples. Compare all four channels and transparent padding.
+        let source=[[90,20,250,0],[0,0,200,200],[140,95,30,255],[5,200,140,1],[50,3,9,127],[128,180,240,254]];
+        for sf in [1,2] {
+            let bitmap=1800+sf;
+            let key=format!("authored:window-copy:{sf}");
+            api.store_graph_image(key.clone(),DecodedImage{width:3,height:2,rgba:source.concat()});
+            api.graph_resources.insert(bitmap,RuntimeGraphResource::whole(key));
+            api.bitmap_dimensions.insert(bitmap,(3,2));api.bitmap_formats.insert(bitmap,sf);
+            for (w,h) in [(3,2),(2,1),(4,3),(2,3),(4,1)] {
+                let window=api.alloc_window_surface(w,h).unwrap();
+                // Actual native Graph90:86, not a generic crop helper.
+                call_graph(&mut api,0x90,0x86,&mut [window,0,0,bitmap].map(Value::Int).to_vec()).unwrap();
+                let actual=api.graph_bitmap_image(window).unwrap();
+                let mut expected=vec![0;w as usize*h as usize*4];
+                for y in 0..h.min(2) {for x in 0..w.min(3) {
+                    let mut px=source[(y*3+x) as usize];if sf==1{px[3]=255;}
+                    expected[((y*w+x)*4) as usize..((y*w+x)*4+4) as usize].copy_from_slice(&px);
+                }}
+                assert_eq!((actual.width,actual.height),(w as u32,h as u32));
+                assert_eq!(actual.rgba,expected,"format {sf}: {w}x{h}");
+                assert_eq!(api.graph_surfaces[&window].own_buffer_format,Some(2));
+                assert_eq!(api.graph_bitmap_image(bitmap).unwrap().rgba,source.concat());
+                call_graph(&mut api,0x90,0x81,&mut vec![Value::Int(window)]).unwrap();
+            }
+        }
     }
 
     #[test]
