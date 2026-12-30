@@ -807,9 +807,13 @@ fn authored_mode2_axis_reference_matrix(){
     let projected_output=std::env::var_os("ETHORNELL_MODE5_RAW_REFERENCE_DIR").map(std::path::PathBuf::from);
     let mip_output=std::env::var_os("ETHORNELL_MODE5_MIP_REFERENCE_DIR").map(std::path::PathBuf::from);
     let projected=projected_output.is_some();
+    let deformation_output=std::env::var_os("ETHORNELL_MODE5_DEFORM_REFERENCE_DIR").map(std::path::PathBuf::from);
+    let dual_output=std::env::var_os("ETHORNELL_MODE5_DUAL_REFERENCE_DIR").map(std::path::PathBuf::from);
+    let dual=dual_output.is_some();
+    let deformation=deformation_output.is_some();
     let mip=mip_output.is_some();
-    assert!(!(projected&&mip),"Independent reference outputs must not alias");
-    let output=mip_output.or(projected_output).or_else(||std::env::var_os("ETHORNELL_MODE2_AXIS_REFERENCE_DIR").map(std::path::PathBuf::from));
+    assert!(usize::from(projected)+usize::from(mip)+usize::from(deformation)+usize::from(dual)<=1,"Independent reference outputs must not alias");
+    let output=dual_output.or(deformation_output).or(mip_output).or(projected_output).or_else(||std::env::var_os("ETHORNELL_MODE2_AXIS_REFERENCE_DIR").map(std::path::PathBuf::from));
     if let Some(dir)=&output{std::fs::create_dir_all(dir).unwrap();}
     let source=[[[200,0,0,128],[0,200,0,255],[0,0,200,64]],[[121,43,181,254];3]];
     let cases=[
@@ -980,11 +984,108 @@ fn authored_mode2_axis_reference_matrix(){
                 "x":x,"y":y,"pivot":pivot,"rotation":rotation,"rect":rect,"destination":dest,"start":start,"step_x":dx,"step_y":dy,"filter":filter})));
         }
     }
+    // Independently materialize original generated raw/selected mip and
+    // virtual row sources. Neither helper invokes the production producer.
+    let virtual_raw=|level:usize,second:bool|{
+        let (mut w,mut h)=((4usize<<level)+1,(3usize<<level)+1);
+        let mut source=Vec::new();
+        for y in 0..h as i32{for x in 0..w as i32{
+            let v=if second{[190-x*9+y*3,31+x*7-y*4,220-x*13-y*5,255-x*7-y*3]}
+                else{[x*17+y*3+1,x*5+y*13+2,x*7+y*11+3,x*9+y*2+4]};
+            source.extend(v.map(|c|c as u8));
+        }}
+        for _ in 0..level{
+            let (nw,nh)=(w.div_ceil(2),h.div_ceil(2));let mut next=Vec::new();
+            let get=|x:usize,y:usize,c:usize|u16::from(source[(y*w+x)*4+c]);
+            for y in 0..nh{for x in 0..nw{for c in 0..4{
+                let (x0,x1,y0,y1)=(x*2,(x*2+1).min(w-1),y*2,(y*2+1).min(h-1));
+                next.push((((get(x0,y0,c)+get(x0,y1,c)+1)/2+(get(x1,y0,c)+get(x1,y1,c)+1)/2+1)/2) as u8);
+            }}}
+            source=next;w=nw;h=nh;
+        }
+        assert_eq!((w,h),(5,4));source
+    };
+    let virtual_rows=|source:&[u8],phase:i32,amplitude:i32,vw:i32|{
+        if amplitude==0{return source.to_vec();}
+        let base=(5-vw)*32768;let delta=amplitude*5/2;
+        let offsets=[base,base+delta,base,base-delta];
+        let raw=|x:i32,y:i32|-> [i32;4]{
+            if !(0..5).contains(&x){return [0;4];}
+            let at=((y*5+x)*4) as usize;
+            std::array::from_fn(|c|i32::from(source[at+c]))
+        };
+        let mut rgba=Vec::new();
+        for y in 0..4{
+            let q=offsets[((y+phase)%4) as usize];let f=(q>>12)&15;
+            for x in 0..vw{
+                let a=raw((q>>16)+x,y);let b=raw((q>>16)+x+1,y);
+                rgba.extend((0..4).map(|c|((a[c]*(16-f)+b[c]*f)/16) as u8));
+            }
+        }
+        rgba
+    };
+    let mut deformed_sources=Vec::new();
+    if deformation{
+        all.clear();
+        // Original pure 41D3D0 full source digest, width-adjusted 42E2D0
+        // raster and 419A10 clipped inverse receipt on each authored case.
+        // This independent reference materializes the virtual bitmap;
+        // production retains raw bytes and evaluates the two samplers on GPU.
+        for (sf,mode,p,phase,amplitude,x,y,pivot,rotation,scale,filter,rect,dest,start,dx,dy,vw,digest,level) in [
+            (2,4,128,0,32768,5,7,[0,0],0,65536,0,[3,7,8,4],[3,7,8,4],[-65536,0],[65536,0],[0,65536],7,0x11815a3a68f4da1au64,0),
+            (2,1,27,1,32768,797,596,[2,1],2949120,131072,1,[790,589,15,15],[790,589,10,11],[196607,-258850],[23170,23170],[-23170,23170],7,0x27a88a267bcea927,0),
+            (2,128,0,2,65536,0,5,[1,2],-5898240,65536,0,[-1,1,4,10],[0,1,3,10],[0,131071],[0,-65536],[65536,0],11,0x2343912ca662c0c3,0),
+            (2,0,128,3,32768,3,2,[0,0],-2949120,131072,1,[-4,0,15,14],[0,0,11,14],[-50316,23170],[23170,-23170],[23170,23170],7,0x623d7bb1477ce7a7,0),
+            (1,0,256,0,32768,4,6,[2,1],2949120,131072,1,[-3,-1,15,15],[0,0,12,14],[242948,-166168],[23170,23170],[-23170,23170],7,0x11815a3a68f4da1a,0),
+            (1,2,256,1,65536,-1,0,[0,1],0,65536,0,[-4,-1,10,4],[0,0,6,3],[262144,65536],[65536,0],[0,65536],11,0x9ee39e9faf523c93,0),
+            (1,255,3,2,32768,10,11,[3,2],8847360,65536,0,[6,8,8,8],[6,8,8,8],[586530,84731],[-46340,46340],[-46340,-46340],7,0xdb9ec266d7a57370,0),
+            (1,192,85,3,65536,799,599,[1,1],0,131072,1,[792,597,19,7],[792,597,8,3],[32768,0],[32768,0],[0,32768],11,0xa5453c6bf8c48693,0),
+            (2,1,27,1,32768,5,7,[0,0],0,32768,1,[3,7,8,4],[3,7,8,4],[-65536,0],[65536,0],[0,65536],7,0x3444bfc372652534,1),
+            (1,4,128,3,65536,799,598,[2,1],2949120,32768,1,[796,593,9,10],[796,593,4,7],[354825,-337959],[46340,46340],[-46340,46340],11,0x119981b733c848b7,1),
+            (2,128,0,2,65536,-1,0,[1,2],-5898240,16384,0,[-4,-3,5,9],[0,0,1,6],[212992,-32768],[0,-65536],[65536,0],11,0xda5c68a27c46b816,2),
+            (1,0,256,0,32768,10,11,[3,2],8847360,16384,1,[6,6,8,8],[6,6,8,8],[531756,79108],[-46340,46340],[-46340,-46340],7,0x58ed16d2379b383d,2),
+        ]{
+            let source=virtual_raw(level,false);
+            let rgba=virtual_rows(&source,phase,amplitude,vw);
+            assert_eq!(rgba.iter().fold(14695981039346656037u64,|h,&b|(h^u64::from(b)).wrapping_mul(1099511628211)),digest);
+            deformed_sources.push(DecodedImage{width:vw as u32,height:4,rgba});
+            all.push((mode,p,filter,sf,dest,start,dx,dy,json!({"mode":mode,"effective":p,"source_format":sf,
+                "phase":phase,"amplitude":amplitude,"mip_level":level,"x":x,"y":y,"pivot":pivot,"rotation":rotation,"scale":scale,"rect":rect,
+                "destination":dest,"start":start,"step_x":dx,"step_y":dy,"filter":filter,"virtual_extent":[vw,4]})));
+        }
+    }
+    if dual{
+        all.clear();
+        // Actual native RGB1 cache (40D2C0) full-source and optional
+        // 41D3D0 virtual pixel digests, with exact projected inverse.
+        for (mode,p,mix,level,x,y,pivot,rotation,scale,filter,amp,phase,rect,dest,start,dx,dy,vw,cache_digest,digest) in [
+            (4,128,0,0,5,7,[0,0],0,131072,0,0,0,[5,7,9,7],[5,7,9,7],[0,0],[32768,0],[0,32768],5,0x873416a70b389665u64,0x873416a70b389665u64),
+            (1,27,1,0,797,596,[2,1],2949120,131072,1,0,0,[792,591,11,11],[792,591,8,9],[131071,-166168],[23170,23170],[-23170,23170],5,0xb1125b63c679cbe1,0xb1125b63c679cbe1),
+            (128,0,27,0,0,5,[1,2],-5898240,65536,0,0,0,[-1,4,4,5],[0,4,3,5],[0,131072],[0,-65536],[65536,0],5,0x2184a2da52f13753,0x2184a2da52f13753),
+            (0,256,128,0,3,2,[0,0],-2949120,131072,1,0,0,[-2,2,11,10],[0,2,9,10],[-69511,69511],[23170,-23170],[23170,23170],5,0xbf4c594bdbfb5f67,0xbf4c594bdbfb5f67),
+            (2,256,255,1,-1,0,[0,1],0,32768,0,0,0,[-1,-1,5,4],[0,0,4,3],[65536,32768],[65536,0],[0,65536],5,0x6d7464ba7a6794c5,0x6d7464ba7a6794c5),
+            (255,3,256,1,10,11,[3,2],8847360,32768,0,0,0,[7,7,6,7],[7,7,6,7],[422690,111876],[-46340,46340],[-46340,-46340],5,0xda08920384f98c20,0xda08920384f98c20),
+            (192,85,64,0,799,599,[1,1],0,131072,1,32768,1,[794,597,14,7],[794,597,6,3],[-32768,0],[32768,0],[0,32768],7,0xe8646e87fb115b93,0xcbb1a8c031f24b57),
+            (4,128,192,1,799,598,[2,1],2949120,32768,1,65536,3,[796,593,9,10],[796,593,4,7],[354825,-337959],[46340,46340],[-46340,46340],11,0xda0d8785059da841,0xa9ae01c93f69868d),
+        ]{
+            let a=virtual_raw(level,false);let b=virtual_raw(level,true);
+            let cache:Vec<u8>=a.into_iter().zip(b).map(|(a,b)|((i32::from(a)*(256-mix)+i32::from(b)*mix)/256) as u8).collect();
+            let hash=|rgba:&[u8]|rgba.iter().fold(14695981039346656037u64,|h,&b|(h^u64::from(b)).wrapping_mul(1099511628211));
+            assert_eq!(hash(&cache),cache_digest);
+            let rgba=virtual_rows(&cache,phase,amp,vw);
+            assert_eq!(hash(&rgba),digest);
+            deformed_sources.push(DecodedImage{width:vw as u32,height:4,rgba});
+            all.push((mode,p,filter,1,dest,start,dx,dy,json!({"mode":mode,"effective":p,"source_format":1,"mix":mix,
+                "phase":phase,"amplitude":amp,"mip_level":level,"x":x,"y":y,"pivot":pivot,"rotation":rotation,"scale":scale,"rect":rect,
+                "destination":dest,"start":start,"step_x":dx,"step_y":dy,"filter":filter,"virtual_extent":[vw,4]})));
+        }
+    }
     for (i,(mode,p,filter,sf,dest,start,step_x,step_y,mut metadata)) in all.into_iter().enumerate(){
         let pixel=|x:i32,y:i32,sf:i32|-> [u8;4] {
-            if !mip{return pixel(x,y,sf);}
-            let level=metadata["mip_level"].as_u64().unwrap() as usize;
-            let image=&mip_sources[level-1];
+            let image=if deformation||dual{&deformed_sources[i]}else if mip{
+                let level=metadata["mip_level"].as_u64().unwrap() as usize;
+                &mip_sources[level-1]
+            }else{return pixel(x,y,sf);};
             if x<0||y<0||x>=image.width as i32||y>=image.height as i32{return [0;4];}
             let at=((y as u32*image.width+x as u32)*4) as usize;
             let mut p:[u8;4]=image.rgba[at..at+4].try_into().unwrap();
@@ -1011,7 +1112,7 @@ fn authored_mode2_axis_reference_matrix(){
             };
             rgba.extend_from_slice(&sample);
         }}
-        if i==0&&!projected&&!mip{assert_eq!(&rgba[..20],&[source[0][0],source[0][1],source[0][1],source[0][2],source[0][2]].concat());}
+        if i==0&&!projected&&!mip&&!deformation&&!dual{assert_eq!(&rgba[..20],&[source[0][0],source[0][1],source[0][1],source[0][2],source[0][2]].concat());}
         let intermediate=DecodedImage{width:width as u32,height:height as u32,rgba};
         let mut expected=DecodedImage{width:800,height:600,rgba:[30,180,90,255].repeat(800*600)};
         let before=expected.rgba.clone();
@@ -1038,10 +1139,10 @@ fn authored_mode2_axis_reference_matrix(){
         metadata["file"]=json!(file);
         records.push(metadata);
     }
-    assert_eq!(records.len(),if mip{8}else if projected{15}else{91});assert!(changed>=if mip{5}else if projected{11}else{75});
+    assert_eq!(records.len(),if deformation{12}else if mip||dual{8}else if projected{15}else{91});assert!(changed>=if deformation{9}else if mip||dual{5}else if projected{11}else{75});
     if let Some(dir)=output{
         std::fs::write(dir.join("manifest.json"),serde_json::to_vec_pretty(&json!({
-            "schema":if mip{"ethornell.native-mode5-mip-oracle.v1"}else if projected{"ethornell.native-mode5-raw-oracle.v1"}else{"ethornell.native-mode2-axis-oracle.v1"},"reference_backend":"native_q16_q4_and_bitmap_blend",
+            "schema":if dual{"ethornell.native-mode5-dual-oracle.v1"}else if deformation{"ethornell.native-mode5-deform-oracle.v1"}else if mip{"ethornell.native-mode5-mip-oracle.v1"}else if projected{"ethornell.native-mode5-raw-oracle.v1"}else{"ethornell.native-mode2-axis-oracle.v1"},"reference_backend":"native_q16_q4_and_bitmap_blend",
             "width":800,"height":600,"cases":records,
         })).unwrap()).unwrap();
     }

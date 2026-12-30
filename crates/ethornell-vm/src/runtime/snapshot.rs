@@ -1191,11 +1191,28 @@ fn composite_native_fixed16_sprite(
         source_format==2&&matches!(item.blend_mode,0|1|0x20)) else{
         record_raster_error("Native fixed16 capture coordinates exceed exact signed range");return true;
     };
-    let fetch=|x:i32,y:i32|-> [u8;4] {
+    let dual=item.owner_object.and_then(|owner|api.graph_mode5_render_states.get(&owner)
+        .and_then(|state|state.native_dual).and_then(|(receipt,_,_)|api.graph_images.get(&format!("runtime:sprite-mode5-dual:{owner}:secondary")).map(|image|(receipt,image))));
+    let raw_fetch=|x:i32,y:i32|-> [u8;4] {
         if x<0||y<0||x>=item.src_width as i32||y>=item.src_height as i32{return [0;4];}
         let source_x=item.src_x as i32+x;let source_y=item.src_y as i32+y;
         let from=(source_y as usize*src.width as usize+source_x as usize)*4;
-        let mut pixel:[u8;4]=src.rgba[from..from+4].try_into().unwrap();
+        let first:[u8;4]=src.rgba[from..from+4].try_into().unwrap();
+        if let Some((receipt,second))=dual{
+            let second=&second.rgba[from..from+4];
+            std::array::from_fn(|c|(i32::from(first[c])+(((i32::from(second[c])-i32::from(first[c]))*i32::from(receipt.mix))>>8)) as u8)
+        }else{first}
+    };
+    let row_table=item.owner_object.and_then(|owner|api.graph_mode5_render_states.get(&owner)
+        .and_then(|state|state.native_deform_extent).and_then(|_|api.graph_images.get(&format!("runtime:sprite-mode5-deform:{owner}"))));
+    let fetch=|x:i32,y:i32|-> [u8;4] {
+        if x<0||y<0||x>=raster.source_extent[0]||y>=raster.source_extent[1]{return [0;4];}
+        let mut pixel=if let Some(table)=row_table{
+            let offset=i32::from_le_bytes(table.rgba[y as usize*4..y as usize*4+4].try_into().unwrap());
+            let left=(offset>>16)+x;let frac=(offset>>12)&15;
+            let a=raw_fetch(left,y);let b=raw_fetch(left+1,y);
+            std::array::from_fn(|c|(i32::from(a[c])+(((i32::from(b[c])-i32::from(a[c]))*frac)>>4)) as u8)
+        }else{raw_fetch(x,y)};
         if axis.source_format==1{pixel[3]=255;}
         pixel
     };

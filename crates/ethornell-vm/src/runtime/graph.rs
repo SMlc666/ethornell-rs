@@ -44,6 +44,11 @@ impl NativeFixed16Raster {
     /// display position. Do not conflate the two.
     pub(crate) fn from_projected_fixed(width:f32,height:f32,pivot_q16:[i32;2],rotation:i32,scales:[i32;2],
         bilinear_q4:bool,bounds_position:[i32;2],display_fraction_q16:[i32;2])->Option<Self>{
+        Self::from_projected_adjusted_fixed(width,height,pivot_q16,rotation,scales,bilinear_q4,bounds_position,display_fraction_q16,0)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_projected_adjusted_fixed(width:f32,height:f32,pivot_q16:[i32;2],rotation:i32,scales:[i32;2],
+        bilinear_q4:bool,bounds_position:[i32;2],display_fraction_q16:[i32;2],width_adjust:i32)->Option<Self>{
         // Native uses signed 16.16 pivots and positive 16.16 stretch.
         // Bound the actual source/raster and each coordinate before the
         // host's integer shader to avoid truncation/overflow ambiguity.
@@ -55,7 +60,10 @@ impl NativeFixed16Raster {
         let sin=libm::sin(radians);let cos=libm::cos(radians);
         let sx=f64::from(scales[0])/65536.0;let sy=f64::from(scales[1])/65536.0;
         let pivot=pivot_q16.map(|v|f64::from(v)/65536.0);
-        let left=-pivot[0];let right=f64::from(width)-pivot[0]-1.0;
+        let adjusted_width=f64::from(width)*f64::from(width_adjust.checked_add(65536)?)/65536.0;
+        if !(1.0..=8192.0).contains(&adjusted_width){return None;}
+        let adjusted_pivot_x=(adjusted_width-f64::from(width))/2.0+pivot[0];
+        let left=-adjusted_pivot_x;let right=adjusted_width-adjusted_pivot_x-1.0;
         let bottom=pivot[1]*sy;let top=pivot[1]-f64::from(height)+1.0;
         let corners=[
             (left*sx*cos-bottom*sin,left*sx*sin+bottom*cos),
@@ -87,7 +95,7 @@ impl NativeFixed16Raster {
         // inverse transform, not full-raster start + truncated increments.
         if self.scales.contains(&0){return None;}
         if dest[2]==0||dest[3]==0{
-            return Some(crate::render::shared::NativeRgbxFixed16Sample{destination:[0;4],start_q16:[0;2],step_x_q16:[0;2],step_y_q16:[0;2],bilinear_q4:self.bilinear_q4,source_format,direct_alpha});
+            return Some(crate::render::shared::NativeRgbxFixed16Sample{destination:[0;4],start_q16:[0;2],step_x_q16:[0;2],step_y_q16:[0;2],bilinear_q4:self.bilinear_q4,source_format,direct_alpha,row_deform:None,source_mix:None});
         }
         let theta=-(f64::from(self.rotation)*std::f64::consts::PI/11_796_480.0);
         let cos=libm::cos(theta);let sin=libm::sin(theta);
@@ -117,7 +125,7 @@ impl NativeFixed16Raster {
                 }
             }
         }
-        Some(crate::render::shared::NativeRgbxFixed16Sample{destination:dest,start_q16:start,step_x_q16:step_x,step_y_q16:step_y,bilinear_q4:self.bilinear_q4,source_format,direct_alpha})
+        Some(crate::render::shared::NativeRgbxFixed16Sample{destination:dest,start_q16:start,step_x_q16:step_x,step_y_q16:step_y,bilinear_q4:self.bilinear_q4,source_format,direct_alpha,row_deform:None,source_mix:None})
     }
 }
 
@@ -1301,6 +1309,8 @@ pub(crate) struct RuntimeMode5RenderState {
     pub(crate) native_fixed_raster: Option<NativeFixed16Raster>,
     pub(crate) native_source_generation: Option<u64>,
     pub(crate) native_source_level: u32,
+    pub(crate) native_deform_extent: Option<[u32;2]>,
+    pub(crate) native_dual: Option<(super::native_projected_source::HostProjectedDual,i32,u64)>,
 }
 
 impl NativeMode5NodeArgs {

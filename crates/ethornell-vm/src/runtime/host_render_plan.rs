@@ -410,6 +410,21 @@ impl PacketPresenter {
                             ||!matches!(blend_mode,0|1|0x20|2|3|4|5|6|7|8|9|0x21..=0x27|0x40|0x41|0x80|0xc0|0xc1|0xf0|0xff){
                             return Err(error("invalid native fixed16 RGBX source"));
                         }
+                        if let Some(row)=axis.row_deform{
+                            let table=self.sink.texture_info(row.coefficient_texture).ok_or_else(||error("native row coefficient table absent"))?;
+                            if row.coefficient_texture==texture||table.width!=1||table.height!=row.virtual_extent[1]
+                                ||!(1..=8192).contains(&row.virtual_extent[0])||!(1..=8192).contains(&row.virtual_extent[1]){
+                                return Err(error("invalid native row deformation source"));
+                            }
+                            used.insert(row.coefficient_texture);
+                        }
+                        if let Some(mix)=axis.source_mix{
+                            let second=self.sink.texture_info(mix.secondary_texture).ok_or_else(||error("native retained dual source absent"))?;
+                            if axis.source_format!=1||mix.mix>256||second.width!=image.width||second.height!=image.height{
+                                return Err(error("invalid native RGB projected dual sources"));
+                            }
+                            used.insert(mix.secondary_texture);
+                        }
                     }
                     let blend = if let Some(mask)=native_rgbx_mask {
                         let table=self.sink.texture_info(mask.coefficient_texture).ok_or_else(||error("native mask coefficient table absent"))?;

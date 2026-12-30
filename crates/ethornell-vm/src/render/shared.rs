@@ -227,6 +227,16 @@ pub struct NativeRgbxMask {
 /// generic UV filtering. The destination and integer increments are one
 /// validated owner/target receipt.
 #[derive(Debug,Clone,Copy,PartialEq)]
+pub struct NativeRgbxRowDeform {
+    pub coefficient_texture:TextureId,
+    pub virtual_extent:[u32;2],
+}
+#[derive(Debug,Clone,Copy,PartialEq)]
+pub struct NativeRgbxSourceMix {
+    pub secondary_texture:TextureId,
+    pub mix:u16,
+}
+#[derive(Debug,Clone,Copy,PartialEq)]
 pub struct NativeRgbxFixed16Sample {
     pub destination:[i32;4],
     pub start_q16:[i32;2],
@@ -238,6 +248,8 @@ pub struct NativeRgbxFixed16Sample {
     /// may use the separate direct affine alpha LUT.
     pub source_format:u8,
     pub direct_alpha:bool,
+    pub row_deform:Option<NativeRgbxRowDeform>,
+    pub source_mix:Option<NativeRgbxSourceMix>,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub enum RenderCommand {

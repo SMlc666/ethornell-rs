@@ -276,7 +276,19 @@ fn prepare_scene_frame(
         }else if let Some(sources)=direct.get(&item.key) {
             used.insert(sources.primary_key.as_str());
             used.insert(sources.secondary_key.as_str());
-        } else { used.insert(item.key.as_str()); }
+        } else {
+            used.insert(item.key.as_str());
+            if let Some(owner)=item.owner_object.filter(|owner|api.graph_mode5_render_states.get(owner).is_some_and(|s|s.native_deform_extent.is_some())){
+                let (key,_)=api.graph_images.get_key_value(&format!("runtime:sprite-mode5-deform:{owner}"))
+                    .ok_or_else(||EthornellError::Other("native row coefficient table absent".into()))?;
+                used.insert(key.as_str());
+            }
+            if let Some(owner)=item.owner_object.filter(|owner|api.graph_mode5_render_states.get(owner).is_some_and(|s|s.native_dual.is_some())){
+                let (key,_)=api.graph_images.get_key_value(&format!("runtime:sprite-mode5-dual:{owner}:secondary"))
+                    .ok_or_else(||EthornellError::Other("native retained dual source absent".into()))?;
+                used.insert(key.as_str());
+            }
+        }
     }
     let mut texture_bytes = 0usize;
     for key in &used {
@@ -460,7 +472,19 @@ fn compose_commands(
                 item.blend_mode,commands.len())));
         }
         let mut draw=texture_command(&item,texture,graph_render_z(flattened_z),native_parameter);
-        if let Some(sample)=affine_sample{
+        if let Some(mut sample)=affine_sample{
+            if let Some((owner,extent))=item.owner_object.and_then(|owner|api.graph_mode5_render_states.get(&owner)
+                .and_then(|s|s.native_deform_extent).map(|extent|(owner,extent))){
+                let coefficients=&textures.get(&format!("runtime:sprite-mode5-deform:{owner}"))
+                    .ok_or_else(||EthornellError::Other("native row coefficient table absent".into()))?.handle;
+                sample.row_deform=Some(crate::render::shared::NativeRgbxRowDeform{coefficient_texture:coefficients.id,virtual_extent:extent});
+            }
+            if let Some((owner,receipt))=item.owner_object.and_then(|owner|api.graph_mode5_render_states.get(&owner)
+                .and_then(|s|s.native_dual).map(|(receipt,_,_)|(owner,receipt))){
+                let secondary=&textures.get(&format!("runtime:sprite-mode5-dual:{owner}:secondary"))
+                    .ok_or_else(||EthornellError::Other("native retained dual source absent".into()))?.handle;
+                sample.source_mix=Some(crate::render::shared::NativeRgbxSourceMix{secondary_texture:secondary.id,mix:receipt.mix});
+            }
             let RenderCommand::DrawTexture{native_rgbx_fixed16_sample,linear_sampling,ignore_source_alpha,..}=&mut draw else{unreachable!()};
             *native_rgbx_fixed16_sample=Some(sample);
             *linear_sampling=false;

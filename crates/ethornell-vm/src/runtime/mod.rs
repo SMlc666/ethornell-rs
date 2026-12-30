@@ -5053,6 +5053,9 @@ impl RuntimeTraceApi {
             format!("runtime:sprite-mode5:{object}:cache"),
             format!("runtime:sprite-mode5-raster:{object}"),
             format!("runtime:sprite-mode5-mip:{object}"),
+            format!("runtime:sprite-mode5-deform:{object}"),
+            format!("runtime:sprite-mode5-dual:{object}:primary"),
+            format!("runtime:sprite-mode5-dual:{object}:secondary"),
             format!("runtime:backml:{object}"),
             format!("runtime:background-effect:{object}"),
             format!("runtime:vm-effect:{object}"),
@@ -9637,15 +9640,28 @@ impl RuntimeTraceApi {
         if Some(bitmap)!=properties.format_resource||state.native_source_generation!=Some(self.graph_resources.get(&bitmap)?.generation)
             ||!matches!(format,1|2)||item.ignore_source_alpha!=(format==1){return None;}
         let mip_key=format!("runtime:sprite-mode5-mip:{owner}");
-        let (key,region)=if state.native_source_level>0 {
+        let dual_key=format!("runtime:sprite-mode5-dual:{owner}:primary");
+        let (key,region)=if let Some((dual,secondary,generation))=state.native_dual{
+            if format!=1||self.graph_resources.get(&secondary)?.generation!=generation||!self.projected_host_dual_current(owner,dual){return None;}
+            let primary=self.graph_images.get(&dual_key)?;
+            let second=self.graph_images.get(&format!("runtime:sprite-mode5-dual:{owner}:secondary"))?;
+            if [primary.width,primary.height]!=dual.dimensions||[second.width,second.height]!=dual.dimensions{return None;}
+            (dual_key.as_str(),RuntimeClipRect{x:0.0,y:0.0,width:primary.width as f32,height:primary.height as f32})
+        }else if state.native_source_level>0 {
             if !self.projected_host_mip_current(owner,state.native_source_level){return None;}
             let image=self.graph_images.get(&mip_key)?;
             (mip_key.as_str(),RuntimeClipRect{x:0.0,y:0.0,width:image.width as f32,height:image.height as f32})
         }else{self.resource_image_region(bitmap)?};
+        let source_extent=if let Some(extent)=state.native_deform_extent{
+            let table=self.graph_images.get(&format!("runtime:sprite-mode5-deform:{owner}"))?;
+            if table.width!=1||table.height!=region.height as u32||extent[1]!=table.height||
+                !(region.width as u32..=8192).contains(&extent[0]){return None;}
+            extent.map(|v|v as i32)
+        }else{[item.src_width as i32,item.src_height as i32]};
         let layer=self.graph_layers.get(&owner)?;
         if key!=item.key||layer.owner_object!=Some(owner)||layer.target_surface.is_some()||layer.opacity!=1.0
             ||[item.src_x,item.src_y,item.src_width,item.src_height]!=[region.x,region.y,region.width,region.height]
-            ||raster.source_extent!=[item.src_width as i32,item.src_height as i32]
+            ||raster.source_extent!=source_extent
             ||properties.named_properties.get("mode5-origin-offset-x")!=Some(&raster.origin[0])
             ||properties.named_properties.get("mode5-origin-offset-y")!=Some(&raster.origin[1])
             ||[item.width,item.height]!=raster.extent.map(|v|v as f32)
@@ -10088,7 +10104,8 @@ impl RuntimeTraceApi {
             // A raw projected descriptor is not revived by replacement of
             // its numeric bitmap slot. Its configure/rebind owns a generation.
             if mode5_render_state.is_some_and(|state|state.native_fixed_raster.is_some()
-                &&state.native_source_generation!=self.graph_resources.get(&state.display_resource).map(|r|r.generation)){
+                &&(state.native_source_generation!=self.graph_resources.get(&state.display_resource).map(|r|r.generation)
+                    ||state.native_dual.is_some_and(|(_,resource,generation)|self.graph_resources.get(&resource).is_none_or(|r|r.generation!=generation)))){
                 continue;
             }
             let display_resource = mode5_render_state
@@ -17341,6 +17358,155 @@ mod input_tests {
             assert_ne!(api.graph_image_revision(&item.key),previous_revision);
             call_graph(&mut api,0x90,0x51,&mut [next].map(Value::Int).to_vec()).unwrap();
         }
+    }
+
+    #[test]
+    fn actual_mode5_virtual_row_source_keeps_exact_offsets_and_owner(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.screen_width=20;api.screen_height=20;
+        let source=DecodedImage{width:5,height:4,rgba:(0..80).map(|i|(i*7+11) as u8).collect()};
+        for sf in [1,2]{
+            let bitmap=1260+sf;
+            api.store_runtime_bitmap(bitmap,source.clone(),sf);
+            let Value::Int(sprite)=call_graph(&mut api,0x90,0x50,&mut vec![]).unwrap() else{panic!("Sprite");};
+            let key=format!("runtime:sprite-mode5-deform:{sprite}");
+            call_graph(&mut api,0x90,0x5c,&mut [sprite,-2*65536,-2*65536,0,bitmap,-1,0,0,0,0,0,640,0,1,4,128,100].map(Value::Int).to_vec()).unwrap();
+            call_graph(&mut api,0x90,0x54,&mut [sprite,1].map(Value::Int).to_vec()).unwrap();
+            let mut revision=0;
+            // Four exact cardinal offsets, obtained independently from
+            // 41D3D0 on this authored 5x4 bitmap. Phase rotates the table,
+            // including both positive subpixel and negative reverse taps.
+            let cardinal=[-65536i32,16384,-65536,-147456];
+            for phase in [0,1,2,3]{
+                call_graph(&mut api,0x90,0x38,&mut [sprite,0x60,(4<<16)|phase,32768].map(Value::Int).to_vec()).unwrap();
+                // Property 0x60 is a pending source value; the original
+                // 0x41 setter immediately rebuilds the projected Sprite.
+                assert_eq!(api.graph_image_revision(&key),revision);
+                call_graph(&mut api,0x90,0x38,&mut [sprite,0x41,0,0].map(Value::Int).to_vec()).unwrap();
+                api.sync_display_tree_from_runtime();
+                let state=api.graph_mode5_render_states[&sprite];
+                assert_eq!(state.native_deform_extent,Some([7,4]));
+                let image=&api.graph_images[&key];
+                assert_eq!((image.width,image.height),(1,4));
+                let offsets:Vec<_>=image.rgba.chunks_exact(4).map(|c|i32::from_le_bytes(c.try_into().unwrap())).collect();
+                let expected:Vec<_>=(0..4).map(|i|cardinal[((i+phase) as usize)%4]).collect();
+                assert_eq!(offsets,expected);
+                assert_ne!(api.graph_image_revision(&key),revision);
+                revision=api.graph_image_revision(&key);
+                let item=api.graph_draw_items().into_iter().find(|i|i.owner_object==Some(sprite)).unwrap();
+                let sample=api.native_sprite_fixed16_sample(&item,true).unwrap();
+                assert_eq!(sample.source_format,sf as u8);
+                assert_eq!((item.src_width,item.src_height),(5.0,4.0));
+                assert_eq!(api.graph_images[&item.key].rgba,source.rgba);
+                assert!(!api.graph_images.contains_key(&format!("runtime:sprite-mode5-raster:{sprite}")));
+                // Graph91:05 is a script-visible native bitmap capture,
+                // not an ordinary CPU presentation. Independently build
+                // the original virtual source then the exact unit inverse.
+                assert_eq!((sample.destination,sample.start_q16,sample.step_x_q16,sample.step_y_q16),([6,8,8,4],[-65536,0],[65536,0],[0,65536]));
+                let mut rgba=Vec::new();
+                for y in 0..4{
+                    let q=expected[y as usize];
+                    let frac=(q>>12)&15;
+                    let raw=|x:i32|-> [u8;4]{
+                        if !(0..5).contains(&x){return [0;4];}
+                        let at=((y*5+x)*4) as usize;
+                        source.rgba[at..at+4].try_into().unwrap()
+                    };
+                    for vx in -1..7{
+                        let mut pixel=[0;4];
+                        if vx>=0{
+                            let a=raw((q>>16)+vx);let b=raw((q>>16)+vx+1);
+                            for c in 0..4{pixel[c]=((i32::from(a[c])*(16-frac)+i32::from(b[c])*frac)/16) as u8;}
+                            if sf==1{pixel[3]=255;}
+                        }
+                        rgba.extend(pixel);
+                    }
+                }
+                let mut expected_capture=DecodedImage{width:20,height:20,rgba:[0,0,0,255].repeat(400)};
+                assert!(super::bitmap_blend::blit_mode(&mut expected_capture,1,&DecodedImage{width:8,height:4,rgba},2,6,8,4,128));
+                for pixel in expected_capture.rgba.chunks_exact_mut(4){pixel[3]=255;}
+                call_graph(&mut api,0x90,0x11,&mut [1270,20,20,1].map(Value::Int).to_vec()).unwrap();
+                assert_eq!(call_graph(&mut api,0x91,0x05,&mut [1270,0,0,32767].map(Value::Int).to_vec()).unwrap(),Value::Int(0));
+                assert_eq!(api.graph_bitmap_pixels(1270).unwrap().rgba,expected_capture.rgba);
+                // A read-only progress change with identical phase
+                // must keep the exact owned coefficient generation.
+                call_graph(&mut api,0x90,0x35,&mut [sprite,128].map(Value::Int).to_vec()).unwrap();
+                api.sync_display_tree_from_runtime();
+                assert_eq!(api.graph_image_revision(&key),revision);
+            }
+            call_graph(&mut api,0x90,0x51,&mut [sprite].map(Value::Int).to_vec()).unwrap();
+            assert!(!api.graph_images.contains_key(&key));
+        }
+    }
+
+    #[test]
+    fn actual_mode5_rgb_dual_retains_cache_level_both_sources_and_mix_until_native_rebuild(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.screen_width=20;api.screen_height=20;
+        let first=DecodedImage{width:8,height:8,rgba:[200,20,11,3].repeat(64)};
+        let second=DecodedImage{width:8,height:8,rgba:[10,180,100,91].repeat(64)};
+        api.store_runtime_bitmap(1280,first.clone(),1);api.store_runtime_bitmap(1281,second.clone(),1);
+        let Value::Int(sprite)=call_graph(&mut api,0x90,0x50,&mut vec![]).unwrap() else{panic!("Sprite");};
+        let primary_key=format!("runtime:sprite-mode5-dual:{sprite}:primary");
+        let secondary_key=format!("runtime:sprite-mode5-dual:{sprite}:secondary");
+        call_graph(&mut api,0x90,0x5c,&mut [sprite,-2*65536,-2*65536,-640*65536,1280,1281,27,3,0,0,0,640,0,1,4,128,100].map(Value::Int).to_vec()).unwrap();
+        call_graph(&mut api,0x90,0x54,&mut [sprite,1].map(Value::Int).to_vec()).unwrap();
+        api.sync_display_tree_from_runtime();
+        let receipt=api.graph_mode5_render_states[&sprite].native_dual.unwrap().0;
+        assert_eq!((receipt.level,receipt.mix,receipt.dimensions),(0,27,[8,8]));
+        let revisions=[api.graph_image_revision(&primary_key),api.graph_image_revision(&secondary_key)];
+        assert_eq!(api.graph_images[&primary_key],first);assert_eq!(api.graph_images[&secondary_key],second);
+        // Bitmap mutation of same numeric generation and moving from
+        // scale2 to scale0.5 do not rebuild the existing dual cache.
+        api.store_runtime_bitmap(1282,DecodedImage{width:8,height:8,rgba:[0,99,200,1].repeat(64)},1);
+        api.composite_graph_bitmap(1280,1282,0,0,0x80,0).unwrap();
+        call_graph(&mut api,0x90,0x38,&mut [sprite,0x42,16384,16384].map(Value::Int).to_vec()).unwrap();
+        api.sync_display_tree_from_runtime();
+        let state=api.graph_mode5_render_states[&sprite];
+        assert_eq!(state.native_dual.unwrap().0,receipt);
+        assert_eq!(state.native_fixed_raster.unwrap().scales,[32768;2]);
+        assert_eq!(api.graph_images[&primary_key],first);
+        assert_eq!([api.graph_image_revision(&primary_key),api.graph_image_revision(&secondary_key)],revisions);
+        // Real fixed-parameter progress changes mix. The native retained
+        // cache is rebuilt at selected mip1 from the existing mip chain,
+        // whose snapshot remains old until explicit native mip refresh.
+        call_graph(&mut api,0x90,0x35,&mut [sprite,128].map(Value::Int).to_vec()).unwrap();
+        api.sync_display_tree_from_runtime();
+        let state=api.graph_mode5_render_states[&sprite];
+        let new=state.native_dual.unwrap().0;
+        assert_eq!((new.level,new.mix,new.dimensions),(1,128,[4,4]));
+        assert_eq!(api.graph_images[&primary_key].rgba,[200,20,11,3].repeat(16));
+        assert_eq!(api.graph_images[&secondary_key].rgba,[10,180,100,91].repeat(16));
+        let item=api.graph_draw_items().into_iter().find(|i|i.owner_object==Some(sprite)).unwrap();
+        assert_eq!(item.key,primary_key);assert_eq!(api.native_sprite_fixed16_sample(&item,true).unwrap().source_format,1);
+        assert!(!api.graph_images.contains_key(&format!("runtime:sprite-mode5-raster:{sprite}")));
+        assert!(!api.graph_images.contains_key(&format!("runtime:sprite-mode5:{sprite}:cache")));
+        let versions=[api.graph_image_revision(&primary_key),api.graph_image_revision(&secondary_key)];
+        call_graph(&mut api,0x90,0x35,&mut [sprite,129].map(Value::Int).to_vec()).unwrap();
+        api.sync_display_tree_from_runtime();
+        assert_eq!(api.graph_mode5_render_states[&sprite].native_dual.unwrap().0.mix,129);
+        assert_eq!([api.graph_image_revision(&primary_key),api.graph_image_revision(&secondary_key)],versions);
+        // Actual source slot replacement cannot make a retained descriptor
+        // silently read the new bitmap. Explicit rebind reconstructs it.
+        api.store_runtime_bitmap(1281,DecodedImage{width:8,height:8,rgba:[80,70,60,255].repeat(64)},1);
+        call_graph(&mut api,0x90,0x35,&mut [sprite,192].map(Value::Int).to_vec()).unwrap();
+        api.sync_display_tree_from_runtime();
+        assert!(api.graph_draw_items().iter().all(|i|i.owner_object!=Some(sprite)));
+        call_graph(&mut api,0x90,0x5c,&mut [sprite,-2*65536,-2*65536,-640*65536,1280,1281,256,3,0,0,0,640,0,0,4,128,100].map(Value::Int).to_vec()).unwrap();
+        call_graph(&mut api,0x90,0x54,&mut [sprite,1].map(Value::Int).to_vec()).unwrap();
+        api.sync_display_tree_from_runtime();
+        assert_eq!(api.graph_mode5_render_states[&sprite].native_dual.unwrap().0.mix,256);
+        assert_eq!(api.graph_images[&secondary_key].rgba,[80,70,60,255].repeat(64));
+        call_graph(&mut api,0x90,0x51,&mut [sprite].map(Value::Int).to_vec()).unwrap();
+        assert!(!api.graph_images.contains_key(&primary_key)&&!api.graph_images.contains_key(&secondary_key));
+        // Explicit source qualification: unknown hardware-dependent ARGB
+        // reciprocal is not a portable cache fallback in strict render IR.
+        api.store_runtime_bitmap(1283,first,2);api.store_runtime_bitmap(1284,second,2);
+        let Value::Int(argb)=call_graph(&mut api,0x90,0x50,&mut vec![]).unwrap() else{panic!("Sprite");};
+        call_graph(&mut api,0x90,0x5c,&mut [argb,0,0,-640*65536,1283,1284,128,3,0,0,0,640,0,0,4,128,100].map(Value::Int).to_vec()).unwrap();
+        assert_eq!(super::snapshot::take_raster_error().as_deref(),Some("Unqualified native ARGB projected dual cache reciprocal"));
     }
 
     #[test]

@@ -7,6 +7,20 @@ pub(crate) struct ProjectionMipCache {
     bindings: Vec<(i32, u64, Vec<DecodedImage>)>,
     materialized: bool,
     host_level: Option<u32>,
+    host_dual: Option<HostProjectedDual>,
+    host_dual_inputs: Option<HostDualInputIdentity>,
+    mip_epoch:u64,
+}
+#[derive(Debug,Clone,PartialEq)]
+enum HostDualInputIdentity{
+    Raw([(String,RuntimeClipRect,u64);2]),
+    Mip{level:u32,epoch:u64},
+}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub(crate) struct HostProjectedDual{
+    pub level:u32,
+    pub mix:u16,
+    pub dimensions:[u32;2],
 }
 pub(super) struct ProjectedSource {
     pub image: Option<DecodedImage>,
@@ -14,6 +28,8 @@ pub(super) struct ProjectedSource {
     pub anchor_shift: i32,
     pub deformed: bool,
     pub host_mip: Option<[u32;2]>,
+    pub host_deform: Option<([u32;2],DecodedImage)>,
+    pub host_dual: Option<HostProjectedDual>,
 }
 
 /// 41DD40/41DD60 averages every byte lane using two PAVGB stages:
@@ -143,6 +159,30 @@ pub(super) fn perspective_ratio(z: i32, focal: u32) -> u32 {
         ((u64::from(focal) << 32) / ((u64::from(focal) << 16) + z as u64)) as u32
     }
 }
+/// Native 42E15D/41D3D0: the virtual bitmap's extent and a bounded
+/// signed Q16 offset for each of its rows. The actual source byte samples
+/// stay in the resident GPU texture; this is only the row coefficient table.
+fn projected_row_offsets(width:u32,height:u32,wavelength:u32,phase:u32,amplitude:i32)
+    ->Option<([u32;2],DecodedImage)>{
+    if wavelength==0||amplitude<=0||!(1..=8192).contains(&width)||!(1..=8192).contains(&height){return None;}
+    let expanded=width.checked_mul((amplitude as u32).checked_add(65536)?)?>>16;
+    let virtual_width=width.checked_add(expanded.checked_sub(width)?.checked_add(1)?&!1)?;
+    if !(width..=8192).contains(&virtual_width)||u64::from(virtual_width)*u64::from(height)>16*1024*1024{return None;}
+    let start=width.wrapping_sub(virtual_width).wrapping_shl(15) as i32;
+    let frequency=std::f64::consts::TAU/f64::from(wavelength);
+    let strength=f64::from(amplitude as u32)*f64::from(width);
+    let mut rgba=Vec::with_capacity(height as usize*4);
+    for y in 0..height{
+        let displacement=(libm::sin(frequency*f64::from(y+phase))*strength).trunc();
+        if !displacement.is_finite()||displacement<f64::from(i32::MIN)||displacement>f64::from(i32::MAX){return None;}
+        let offset=start.checked_add((displacement as i32)>>1)?;
+        // Prove all possible logical taps are bounded. This qualification
+        // also excludes ambiguous unsigned wrap in the virtual allocation.
+        if !(-8192..=8192).contains(&(offset>>16)){return None;}
+        rgba.extend_from_slice(&offset.to_le_bytes());
+    }
+    Some(([virtual_width,height],DecodedImage{width:1,height,rgba}))
+}
 fn row_deform(
     source: &DecodedImage,
     wavelength: u32,
@@ -227,6 +267,14 @@ impl RuntimeTraceApi {
         scale: u32,
         allow_geometry_only: bool,
     ) -> Option<ProjectedSource> {
+        self.prepare_projected_source_with_dual(object,primary,secondary,transition,scale,allow_geometry_only,None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare_projected_source_with_dual(
+        &mut self,object:i32,primary:i32,secondary:i32,transition:i32,scale:u32,
+        allow_geometry_only:bool,host_dual:Option<(bool,bool)>,
+    )->Option<ProjectedSource>{
         if !self.projected_bindings_current(object) {
             return None;
         }
@@ -303,28 +351,97 @@ impl RuntimeTraceApi {
                 })
                 .collect::<Option<Vec<_>>>()?;
             self.native_projection_mips
-                .insert(object, ProjectionMipCache { bindings, materialized: !lazy_ok, host_level:None });
+                .insert(object, ProjectionMipCache { bindings, materialized: !lazy_ok, host_level:None,host_dual:None,host_dual_inputs:None,mip_epoch:1 });
         }
-        let cache = &self.native_projection_mips[&object];
-        let level = selected_level(scale).min(cache.bindings[0].2.len() as u32);
+        let cache=&self.native_projection_mips[&object];
+        let level=selected_level(scale).min(cache.bindings[0].2.len() as u32);
+        // Actual 42DF40 builds the mode5 dual cache on forced configuration
+        // or when the stored mix differs in the transformed branch. A move
+        // or stretch with the same mix keeps the cache's original mip level.
+        if let Some((force,transformed))=host_dual{
+            if format!=1||secondary==-1||!(0..=256).contains(&transition){return None;}
+            let mix=transition as u16;
+            let rebuild=force||cache.host_dual.is_none_or(|old|transformed&&old.mix!=mix);
+            if rebuild{
+                let input_identity=if level==0{
+                    let source=|i:usize|{
+                        let (key,rect)=self.resource_image_region(ids[i])?;
+                        let revision=self.graph_image_revision(key);
+                        (revision!=0).then(||(key.to_owned(),rect,revision))
+                    };
+                    source(0).zip(source(1)).map(|(a,b)|HostDualInputIdentity::Raw([a,b]))
+                }else{Some(HostDualInputIdentity::Mip{level,epoch:cache.mip_epoch})};
+                let primary_key=format!("runtime:sprite-mode5-dual:{object}:primary");
+                let secondary_key=format!("runtime:sprite-mode5-dual:{object}:secondary");
+                // Mix-only updates need neither full source clones nor
+                // byte scans. Exact raw revision/region or retained mip
+                // epoch proves both owned snapshots are unchanged.
+                let reusable=input_identity.is_some()&&cache.host_dual_inputs==input_identity
+                    &&self.graph_images.contains_key(&primary_key)&&self.graph_images.contains_key(&secondary_key);
+                let dimensions=if reusable {
+                    cache.host_dual?.dimensions
+                }else{
+                    let at_level=|i:usize|{
+                        if level==0{self.graph_bitmap_pixels(ids[i]).map(Cow::into_owned)}
+                        else{Some(cache.bindings[i].2[(level-1) as usize].clone())}
+                    };
+                    let first=at_level(0)?;let second=at_level(1)?;
+                    if first.width!=second.width||first.height!=second.height{return None;}
+                    let dimensions=[first.width,first.height];
+                    self.store_graph_image(primary_key,first);self.store_graph_image(secondary_key,second);
+                    dimensions
+                };
+                let cache=self.native_projection_mips.get_mut(&object)?;
+                cache.host_dual=Some(HostProjectedDual{level,mix,dimensions});
+                cache.host_dual_inputs=input_identity;
+            }
+            if transformed{
+                let receipt=self.native_projection_mips.get(&object)?.host_dual?;
+                let (host_deform,anchor_shift)=if needs_deformation{
+                    let [w,h]=receipt.dimensions;
+                    let Some((extent,table))=projected_row_offsets(w,h,(packed as u32>>16)>>receipt.level,
+                        (packed as u32&65535)>>receipt.level,amplitude)else{
+                        snapshot::record_raster_error("Unqualified native projected dual row coefficients");return None;
+                    };
+                    (Some((extent,table)),(extent[0].wrapping_sub(w).wrapping_shl(15)&0xffff0000) as i32)
+                }else{(None,0)};
+                return Some(ProjectedSource{image:None,level:receipt.level,anchor_shift,deformed:needs_deformation,host_mip:None,
+                    host_deform,host_dual:Some(receipt)});
+            }
+        }
+        let cache=&self.native_projection_mips[&object];
         // Mode 5 reads the original GPU texture at level zero. Build its
         // native mip snapshot even on the first bind, without copying level zero.
         if allow_geometry_only && level == 0 && !needs_deformation {
-            return Some(ProjectedSource { image: None, level, anchor_shift: 0, deformed: false, host_mip:None });
+            return Some(ProjectedSource { image: None, level, anchor_shift: 0, deformed: false, host_mip:None, host_deform:None,host_dual:None });
         }
-        if self.native_host_plan_enabled&&allow_geometry_only&&secondary==-1&&level>0&&!needs_deformation {
-            // The original descriptor's selected mip is a retained source,
-            // not a transformed framebuffer. Publish the exact bitmap only
-            // on cache replacement, selected level change or explicit Graph90:53.
-            let key=format!("runtime:sprite-mode5-mip:{object}");
-            let image=&cache.bindings[0].2[(level-1) as usize];
-            let dimensions=[image.width,image.height];
-            if cache.host_level!=Some(level)||!self.graph_images.contains_key(&key){
-                let image=image.clone();
-                self.store_graph_image(key,image);
-                self.native_projection_mips.get_mut(&object)?.host_level=Some(level);
-            }
-            return Some(ProjectedSource{image:None,level,anchor_shift:0,deformed:false,host_mip:Some(dimensions)});
+        if self.native_host_plan_enabled&&allow_geometry_only&&secondary==-1&&(level>0||needs_deformation) {
+            let dimensions=if level>0{
+                let image=&cache.bindings[0].2[(level-1) as usize];
+                [image.width,image.height]
+            }else{[primary_size.0,primary_size.1]};
+            let row_table=if needs_deformation{
+                let Some(table)=projected_row_offsets(dimensions[0],dimensions[1],(packed as u32>>16)>>level,
+                    (packed as u32&65535)>>level,amplitude)else{
+                    snapshot::record_raster_error("Unqualified native projected row coefficients");
+                    return None;
+                };
+                Some(table)
+            }else{None};
+            // A mip is a retained exact source, not a transformed frame.
+            let host_mip=if level>0{
+                let key=format!("runtime:sprite-mode5-mip:{object}");
+                if cache.host_level!=Some(level)||!self.graph_images.contains_key(&key){
+                    let image=cache.bindings[0].2[(level-1) as usize].clone();
+                    self.store_graph_image(key,image);
+                    self.native_projection_mips.get_mut(&object)?.host_level=Some(level);
+                }
+                Some(dimensions)
+            }else{None};
+            let (host_deform,anchor_shift)=if let Some((extent,table))=row_table{
+                (Some((extent,table)),(extent[0].wrapping_sub(dimensions[0]).wrapping_shl(15)&0xffff0000) as i32)
+            }else{(None,0)};
+            return Some(ProjectedSource{image:None,level,anchor_shift,deformed:needs_deformation,host_mip,host_deform,host_dual:None});
         }
         let at_level = |i: usize| {
             if level == 0 {
@@ -364,8 +481,11 @@ impl RuntimeTraceApi {
             level,
             anchor_shift,
             deformed,
-            host_mip:None,
+            host_mip:None,host_deform:None,host_dual:None,
         })
+    }
+    pub(super) fn projected_host_dual_current(&self,object:i32,receipt:HostProjectedDual)->bool{
+        self.projected_bindings_current(object)&&self.native_projection_mips.get(&object).is_some_and(|cache|cache.host_dual==Some(receipt))
     }
     pub(super) fn projected_host_mip_current(&self,object:i32,level:u32)->bool {
         self.projected_bindings_current(object)&&self.native_projection_mips.get(&object).is_some_and(|cache|cache.host_level==Some(level))
@@ -379,6 +499,7 @@ impl RuntimeTraceApi {
             return;
         }
         cache.host_level=None;
+        cache.mip_epoch=cache.mip_epoch.wrapping_add(1).max(1);
         for (id, generation, levels) in &mut cache.bindings {
             if self
                 .graph_resources

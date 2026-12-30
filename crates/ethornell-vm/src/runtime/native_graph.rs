@@ -221,6 +221,10 @@ impl RuntimeTraceApi {
         self.native_sprite_masks.remove(&object);
         self.native_mode6_rasters.remove(&object);
         self.native_projection_mips.remove(&object);
+        for role in ["primary","secondary"]{
+            let key=format!("runtime:sprite-mode5-dual:{object}:{role}");
+            self.graph_images.remove(&key);self.graph_image_revisions.remove(&key);
+        }
         if matches!(mode,5|6) {
             let p=self.graph_object_properties.entry(object).or_default();
             p.properties.retain(|key,_|!matches!(*key,0x40|0x41|0x42|0x43|0x80|0x81|0x82|0x83|0x8f));
@@ -2107,7 +2111,8 @@ impl RuntimeTraceApi {
         // generation until explicit configure/rebind. A dynamic rebuild
         // must not silently revive a replaced bitmap slot.
         if !rebind&&self.graph_mode5_render_states.get(&raw_mode5.node_id).is_some_and(|previous|
-            previous.native_fixed_raster.is_some()&&previous.native_source_generation!=self.graph_resources.get(&raw_mode5.resource_id).map(|r|r.generation)
+            previous.native_fixed_raster.is_some()&&(previous.native_source_generation!=self.graph_resources.get(&raw_mode5.resource_id).map(|r|r.generation)
+                ||previous.native_dual.is_some_and(|(_,resource,generation)|self.graph_resources.get(&resource).is_none_or(|r|r.generation!=generation)))
         ){return false;}
         // A failed portable rebuild must not leave stale geometry from
         // an unrelated older configuration on a reusable handle.
@@ -2203,10 +2208,6 @@ impl RuntimeTraceApi {
         }
 
         let [anchor_x,anchor_y,angle,scale_x,scale_y]=mode5.mode5_transform_parameters(dynamic);
-        let Some(mut prepared)=self.prepare_projected_source(mode5.node_id,mode5.resource_id,secondary,transition_value,scale_x as u32,true) else {
-            self.graph_layers.remove(&mode5.node_id);
-            return false;
-        };
         // Original 42B767 -> 42B925/42B993 uses the same native
         // inverse sampler and ARGB intermediate as mode2. 42EAF0
         // stores projected low words, except when Graph property 0x8000
@@ -2221,17 +2222,35 @@ impl RuntimeTraceApi {
         let rounds_fraction=self.graph_object_properties.get(&mode5.node_id).is_some_and(|p|
             p.native.fixed_position_rounding_enabled!=0&&(mode5.position_z==0||p.native.fixed_position_rounding_mode==1));
         let display_fraction=if rounds_fraction{[0;2]}else{[projected(mode5.position_x)&65535,projected(mode5.position_y)&65535]};
-        let native_fixed_raster=if self.native_host_plan_enabled&&secondary==-1
-            &&(prepared.level==0||prepared.host_mip.is_some())&&!prepared.deformed&&dynamic.width_adjust_16_16==0
+        let transformed=angle!=0||[scale_x,scale_y]!=[65536;2]||display_fraction!=[0;2]||dynamic.width_adjust_16_16!=0;
+        let host_dual=if self.native_host_plan_enabled&&secondary!=-1{
+            match self.bitmap_formats.get(&mode5.resource_id){
+                Some(1)=>Some((rebind,transformed)),
+                Some(2) if transformed=>{
+                    // 40D4A0 uses hardware-dependent RCPPS, not the
+                    // portable rational cache formula. Do not label it
+                    // exact or silently present that CPU approximation.
+                    snapshot::record_raster_error("Unqualified native ARGB projected dual cache reciprocal");
+                    return false;
+                }
+                _=>None,
+            }
+        }else{None};
+        let Some(mut prepared)=self.prepare_projected_source_with_dual(mode5.node_id,mode5.resource_id,secondary,
+            transition_value,scale_x as u32,true,host_dual)else{
+            self.graph_layers.remove(&mode5.node_id);return false;
+        };
+        let native_fixed_raster=if self.native_host_plan_enabled&&(secondary==-1||prepared.host_dual.is_some())
+            &&(prepared.level==0||prepared.host_mip.is_some()||prepared.host_dual.is_some())&&(!prepared.deformed||prepared.host_deform.is_some())
             &&scale_x>0&&scale_y>0
             &&self.bitmap_formats.get(&mode5.resource_id).is_some_and(|sf|matches!(*sf,1|2))
         {
-            graph::NativeFixed16Raster::from_projected_fixed(source.width,source.height,[anchor_x,anchor_y],angle,[scale_x,scale_y],
-                mode5.interpolation,[mode5.position_x,mode5.position_y],display_fraction).filter(|r|r.extent.iter().all(|v|*v>=2)).and_then(|mut raster|{
+            graph::NativeFixed16Raster::from_projected_adjusted_fixed(source.width,source.height,[anchor_x,anchor_y],angle,[scale_x,scale_y],
+                mode5.interpolation,[mode5.position_x,mode5.position_y],display_fraction,dynamic.width_adjust_16_16).filter(|r|r.extent.iter().all(|v|*v>=2)).and_then(|mut raster|{
                     // 42B83D..42B905 adjusts only the sampler's pivot
                     // for a selected source stretch below 1.0; the
                     // original display raster bounds remain unchanged.
-                    if let Some(dimensions)=prepared.host_mip{
+                    if let Some(dimensions)=prepared.host_mip.or(prepared.host_dual.map(|dual|dual.dimensions)){
                         // 42B8C6 shifts the retained source pivot down
                         // by its mip level, and the sampler scales up.
                         raster.source_extent=dimensions.map(|v|v as i32);
@@ -2239,6 +2258,10 @@ impl RuntimeTraceApi {
                         raster.scales=[i32::try_from(i64::from(scale_x)<<prepared.level).ok()?,
                             i32::try_from(i64::from(scale_y)<<prepared.level).ok()?];
                         if raster.scales.iter().any(|v|*v<=0){return None;}
+                    }
+                    if let Some((dimensions,_))=&prepared.host_deform {
+                        raster.source_extent=dimensions.map(|v|v as i32);
+                        raster.pivot_q16[0]=raster.pivot_q16[0].checked_add(prepared.anchor_shift)?;
                     }
                     let mut temp=raster.scales[0] as u32;let mut n=1;
                     while temp<65536{
@@ -2250,7 +2273,10 @@ impl RuntimeTraceApi {
                     Some(raster)
                 })
         }else{None};
-        if prepared.host_mip.is_some()&&native_fixed_raster.is_none(){return false;}
+        if (prepared.host_mip.is_some()||prepared.host_deform.is_some()||prepared.host_dual.is_some())&&native_fixed_raster.is_none(){
+            if prepared.host_deform.is_some()||prepared.host_dual.is_some(){snapshot::record_raster_error("Unqualified native projected virtual source raster");}
+            return false;
+        }
         if let Some(raster)=native_fixed_raster {
             geometry.x=geometry.object_x-raster.origin[0] as f32;
             geometry.y=geometry.object_y-raster.origin[1] as f32;
@@ -2260,11 +2286,13 @@ impl RuntimeTraceApi {
             geometry.origin_offset_y=raster.origin[1] as f32;
         }
         let direct_level0_endpoint = secondary != -1
+            && prepared.host_dual.is_none()
             && prepared.level == 0
             && !prepared.deformed
             && !self.debug_graph
             && (transition_value == 0 || transition_value == 256);
         let needs_level0_cache = secondary != -1
+            && prepared.host_dual.is_none()
             && !direct_level0_endpoint
             && ((prepared.level == 0 && !prepared.deformed) || self.debug_graph);
         let mode5_cache = if needs_level0_cache {
@@ -2335,7 +2363,7 @@ impl RuntimeTraceApi {
         } else {
             None
         };
-        let rasterized=if vita_gpu_mip.is_none()&&prepared.host_mip.is_none() && (prepared.level>0 || prepared.deformed) {
+        let rasterized=if vita_gpu_mip.is_none()&&prepared.host_mip.is_none()&&prepared.host_deform.is_none()&&prepared.host_dual.is_none() && (prepared.level>0 || prepared.deformed) {
             let width=geometry.width as u32;
             let height=geometry.height as u32;
             if width==0 || height==0 || u64::from(width)*u64::from(height)>16*1024*1024 {return false;}
@@ -2373,6 +2401,11 @@ impl RuntimeTraceApi {
             Some((geometry.x, geometry.y)),
         );
         if synced {
+            let native_deform_extent=prepared.host_deform.take().map(|(extent,table)|{
+                let key=format!("runtime:sprite-mode5-deform:{}",mode5.node_id);
+                if self.graph_images.get(&key)!=Some(&table){self.store_graph_image(key,table);}
+                extent
+            });
             self.graph_mode5_render_states.insert(
                 mode5.node_id,
                 RuntimeMode5RenderState {
@@ -2382,10 +2415,17 @@ impl RuntimeTraceApi {
                     native_fixed_raster,
                     native_source_generation:native_fixed_raster.and_then(|_|self.graph_resources.get(&display_resource).map(|r|r.generation)),
                     native_source_level:prepared.level,
+                    native_deform_extent,
+                    native_dual:prepared.host_dual.and_then(|receipt|self.graph_resources.get(&secondary).map(|r|(receipt,secondary,r.generation))),
                 },
             );
             if let Some(layer) = self.graph_layers.get_mut(&mode5.node_id) {
-                if let Some([mw,mh])=prepared.host_mip {
+                if let Some(dual)=prepared.host_dual{
+                    let [mw,mh]=dual.dimensions;
+                    layer.key=format!("runtime:sprite-mode5-dual:{}:primary",mode5.node_id);
+                    layer.src_x=0.0;layer.src_y=0.0;layer.width=mw as f32;layer.height=mh as f32;
+                    layer.scale_x=geometry.width/mw as f32;layer.scale_y=geometry.height/mh as f32;
+                }else if let Some([mw,mh])=prepared.host_mip {
                     layer.key=format!("runtime:sprite-mode5-mip:{}",mode5.node_id);
                     layer.src_x=0.0;layer.src_y=0.0;layer.width=mw as f32;layer.height=mh as f32;
                     layer.scale_x=geometry.width/mw as f32;layer.scale_y=geometry.height/mh as f32;
