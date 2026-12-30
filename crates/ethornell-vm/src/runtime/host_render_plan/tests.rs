@@ -99,6 +99,7 @@ fn draws(texture: TextureId) -> Vec<RenderCommand> {
         native_rgbx_parameter: None,
         native_rgbx_transition: None,
         native_rgbx_mask: None,
+        native_rgbx_fixed16_sample: None,
         rotation_degrees: angle,
         destination_quad: quad,
         linear_sampling: linear,
@@ -793,6 +794,179 @@ fn authored_window_rgbx_reference_matrix(){
         std::fs::write(dir.join("manifest.json"),serde_json::to_vec_pretty(&json!({
             "schema":"ethornell.native-window-oracle.v1","reference_backend":"native_bitmap_blend","width":800,"height":600,
             "cases":records,
+        })).unwrap()).unwrap();
+    }
+}
+
+/// Independent original sampled descriptor and final native router.
+/// Q16 nearest adds 0x8000; bilinear 41BDF0/41A790 uses two signed Q4
+/// stages. Source rows are distinct and include full/partial alpha.
+#[test]
+fn authored_mode2_axis_reference_matrix(){
+    use serde_json::json;
+    let output=std::env::var_os("ETHORNELL_MODE2_AXIS_REFERENCE_DIR").map(std::path::PathBuf::from);
+    if let Some(dir)=&output{std::fs::create_dir_all(dir).unwrap();}
+    let source=[[[200,0,0,128],[0,200,0,255],[0,0,200,64]],[[121,43,181,254];3]];
+    let cases=[
+        (0x80,256,8,12,2,1,0),(0x80,27,-2,20,4,1,0),(4,128,795,599,8,1,0),(2,256,20,11,16,1,0),
+        (5,85,10,5,2,1,0),(0xc0,85,10,5,4,1,0),(0xff,3,4,4,2,1,0),(0x40,0,5,8,4,1,0),(0x40,1,5,8,4,1,0),
+        (0x41,0,799,12,8,1,0),(0xc1,27,6,3,2,1,0),(0xf0,256,6,3,2,1,0),
+        (0,0,8,12,2,1,0),(0,27,-2,20,4,1,0),(0,256,10,10,2,1,0),(1,0,797,599,2,1,0),(1,27,20,11,8,1,0),(1,256,0,0,2,1,0),
+        (0x20,0,6,3,4,1,0),(0x20,27,10,11,2,1,0),(0x20,256,0,0,2,1,0),
+        (0x80,256,8,-1,1,2,0),(4,128,-2,598,2,4,0),(1,27,799,-2,4,2,0),
+        (0,0,10,10,1,8,0),(0x20,27,2,3,2,4,0),(5,85,12,14,8,16,0),
+        (0x80,0,8,12,2,2,1),(4,128,-1,-1,4,2,1),(0,27,796,598,4,4,1),
+        (1,0,7,7,2,4,1),(0x20,256,0,0,1,2,1),(0xff,3,10,10,8,2,1)];
+    // Independently evaluated original 42E290/419A10 arithmetic for
+    // synthetic 3x2 source inputs. These hard-coded receipts do not call
+    // the producer's new raster or inverse-map implementation.
+    let affine_cases=[
+        (4,128,-1,12,0,[1,0],0,[98304,163840],[-3,12,4,3],[0,12,1,3],[109226,0],[43690,0],[0,26214]),
+        (0,27,1,1,1,[1,1],5898240,[131072,65536],[0,-1,2,5],[0,0,2,4],[98304,0],[0,65536],[-32768,0]),
+        (1,0,795,590,0,[-1,1],-5898240,[131072,65536],[795,592,2,5],[795,592,2,5],[0,65536],[0,-65536],[32768,0]),
+        (32,27,3,3,1,[1,0],2949120,[131072,131072],[1,1,5,5],[1,1,5,5],[65535,-92681],[23170,23170],[-23170,23170]),
+        (128,256,799,598,1,[1,-1],-1966080,[196608,98304],[794,597,7,6],[794,597,6,3],[-39979,5853],[18918,-21845],[10922,37837]),
+        (240,27,-1,0,0,[0,0],65536,[131072,65536],[-1,-1,5,2],[0,0,4,1],[32763,1143],[32763,1143],[-571,65526]),
+        (64,1,4,7,1,[0,1],-8847360,[81920,98304],[2,7,4,3],[2,7,4,3],[74145,127323],[-37072,-30893],[37072,-30893]),
+        (255,4,14,12,0,[1,0],11796480,[131072,65536],[12,11,5,2],[12,11,5,2],[131072,65535],[-32768,0],[0,-65536]),
+        (4,128,23,25,1,[0,0],0,[49152,98304],[23,25,2,2],[23,25,2,2],[0,0],[87381,0],[0,43690]),
+        (6,256,791,591,1,[1,1],1474560,[114688,147456],[788,588,5,4],[788,588,5,4],[4734,-48633],[34598,11146],[-14331,26909]),
+        (193,27,4,7,1,[1,0],-2949120,[131072,131072],[1,5,5,5],[1,5,5,5],[-50316,23170],[23170,-23170],[23170,23170]),
+        (0,256,3,3,1,[1,0],2949120,[131072,131072],[1,1,5,5],[1,1,5,5],[65535,-92681],[23170,23170],[-23170,23170]),
+        (65,0,2,599,0,[0,1],8847360,[131072,163840],[-3,596,6,5],[0,596,3,4],[115852,84072],[-23170,18536],[-23170,-18536]),
+        (128,0,-1,5,1,[0,1],-98304,[131072,131072],[-1,3,5,3],[0,3,4,3],[31041,-835],[32756,-857],[857,32756])];
+    let rgb_affine_cases=[
+        (0,256,3,3,1,[1,0],2949120,[131072,131072],[1,1,5,5],[1,1,5,5],[65535,-92681],[23170,23170],[-23170,23170]),
+        (1,256,23,25,1,[0,0],0,[49152,98304],[23,25,2,2],[23,25,2,2],[0,0],[87381,0],[0,43690]),
+        (32,27,-1,5,1,[0,1],-98304,[131072,131072],[-1,3,5,3],[0,3,4,3],[31041,-835],[32756,-857],[857,32756]),
+        (0,27,799,598,1,[1,-1],-1966080,[196608,98304],[794,597,7,6],[794,597,6,3],[-39979,5853],[18918,-21845],[10922,37837]),
+        (1,0,791,591,1,[1,1],1474560,[114688,147456],[788,588,5,4],[788,588,5,4],[4734,-48633],[34598,11146],[-14331,26909]),
+        (32,256,-1,12,0,[1,0],0,[98304,163840],[-3,12,4,3],[0,12,1,3],[109226,0],[43690,0],[0,26214]),
+        (2,256,-1,0,0,[0,0],65536,[131072,65536],[-1,-1,5,2],[0,0,4,1],[32763,1143],[32763,1143],[-571,65526]),
+        (3,128,4,7,1,[1,0],-2949120,[131072,131072],[1,5,5,5],[1,5,5,5],[-50316,23170],[23170,-23170],[23170,23170]),
+        (4,128,1,1,1,[1,1],5898240,[131072,65536],[0,-1,2,5],[0,0,2,4],[98304,0],[0,65536],[-32768,0]),
+        (5,85,4,7,1,[0,1],-8847360,[81920,98304],[2,7,4,3],[2,7,4,3],[74145,127323],[-37072,-30893],[37072,-30893]),
+        (6,256,3,3,1,[1,0],2949120,[131072,131072],[1,1,5,5],[1,1,5,5],[65535,-92681],[23170,23170],[-23170,23170]),
+        (7,128,795,590,0,[-1,1],-5898240,[131072,65536],[795,592,2,5],[795,592,2,5],[0,65536],[0,-65536],[32768,0]),
+        (8,128,14,12,0,[1,0],11796480,[131072,65536],[12,11,5,2],[12,11,5,2],[131072,65535],[-32768,0],[0,-65536]),
+        (9,128,2,599,0,[0,1],8847360,[131072,163840],[-3,596,6,5],[0,596,3,4],[115852,84072],[-23170,18536],[-23170,-18536]),
+        (33,27,3,3,1,[1,0],2949120,[131072,131072],[1,1,5,5],[1,1,5,5],[65535,-92681],[23170,23170],[-23170,23170]),
+        (34,85,23,25,1,[0,0],0,[49152,98304],[23,25,2,2],[23,25,2,2],[0,0],[87381,0],[0,43690]),
+        (35,128,-1,5,1,[0,1],-98304,[131072,131072],[-1,3,5,3],[0,3,4,3],[31041,-835],[32756,-857],[857,32756]),
+        (36,27,799,598,1,[1,-1],-1966080,[196608,98304],[794,597,7,6],[794,597,6,3],[-39979,5853],[18918,-21845],[10922,37837]),
+        (37,85,791,591,1,[1,1],1474560,[114688,147456],[788,588,5,4],[788,588,5,4],[4734,-48633],[34598,11146],[-14331,26909]),
+        (38,128,-1,12,0,[1,0],0,[98304,163840],[-3,12,4,3],[0,12,1,3],[109226,0],[43690,0],[0,26214]),
+        (39,27,-1,0,0,[0,0],65536,[131072,65536],[-1,-1,5,2],[0,0,4,1],[32763,1143],[32763,1143],[-571,65526]),
+        (64,1,4,7,1,[1,0],-2949120,[131072,131072],[1,5,5,5],[1,5,5,5],[-50316,23170],[23170,-23170],[23170,23170]),
+        (65,0,1,1,1,[1,1],5898240,[131072,65536],[0,-1,2,5],[0,0,2,4],[98304,0],[0,65536],[-32768,0]),
+        (255,3,4,7,1,[0,1],-8847360,[81920,98304],[2,7,4,3],[2,7,4,3],[74145,127323],[-37072,-30893],[37072,-30893]),
+        (255,4,3,3,1,[1,0],2949120,[131072,131072],[1,1,5,5],[1,1,5,5],[65535,-92681],[23170,23170],[-23170,23170]),
+        (128,256,795,590,0,[-1,1],-5898240,[131072,65536],[795,592,2,5],[795,592,2,5],[0,65536],[0,-65536],[32768,0]),
+        (240,27,14,12,0,[1,0],11796480,[131072,65536],[12,11,5,2],[12,11,5,2],[131072,65535],[-32768,0],[0,-65536]),
+        (192,85,2,599,0,[0,1],8847360,[131072,163840],[-3,596,6,5],[0,596,3,4],[115852,84072],[-23170,18536],[-23170,-18536]),
+        (193,27,3,3,1,[1,0],2949120,[131072,131072],[1,1,5,5],[1,1,5,5],[65535,-92681],[23170,23170],[-23170,23170])];
+    let pixel=|x:i32,y:i32,sf:i32|-> [u8;4] {
+        if (0..3).contains(&x)&&(0..2).contains(&y){
+            let mut p=source[y as usize][x as usize];
+            if sf==1{p[3]=255;} // original 41CD20/41C660 promotion before filtering
+            p
+        }else{[0;4]}
+    };
+    let mut records=Vec::new();let mut changed=0;
+    let mut all=Vec::new();
+    for (mode,p,x,y,sx,sy,filter) in cases.into_iter(){
+        let (width,height)=(2*sx+1,sy+1);
+        let (x0,y0)=(x.max(0),y.max(0));
+        let (x1,y1)=((x+width).min(800),(y+height).min(600));
+        let dest=[x0,y0,x1-x0,y1-y0];
+        all.push((mode,p,filter,2,dest,[(x0-x)*65536/sx,(y0-y)*65536/sy],[65536/sx,0],[0,65536/sy],
+            json!({"mode":mode,"effective":p,"x":x,"y":y,"scale":[sx,sy],"filter":filter})));
+    }
+    for (mode,p,x,y,filter,pivot,rotation,scale,rect,dest,start,dx,dy) in affine_cases{
+        all.push((mode,p,filter,2,dest,start,dx,dy,
+            json!({"mode":mode,"effective":p,"x":x,"y":y,"pivot":pivot,"rotation":rotation,"scale_fixed16":scale,
+                "rect":rect,"destination":dest,"start":start,"step_x":dx,"step_y":dy,"filter":filter})));
+    }
+    for (mode,p,x,y,filter,pivot,rotation,scale,rect,dest,start,dx,dy) in rgb_affine_cases{
+        all.push((mode,p,filter,1,dest,start,dx,dy,
+            json!({"mode":mode,"effective":p,"x":x,"y":y,"pivot":pivot,"rotation":rotation,"scale_fixed16":scale,
+                "rect":rect,"destination":dest,"start":start,"step_x":dx,"step_y":dy,"filter":filter,"source_format":1})));
+    }
+    let dynamic_cases=[
+        ("initial",[0,0,0,131072,131072],[5,6,5,3],[5,6,5,3],[0,0],[32768,0],[0,32768]),
+        ("pending-pivot",[0,0,0,131072,131072],[5,6,5,3],[5,6,5,3],[0,0],[32768,0],[0,32768]),
+        ("immediate-rotation",[65536,65536,2949120,131072,131072],[2,3,5,5],[2,3,5,5],[65535,-73486],[23170,23170],[-23170,23170]),
+        ("pending-offset",[65536,65536,2949120,131072,131072],[2,3,5,5],[2,3,5,5],[65535,-73486],[23170,23170],[-23170,23170]),
+        ("pending-coefficients",[65536,65536,2949120,131072,131072],[2,3,5,5],[2,3,5,5],[65535,-73486],[23170,23170],[-23170,23170]),
+        ("progress-quarter",[73728,57344,5206230,156672,142848],[2,3,4,6],[2,3,4,6],[139505,-47857],[5023,29557],[-26949,5509]),
+        ("progress-half",[81920,49152,7119720,184320,153600],[2,3,5,7],[2,3,5,7],[170500,-3525],[-7447,26495],[-22079,-8936]),
+        ("same-scale",[81920,49152,7119720,258048,215040],[1,2,7,10],[1,2,7,10],[166281,-1016],[-5319,18925],[-15771,-6383]),
+        ("coupled-scale",[81920,49152,7119720,262144,278528],[1,2,7,10],[1,2,7,10],[164963,10418],[-5236,14611],[-15524,-4928]),
+        ("apply-pending-reset",[0,0,0,196608,262144],[5,6,7,5],[5,6,7,5],[0,0],[21845,0],[0,16384]),
+        ("invalid-retained",[0,0,0,196608,262144],[5,6,7,5],[5,6,7,5],[0,0],[21845,0],[0,16384]),
+        ("recover",[0,0,0,131072,131072],[5,6,5,3],[5,6,5,3],[0,0],[32768,0],[0,32768]),
+        ("position-no-rebuild",[0,0,0,131072,131072],[0,0,5,3],[0,0,5,3],[0,0],[32768,0],[0,32768]),
+        ("reconfigure",[163840,-81920,-1966080,98304,163840],[-1,2,5,5],[0,2,4,5],[-63183,-3276],[37837,-13107],[21845,22702]),
+        ("progress-end",[196608,-98304,-1966080,98304,163840],[-2,2,5,5],[0,2,3,5],[-30415,-19660],[37837,-13107],[21845,22702]),
+    ];
+    for (label,effective,rect,dest,start,dx,dy) in dynamic_cases{
+        all.push((4,128,1,2,dest,start,dx,dy,
+            json!({"mode":4,"effective":128,"dynamic_phase":label,"effective_transform":effective,
+                "rect":rect,"destination":dest,"start":start,"step_x":dx,"step_y":dy,"filter":1,"source_format":2,
+                "submission":!matches!(label,"pending-pivot"|"pending-offset"|"pending-coefficients"|"invalid-retained")})));
+    }
+    for (i,(mode,p,filter,sf,dest,start,step_x,step_y,mut metadata)) in all.into_iter().enumerate(){
+        let [x,y,width,height]=dest;
+        let mut rgba=Vec::new();
+        for row in 0..height {for col in 0..width{
+            let qx=start[0]+col*step_x[0]+row*step_y[0];let qy=start[1]+col*step_x[1]+row*step_y[1];
+            let sample=if filter==0{pixel((qx+32768)>>16,(qy+32768)>>16,sf)}else{
+                let (ix,iy)=(qx>>16,qy>>16);let (fx,fy)=((qx>>12)&15,(qy>>12)&15);
+                let taps=[pixel(ix,iy,sf),pixel(ix+1,iy,sf),pixel(ix,iy+1,sf),pixel(ix+1,iy+1,sf)];
+                let mut result=[0;4];
+                for c in 0..4{
+                    // Positive numerator division expresses independent
+                    // signed-floor native Q4 interpolation.
+                    let top=(i32::from(taps[0][c])*(16-fx)+i32::from(taps[1][c])*fx)/16;
+                    let bottom=(i32::from(taps[2][c])*(16-fx)+i32::from(taps[3][c])*fx)/16;
+                    result[c]=((top*(16-fy)+bottom*fy)/16) as u8;
+                }
+                result
+            };
+            rgba.extend_from_slice(&sample);
+        }}
+        if i==0{assert_eq!(&rgba[..20],&[source[0][0],source[0][1],source[0][1],source[0][2],source[0][2]].concat());}
+        let intermediate=DecodedImage{width:width as u32,height:height as u32,rgba};
+        let mut expected=DecodedImage{width:800,height:600,rgba:[30,180,90,255].repeat(800*600)};
+        let before=expected.rgba.clone();
+        if sf==2&&matches!(mode,0|1|0x20){
+            for row in 0..height{for col in 0..width{
+                let (dx,dy)=(x+col,y+row);
+                if !(0..800).contains(&dx)||!(0..600).contains(&dy){continue;}
+                let at=((row*width+col)*4) as usize;let source=&intermediate.rgba[at..at+4];
+                let w=((if source[3]>=254{128}else{i32::from(source[3]>>1)})*(256-p))>>8;
+                let at=((dy*800+dx)*4) as usize;
+                for c in 0..3{
+                    let d=i32::from(expected.rgba[at+c]);
+                    expected.rgba[at+c]=(d+(((i32::from(source[c])-d)*w)>>7)).clamp(0,255) as u8;
+                }
+            }}
+        }else if mode==0xc1{
+            original_display_white_rgbx(&mut expected,&intermediate,2,x,y,p);
+        }else{assert!(super::super::bitmap_blend::blit_mode(&mut expected,1,&intermediate,2,x,y,mode,p));}
+        for pixel in expected.rgba.chunks_exact_mut(4){pixel[3]=255;}
+        if expected.rgba!=before{changed+=1;}
+        let file=format!("frame-{}.rgba",i+1);
+        if let Some(dir)=&output{std::fs::write(dir.join(&file),&expected.rgba).unwrap();}
+        metadata["visible"]=json!(!(p==256&&(matches!(mode,1|0x20|0xf0)||(sf==2&&mode==0))));
+        metadata["file"]=json!(file);
+        records.push(metadata);
+    }
+    assert_eq!(records.len(),91);assert!(changed>=75);
+    if let Some(dir)=output{
+        std::fs::write(dir.join("manifest.json"),serde_json::to_vec_pretty(&json!({
+            "schema":"ethornell.native-mode2-axis-oracle.v1","reference_backend":"native_q16_q4_and_bitmap_blend",
+            "width":800,"height":600,"cases":records,
         })).unwrap()).unwrap();
     }
 }

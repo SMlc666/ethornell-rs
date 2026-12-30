@@ -221,6 +221,24 @@ pub struct NativeRgbxMask {
     pub coefficient_texture:TextureId,
 }
 
+/// Native intermediate sampling before the existing exact RGBX router.
+/// Source-qualified fixed16 inverse map at the actual clipped raster.
+/// Original nearest and signed two-stage Q4 bilinear are explicit, never
+/// generic UV filtering. The destination and integer increments are one
+/// validated owner/target receipt.
+#[derive(Debug,Clone,Copy,PartialEq)]
+pub struct NativeRgbxFixed16Sample {
+    pub destination:[i32;4],
+    pub start_q16:[i32;2],
+    pub step_x_q16:[i32;2],
+    pub step_y_q16:[i32;2],
+    pub bilinear_q4:bool,
+    /// Source1 promotes every in-bounds texel to alpha255, then the
+    /// intermediate is a format2 bitmap. Only actual source2 raw0/1/20
+    /// may use the separate direct affine alpha LUT.
+    pub source_format:u8,
+    pub direct_alpha:bool,
+}
 #[derive(Debug, Clone, PartialEq)]
 pub enum RenderCommand {
     Clear {
@@ -252,6 +270,7 @@ pub enum RenderCommand {
         /// Two actual immutable source textures for the native direct branch.
         native_rgbx_transition: Option<NativeRgbxTransition>,
         native_rgbx_mask: Option<NativeRgbxMask>,
+        native_rgbx_fixed16_sample: Option<NativeRgbxFixed16Sample>,
         rotation_degrees: f32,
         /// Optional affine destination footprint in virtual/game coordinates,
         /// ordered TL, BL, BR, TR. Native mode 5 supplies this directly from

@@ -396,12 +396,21 @@ impl PacketPresenter {
                     native_rgbx_parameter,
                     native_rgbx_transition,
                     native_rgbx_mask,
+                    native_rgbx_fixed16_sample,
                     ..
                 } => {
                     let image = self
                         .sink
                         .texture_info(texture)
                         .ok_or_else(|| error("host render texture absent"))?;
+                    if let Some(axis)=native_rgbx_fixed16_sample {
+                        if axis.destination[2]<0||axis.destination[3]<0||ignore_source_alpha
+                            ||!matches!(axis.source_format,1|2)||axis.direct_alpha!=(axis.source_format==2&&matches!(blend_mode,0|1|0x20))
+                            ||native_rgbx_parameter.is_none()||native_rgbx_mask.is_some()||native_rgbx_transition.is_some()
+                            ||!matches!(blend_mode,0|1|0x20|2|3|4|5|6|7|8|9|0x21..=0x27|0x40|0x41|0x80|0xc0|0xc1|0xf0|0xff){
+                            return Err(error("invalid native fixed16 RGBX source"));
+                        }
+                    }
                     let blend = if let Some(mask)=native_rgbx_mask {
                         let table=self.sink.texture_info(mask.coefficient_texture).ok_or_else(||error("native mask coefficient table absent"))?;
                         if native_rgbx_transition.is_some()||native_rgbx_parameter.is_some()||blend_mode!=1||!ignore_source_alpha||opacity!=1.0
@@ -521,6 +530,7 @@ impl PacketPresenter {
                             native_rgbx_parameter: None,
                             native_rgbx_transition: None,
                             native_rgbx_mask: None,
+                            native_rgbx_fixed16_sample: None,
                             rotation_degrees: 0.0,
                             destination_quad: None,
                             linear_sampling: true,

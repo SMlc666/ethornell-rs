@@ -443,7 +443,30 @@ fn compose_commands(
         // Preserve the recovered BackF exception for projected Sprite 5/6:
         // stable renderer z sorting must not undo native display-tree order.
         flattened_z = item.z.max(flattened_z);
-        commands.push(texture_command(&item, texture, graph_render_z(flattened_z), api.native_rgbx_parameter_draw(&item)));
+        let native_parameter=api.native_rgbx_parameter_draw(&item);
+        let affine_sample=api.native_mode2_fixed16_sample(&item,true);
+        if api.native_host_plan_enabled&&native_parameter.is_none()
+            && item.owner_object.is_some_and(|owner|api.graph90_sprite_mode(owner)==Some(2)
+                &&api.graph_object_properties.get(&owner).and_then(|p|p.format_resource)
+                    .and_then(|id|api.resolve_resource_key(id)).is_some_and(|key|key==item.key))
+        {
+            // A genuine raw mode2 draw must not fall through to the
+            // portable replace/source-over router when the original
+            // transformed semantics are not qualified.
+            return Err(EthornellError::UnsupportedFormat(format!(
+                "unrecovered native blend selector {} (draw {}): native Sprite mode2 transform",
+                item.blend_mode,commands.len())));
+        }
+        let mut draw=texture_command(&item,texture,graph_render_z(flattened_z),native_parameter);
+        if let Some(sample)=affine_sample{
+            let RenderCommand::DrawTexture{native_rgbx_fixed16_sample,linear_sampling,ignore_source_alpha,..}=&mut draw else{unreachable!()};
+            *native_rgbx_fixed16_sample=Some(sample);
+            *linear_sampling=false;
+            // The actual source1 DIB is promoted to format2 by the
+            // transformed intermediate, with genuine coverage outside it.
+            *ignore_source_alpha=false;
+        }
+        commands.push(draw);
     }
     for node in api
         .text_nodes
@@ -655,6 +678,7 @@ fn texture_command(
         native_rgbx_parameter,
         native_rgbx_transition: None,
         native_rgbx_mask: None,
+        native_rgbx_fixed16_sample: None,
         rotation_degrees: item.rotation_degrees,
         destination_quad: item.destination_quad,
         linear_sampling: item.linear_sampling,

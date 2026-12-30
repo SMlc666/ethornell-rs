@@ -1027,6 +1027,13 @@ impl HostRuntime {
     pub fn step(&mut self, now: u64) -> Result<()> {
         self.scope(|this| {
             this.step_inner(now).map_err(|error| {
+                // The strict renderer already supplies a bounded native
+                // unsupported mode/selector context. Preserve its typed
+                // status for the host's terminal no-fallback contract;
+                // converting to Other misreports it as an I/O failure.
+                if this.runtime.api.native_host_plan_enabled&&matches!(&error,EthornellError::UnsupportedFormat(_)){
+                    return error;
+                }
                 let report = this.runtime.last_report.as_ref();
                 let reason = report
                     .map(|r| match r.stop_reason {

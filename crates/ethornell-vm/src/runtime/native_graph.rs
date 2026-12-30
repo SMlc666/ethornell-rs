@@ -348,8 +348,8 @@ impl RuntimeTraceApi {
             // mode 5 through sub_4299A0/sub_428E70/sub_429000 and mode 6
             // through sub_428E70/sub_429000/sub_42A090. +0x244 == 3 only
             // controls transition mirroring; it is not a geometry gate.
-            if matches!(mode, 5 | 6) {
-                geometry_refresh.push(object);
+            if matches!(mode, 5 | 6)||(mode==2&&self.native_host_plan_enabled) {
+                geometry_refresh.push((object,mode));
             }
         }
         for object in objects {
@@ -358,8 +358,9 @@ impl RuntimeTraceApi {
             self.sync_native_effector_parameters(object);
             if self.graph90_background_class(object)==Some(NativeBackgroundClass::BackMl){self.refresh_native_backml();}
         }
-        for object in geometry_refresh {
-            let _ = self.graph90_resync_fixed_sprite_geometry(object);
+        for (object,mode) in geometry_refresh {
+            if mode==2{let _=self.graph90_resync_mode2_geometry(object);}
+            else{let _=self.graph90_resync_fixed_sprite_geometry(object);}
         }
 
     }
@@ -1772,6 +1773,7 @@ impl RuntimeTraceApi {
         }
         let object = args[0];
         let resource = args[3];
+        let Some(primary_generation)=self.graph_resources.get(&resource).map(|r|r.generation) else {return false;};
         let Some((_, resource_region)) = self.resource_image_region(resource) else {
             return false;
         };
@@ -1804,6 +1806,20 @@ impl RuntimeTraceApi {
         if source_width <= 0.0 || source_height <= 0.0 {
             return false;
         }
+
+        let native_raster=if self.native_host_plan_enabled {
+            // Native 42C520 computes the first effective transform with
+            // override scales 1.0, retaining the previous coefficient and
+            // coupling fields until successful configuration resets the
+            // override/coupling. 42C260 rebinds through this same routine.
+            let mut dynamic=self.graph90_mode5_dynamic_state(object);
+            dynamic.base_scale_x_16_16=65536;
+            dynamic.base_scale_y_16_16=65536;
+            let [px,py,rotation,sx,sy]=dynamic.effective_transform(
+                [args[4].wrapping_shl(16),args[5].wrapping_shl(16)],args[6],[args[7] as u32,args[8] as u32]);
+            graph::NativeMode2Raster::from_fixed(source_width,source_height,[px,py],rotation,[sx,sy],args[9]!=0)
+        }else{None};
+        if native_raster.is_some_and(|r|r.extent.iter().any(|n|*n<2)){return false;}
 
         if !self.graph90_sync_sprite_primary_layer(
             object,
@@ -1839,10 +1855,27 @@ impl RuntimeTraceApi {
             // target transform of the source bitmap center about args[4]/[5].
             layer.x = world_center_x - destination_width * 0.5;
             layer.y = world_center_y - destination_height * 0.5;
+            if let Some(native)=native_raster {
+                layer.x=args[1] as f32-native.origin[0] as f32;
+                layer.y=args[2] as f32-native.origin[1] as f32;
+                layer.scale_x=native.scales[0] as f32/65536.0;
+                layer.scale_y=native.scales[1] as f32/65536.0;
+                layer.rotation_degrees=native.rotation as f32/65536.0;
+            }
         }
-        let raster_x = world_center_x - destination_width * 0.5;
-        let raster_y = world_center_y - destination_height * 0.5;
+        let raster_x = native_raster.map(|r|args[1] as f32-r.origin[0] as f32).unwrap_or(world_center_x - destination_width * 0.5);
+        let raster_y = native_raster.map(|r|args[2] as f32-r.origin[1] as f32).unwrap_or(world_center_y - destination_height * 0.5);
         let properties = self.graph_object_properties.entry(object).or_default();
+        properties.mode2_primary_generation=Some(primary_generation);
+        properties.mode2_native_raster=native_raster;
+        if self.native_host_plan_enabled {
+            // The constructor replaced the base pivot/rotation and
+            // resets +27c/+280/+284. Coefficient deltas remain pending.
+            for key in [0x40,0x41,0x42]{properties.properties.remove(&key);}
+            for (name,value) in [("mode2-transform-x",args[4]),("mode2-transform-y",args[5]),
+                ("mode2-rotation-16-16",args[6]),("mode2-scale-x-16-16",args[7]),("mode2-scale-y-16-16",args[8]),
+                ("mode2-raster-mode-flag",args[9])] {properties.named_properties.insert(name.into(),value);}
+        }
         properties.native.position_x = args[1];
         properties.native.position_y = args[2];
         // sub_4281E0 obtains the ordinary composite position and subtracts
@@ -1857,6 +1890,51 @@ impl RuntimeTraceApi {
             "mode2-origin-offset-y".to_string(),
             (args[2] as f32 - raster_y).round() as i32,
         );
+        true
+    }
+
+    /// Native 42E880: apply pending transform properties on the actual
+    /// rebuild trigger. An invalid (<2) raster does not replace the last
+    /// effective Sprite transform. A stale source generation is not rebound.
+    pub(super) fn graph90_resync_mode2_geometry(&mut self,object:i32)->bool {
+        if !self.native_host_plan_enabled||self.graph90_sprite_mode(object)!=Some(2){return false;}
+        let Some(properties)=self.graph_object_properties.get(&object) else{return false;};
+        let Some(bitmap)=properties.format_resource else{return false;};
+        if properties.mode2_primary_generation!=self.graph_resources.get(&bitmap).map(|r|r.generation){return false;}
+        let Some((_,source))=self.resource_image_region(bitmap) else{return false;};
+        let named=&properties.named_properties;
+        let Some((base_x,base_y,base_rotation,base_sx,base_sy,flag))=(||Some((
+            *named.get("mode2-transform-x")?,*named.get("mode2-transform-y")?,
+            *named.get("mode2-rotation-16-16")?,*named.get("mode2-scale-x-16-16")?,
+            *named.get("mode2-scale-y-16-16")?,*named.get("mode2-raster-mode-flag")?)))() else{return false;};
+        let (px,py)=properties.properties.get(&0x40).copied().unwrap_or((base_x,base_y));
+        let rotation=properties.properties.get(&0x41).map(|v|v.0).unwrap_or(base_rotation);
+        let dynamic=self.graph90_mode5_dynamic_state(object);
+        let [px,py,rotation,sx,sy]=dynamic.effective_transform([px.wrapping_shl(16),py.wrapping_shl(16)],
+            rotation,[base_sx as u32,base_sy as u32]);
+        let Some(next)=graph::NativeMode2Raster::from_fixed(source.width,source.height,[px,py],rotation,[sx,sy],flag!=0) else{
+            // Not a source-proven in-range raster: never silently keep a
+            // valid-looking GPU receipt for unqualified geometry.
+            self.graph_object_properties.get_mut(&object).unwrap().mode2_native_raster=None;
+            return false;
+        };
+        // 42E929/42E934 leave the previous effective transform untouched.
+        if next.extent.iter().any(|v|*v<2){return true;}
+        let old=properties.mode2_native_raster;
+        let old_origin=[*named.get("mode2-origin-offset-x").unwrap_or(&0),*named.get("mode2-origin-offset-y").unwrap_or(&0)];
+        let Some(layer)=self.graph_layers.get_mut(&object) else{return false;};
+        // Preserve actual ordinary/member-materialized position and change
+        // only the native raster-origin offset. Do not reset offsets/z.
+        layer.x+=(old_origin[0]-next.origin[0]) as f32;
+        layer.y+=(old_origin[1]-next.origin[1]) as f32;
+        layer.scale_x=next.scales[0] as f32/65536.0;
+        layer.scale_y=next.scales[1] as f32/65536.0;
+        layer.rotation_degrees=next.rotation as f32/65536.0;
+        let properties=self.graph_object_properties.get_mut(&object).unwrap();
+        properties.mode2_native_raster=Some(next);
+        properties.named_properties.insert("mode2-origin-offset-x".into(),next.origin[0]);
+        properties.named_properties.insert("mode2-origin-offset-y".into(),next.origin[1]);
+        if old!=Some(next){self.graph_redraw_requested.get_or_insert(false);}
         true
     }
 

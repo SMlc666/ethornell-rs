@@ -764,7 +764,8 @@ fn draw_runtime_region(
         // Script-visible Graph91:05 and the CPU RGBX display use the
         // same source operation on demand. Ordinary strict GPU presentation
         // never enters this CPU snapshot path or materializes a faded copy.
-        if composite_direct_backf_mask(api,out,src,&item,origin)||composite_direct_backf_sentinel(api,out,src,&item,origin) {continue;}
+        if composite_direct_backf_mask(api,out,src,&item,origin)||composite_direct_backf_sentinel(api,out,src,&item,origin)
+            ||composite_native_mode2_axis(api,out,src,&item,origin) {continue;}
         let item = translated_item(item, origin);
         composite_runtime_item(out, src, &item);
     }
@@ -1160,6 +1161,85 @@ fn composite_direct_backf_sentinel(
     for y in y0 as usize..y1 as usize {
         let row=(y*out.width as usize+x0 as usize)*4;
         for pixel in out.rgba[row..row+(x1-x0) as usize*4].as_chunks_mut::<4>().0 {pixel[3]=255;}
+    }
+    true
+}
+
+/// Script-visible RGBX capture must use the same original sampled
+/// descriptor as ordinary GPU presentation. Only an explicitly requested
+/// bitmap capture allocates this cropped temporary (never a display frame).
+fn composite_native_mode2_axis(
+    api:&RuntimeTraceApi,out:&mut DecodedImage,src:&DecodedImage,
+    item:&RuntimeGraphDrawItem,origin:[i32;2],
+)->bool{
+    let Some(raster)=api.native_mode2_raster(item,true) else{return false;};
+    let Some(parameter)=api.native_rgbx_parameter_draw(item) else{return false;};
+    let item=translated_item(item.clone(),origin);
+    let mut x0=item.x.max(0.0);
+    let mut y0=item.y.max(0.0);
+    let mut x1=(item.x+item.width).min(out.width as f32);
+    let mut y1=(item.y+item.height).min(out.height as f32);
+    if let Some(clip)=item.clip{
+        x0=x0.max(clip.x);y0=y0.max(clip.y);
+        x1=x1.min(clip.x+clip.width);y1=y1.min(clip.y+clip.height);
+    }
+    if x0>=x1||y0>=y1{return true;}
+    let (x0,y0,x1,y1)=(x0 as i32,y0 as i32,x1 as i32,y1 as i32);
+    let Some(mut intermediate)=new_raster((x1-x0) as u32,(y1-y0) as u32) else{return true;};
+    let source_format=if item.ignore_source_alpha{1}else{2};
+    let Some(axis)=raster.sample([item.x as i32,item.y as i32],[x0,y0,x1-x0,y1-y0],source_format,
+        source_format==2&&matches!(item.blend_mode,0|1|0x20)) else{
+        record_raster_error("Native fixed16 capture coordinates exceed exact signed range");return true;
+    };
+    let fetch=|x:i32,y:i32|-> [u8;4] {
+        if x<0||y<0||x>=item.src_width as i32||y>=item.src_height as i32{return [0;4];}
+        let source_x=item.src_x as i32+x;let source_y=item.src_y as i32+y;
+        let from=(source_y as usize*src.width as usize+source_x as usize)*4;
+        let mut pixel:[u8;4]=src.rgba[from..from+4].try_into().unwrap();
+        if axis.source_format==1{pixel[3]=255;}
+        pixel
+    };
+    for y in y0..y1{for x in x0..x1{
+        let qx=axis.start_q16[0]+(x-x0)*axis.step_x_q16[0]+(y-y0)*axis.step_y_q16[0];
+        let qy=axis.start_q16[1]+(x-x0)*axis.step_x_q16[1]+(y-y0)*axis.step_y_q16[1];
+        let sample=if axis.bilinear_q4{
+            let (ix,iy)=(qx>>16,qy>>16);let (fx,fy)=((qx>>12)&15,(qy>>12)&15);
+            let taps=[fetch(ix,iy),fetch(ix+1,iy),fetch(ix,iy+1),fetch(ix+1,iy+1)];
+            let mut pixel=[0;4];
+            for c in 0..4 {
+                let lerp=|a:i32,b:i32,f:i32|a+(((b-a)*f)>>4);
+                let top=lerp(i32::from(taps[0][c]),i32::from(taps[1][c]),fx);
+                let bottom=lerp(i32::from(taps[2][c]),i32::from(taps[3][c]),fx);
+                pixel[c]=lerp(top,bottom,fy) as u8;
+            }
+            pixel
+        }else{fetch((qx+32768)>>16,(qy+32768)>>16)};
+        let to=((y-y0) as usize*intermediate.width as usize+(x-x0) as usize)*4;
+        intermediate.rgba[to..to+4].copy_from_slice(&sample);
+    }}
+    if axis.direct_alpha{
+        let coverage=256-i32::from(parameter);
+        // Direct nearest 41AE80 / bilinear 41A790 are not the intermediate bitmap router:
+        // its alpha lookup maps 254/255 to 128 even in a mixed pair.
+        for y in y0..y1{for x in x0..x1{
+            let at=(((y-y0) as usize)*intermediate.width as usize+(x-x0) as usize)*4;
+            let s=&intermediate.rgba[at..at+4];
+            let weight=((if s[3]>=254 {128}else{i32::from(s[3]>>1)})*coverage)>>8;
+            let at=((y as usize)*out.width as usize+x as usize)*4;
+            for c in 0..3{let d=i32::from(out.rgba[at+c]);out.rgba[at+c]=(d+(((i32::from(s[c])-d)*weight)>>7)).clamp(0,255) as u8;}
+            out.rgba[at+3]=255;
+        }}
+        return true;
+    }
+    let ok=if item.blend_mode==0xc1{
+        super::bitmap_blend::blit_display_white(out,1,&intermediate,2,x0,y0,i32::from(parameter))
+    }else{
+        super::bitmap_blend::blit_mode(out,1,&intermediate,2,x0,y0,item.blend_mode,i32::from(parameter))
+    };
+    if !ok{record_raster_error("Unsupported native sampled RGBX snapshot");return true;}
+    for y in y0 as usize..y1 as usize{
+        let start=(y*out.width as usize+x0 as usize)*4;
+        for pixel in out.rgba[start..start+(x1-x0) as usize*4].as_chunks_mut::<4>().0{pixel[3]=255;}
     }
     true
 }
