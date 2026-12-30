@@ -39,7 +39,9 @@ impl NativeMode2Raster {
         if ![width,height].iter().all(|v|v.is_finite()&&v.fract()==0.0&&(1.0..=8192.0).contains(v))
             || !scales.iter().all(|v|*v>=0) {return None;}
         let radians=f64::from(rotation)*std::f64::consts::PI/11_796_480.0;
-        let sin=radians.sin();let cos=radians.cos();
+        // Use deterministic portable libm (no architecture feature) rather
+        // than the host CRT, whose one-ULP diagonal drift changes Q16/Q4.
+        let sin=libm::sin(radians);let cos=libm::cos(radians);
         let sx=f64::from(scales[0])/65536.0;let sy=f64::from(scales[1])/65536.0;
         let pivot=pivot_q16.map(|v|f64::from(v)/65536.0);
         let left=-pivot[0];let right=f64::from(width)-pivot[0]-1.0;
@@ -74,7 +76,7 @@ impl NativeMode2Raster {
             return Some(crate::render::shared::NativeRgbxFixed16Sample{destination:[0;4],start_q16:[0;2],step_x_q16:[0;2],step_y_q16:[0;2],bilinear_q4:self.bilinear_q4,source_format,direct_alpha});
         }
         let theta=-(f64::from(self.rotation)*std::f64::consts::PI/11_796_480.0);
-        let cos=theta.cos();let sin=theta.sin();
+        let cos=libm::cos(theta);let sin=libm::sin(theta);
         let inverse_x=65536.0/f64::from(self.scales[0]);
         let inverse_y=65536.0/f64::from(self.scales[1]);
         let dx=f64::from(dest[0]-raster_xy[0]-self.origin[0]);
@@ -85,7 +87,7 @@ impl NativeMode2Raster {
         ];
         let step_x=[inverse_x*cos*65536.0,inverse_y*sin*(-65536.0)];
         let perpendicular=theta+std::f64::consts::FRAC_PI_2;
-        let step_y=[inverse_x*perpendicular.cos()*(-65536.0),inverse_y*perpendicular.sin()*65536.0];
+        let step_y=[inverse_x*libm::cos(perpendicular)*(-65536.0),inverse_y*libm::sin(perpendicular)*65536.0];
         let to_i32=|v:f64|->Option<i32>{let t=v.trunc();(t.is_finite()&&t>=f64::from(i32::MIN)&&t<=f64::from(i32::MAX)).then_some(t as i32)};
         let map=|v:[f64;2]|->Option<[i32;2]>{Some([to_i32(v[0])?,to_i32(v[1])?])};
         let start=map(start)?;let step_x=map(step_x)?;let step_y=map(step_y)?;
@@ -102,6 +104,33 @@ impl NativeMode2Raster {
             }
         }
         Some(crate::render::shared::NativeRgbxFixed16Sample{destination:dest,start_q16:start,step_x_q16:step_x,step_y_q16:step_y,bilinear_q4:self.bilinear_q4,source_format,direct_alpha})
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn native_fixed16_trigonometry_has_original_platform_independent_bits(){
+    // Original pure math on authored angles with standard Windows
+    // FPCW/MXCSR. In particular 45 degrees has asymmetric sine/cosine
+    // last bits: host CRT rounding to the same value changes Q16 start
+    // 65535 into 65536, hence actual bilinear pixels.
+    let exact=[
+        (-180.0,0xbff0000000000000,0xbca1a62633145c07),
+        (-135.0,0xbfe6a09e667f3bcc,0xbfe6a09e667f3bcd),
+        (-90.0,0x3c91a62633145c07,0xbff0000000000000),
+        (-45.0,0x3fe6a09e667f3bcd,0xbfe6a09e667f3bcc),
+        (-22.5,0x3fed906bcf328d46,0xbfd87de2a6aea963),
+        (0.0,0x3ff0000000000000,0x0000000000000000),
+        (22.5,0x3fed906bcf328d46,0x3fd87de2a6aea963),
+        (45.0,0x3fe6a09e667f3bcd,0x3fe6a09e667f3bcc),
+        (90.0,0x3c91a62633145c07,0x3ff0000000000000),
+        (135.0,0xbfe6a09e667f3bcc,0x3fe6a09e667f3bcd),
+        (180.0,0xbff0000000000000,0x3ca1a62633145c07),
+    ];
+    for (degrees,cos,sin) in exact{
+        let fixed=(degrees*65536.0) as i32;
+        let radians=f64::from(fixed)*std::f64::consts::PI/11_796_480.0;
+        assert_eq!((libm::cos(radians).to_bits(),libm::sin(radians).to_bits()),(cos,sin),"{degrees}");
     }
 }
 
