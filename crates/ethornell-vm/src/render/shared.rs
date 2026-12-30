@@ -241,6 +241,22 @@ pub struct NativeRgbxVectorSample{
     pub wave_texture:TextureId,
     pub wave_count:u32,
     pub clip_xy:bool,
+    pub background:Option<NativeRgbxBackgroundVector>,
+}
+/// Direct native BackRPL target write; the full source, shifted source
+/// descriptor and selected map clip are independent.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct NativeRgbxBackgroundVector{
+    pub source_translation:[i32;2],
+    pub map_extent:[u32;2],
+    pub bilinear:bool,
+}
+/// Same-format horizontal native gradation of the actual clipped source
+/// descriptor, directly into the RGBX target.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct NativeRgbxHorizontalFilter{
+    pub level:u16,
+    pub clamp_edges:bool,
 }
 /// Native intermediate sampling before the existing exact RGBX router.
 /// Source-qualified fixed16 inverse map at the actual clipped raster.
@@ -305,6 +321,7 @@ pub enum RenderCommand {
         native_rgbx_mask: Option<NativeRgbxMask>,
         native_rgbx_fixed16_sample: Option<NativeRgbxFixed16Sample>,
         native_rgbx_vector_sample: Option<NativeRgbxVectorSample>,
+        native_rgbx_horizontal_filter: Option<NativeRgbxHorizontalFilter>,
         rotation_degrees: f32,
         /// Optional affine destination footprint in virtual/game coordinates,
         /// ordered TL, BL, BR, TR. Native mode 5 supplies this directly from

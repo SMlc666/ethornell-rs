@@ -398,6 +398,7 @@ impl PacketPresenter {
                     native_rgbx_mask,
                     native_rgbx_fixed16_sample,
                     native_rgbx_vector_sample,
+                    native_rgbx_horizontal_filter,
                     ..
                 } => {
                     let image = self
@@ -427,12 +428,25 @@ impl PacketPresenter {
                             used.insert(mix.secondary_texture);
                         }
                     }
+                    if let Some(filter)=native_rgbx_horizontal_filter{
+                        if !(1..=256).contains(&filter.level)||blend_mode!=0x80||!ignore_source_alpha||opacity!=1.0
+                            ||native_rgbx_parameter!=Some(0)||native_rgbx_fixed16_sample.is_some()
+                            ||native_rgbx_mask.is_some()||native_rgbx_transition.is_some()||native_rgbx_vector_sample.is_some(){
+                            return Err(error("invalid native horizontal RGBX filter"));
+                        }
+                    }
                     if let Some(vector)=native_rgbx_vector_sample{
                         let map=self.sink.texture_info(vector.map_texture).ok_or_else(||error("native vector map absent"))?;
                         let waves=self.sink.texture_info(vector.wave_texture).ok_or_else(||error("native vector waves absent"))?;
                         let distinct=vector.map_texture!=texture&&vector.wave_texture!=texture&&vector.map_texture!=vector.wave_texture;
                         if native_rgbx_fixed16_sample.is_some()||native_rgbx_mask.is_some()||native_rgbx_transition.is_some()
-                            ||native_rgbx_parameter.is_none()||blend_mode!=1||!distinct||vector.wave_count==0||vector.wave_count>65536
+                            ||native_rgbx_parameter.is_none()||!distinct||vector.wave_count==0||vector.wave_count>65536
+                            ||match vector.background {
+                                None=>blend_mode!=1,
+                                Some(bg)=>blend_mode!=0x80||native_rgbx_parameter!=Some(0)||!ignore_source_alpha||opacity!=1.0
+                                    ||bg.source_translation.iter().any(|&v|!(-8192..=8192).contains(&v))
+                                    ||bg.map_extent.iter().any(|&v|!(1..=8192).contains(&v)),
+                            }
                             ||u64::from(waves.width)*u64::from(waves.height)<u64::from(vector.wave_count)
                             ||map.width==0||map.height==0{
                             return Err(error("invalid native vector input ownership"));
@@ -592,6 +606,7 @@ impl PacketPresenter {
                             native_rgbx_mask: None,
                             native_rgbx_fixed16_sample: None,
                             native_rgbx_vector_sample: None,
+                            native_rgbx_horizontal_filter: None,
                             rotation_degrees: 0.0,
                             destination_quad: None,
                             linear_sampling: true,

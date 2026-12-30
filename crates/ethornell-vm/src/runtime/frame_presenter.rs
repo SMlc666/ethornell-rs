@@ -181,12 +181,20 @@ fn prepare_scene_frame(
     let mut items = api.graph_output_draw_items();
     if api.native_host_plan_enabled {
         for item in &items {
-            if item.owner_object.is_some_and(|owner|api.display_tree.kind(owner)==Some(NativeDisplayKind::BackN))
-                && item.key!=native_background::BACK_INACTIVE_FILL_KEY&&api.direct_backn_source_format(item).is_none() {
-                return Err(EthornellError::UnsupportedFormat("unqualified native BackN display source".into()));
+            if item.owner_object.is_some_and(|owner|matches!(api.display_tree.kind(owner),Some(NativeDisplayKind::BackN|NativeDisplayKind::BackD)))
+                && item.key!=native_background::BACK_INACTIVE_FILL_KEY&&api.direct_background_copy_source_format(item).is_none() {
+                return Err(EthornellError::UnsupportedFormat("unqualified native direct background copy source".into()));
             }
             if item.owner_object.is_some_and(|owner|api.graph90_sprite_mode(owner)==Some(1))&&api.native_mode1_sources(item).is_none(){
                 return Err(EthornellError::UnsupportedFormat(format!("unqualified native Sprite mode1 selector {}",item.blend_mode)));
+            }
+            if item.owner_object.is_some_and(|owner|api.display_tree.kind(owner)==Some(NativeDisplayKind::BackGrd))
+                &&item.key!=native_background::BACK_INACTIVE_FILL_KEY&&api.native_backgrd_draw(item).is_none(){
+                return Err(EthornellError::UnsupportedFormat("unqualified native BackGRD source".into()));
+            }
+            if item.owner_object.is_some_and(|owner|api.display_tree.kind(owner)==Some(NativeDisplayKind::BackRpl))
+                &&item.key!=native_background::BACK_INACTIVE_FILL_KEY&&api.native_backrpl_vector_draw(item).is_none(){
+                return Err(EthornellError::UnsupportedFormat("unqualified native BackRPL source".into()));
             }
             if item.owner_object.is_some_and(|owner|api.graph90_sprite_mode(owner)==Some(4))&&api.native_sprite_vector_draw(item).is_none(){
                 return Err(EthornellError::UnsupportedFormat("unqualified native Sprite mode4 source".into()));
@@ -202,7 +210,7 @@ fn prepare_scene_frame(
                 return Err(EthornellError::UnsupportedFormat(format!("unqualified native Window own-buffer selector {}",item.blend_mode)));
             }
         }
-        items.retain(|item|api.direct_backn_source_format(item).is_none_or(|format|matches!(format,1|2))
+        items.retain(|item|api.direct_background_copy_source_format(item).is_none_or(|format|matches!(format,1|2))
             &&api.native_mode1_sources(item).is_none_or(|sources|sources.kind!=graph::NativeTransitionKind::DirectNoop));
     }
     items.extend(api.native_control_draw_items());
@@ -293,10 +301,10 @@ fn prepare_scene_frame(
             used.insert(sources.secondary_key.as_str());
         } else {
             used.insert(item.key.as_str());
-            if api.native_sprite_vector_draw(item).is_some(){
+            if api.native_sprite_vector_draw(item).is_some()||api.native_backrpl_vector_draw(item).is_some(){
                 let owner=item.owner_object.expect("vector owner");
                 for role in ["map","waves"]{
-                    let (key,_)=api.graph_images.get_key_value(&format!("runtime:sprite-mode4:{owner}:{role}"))
+                    let (key,_)=api.graph_images.get_key_value(&api.native_vector_input_key(owner,role))
                         .ok_or_else(||EthornellError::Other("native Sprite vector input absent".into()))?;
                     used.insert(key.as_str());
                 }
@@ -500,14 +508,23 @@ fn compose_commands(
         // Preserve the recovered BackF exception for projected Sprite 5/6:
         // stable renderer z sorting must not undo native display-tree order.
         flattened_z = item.z.max(flattened_z);
-        if let Some((state,parameter))=api.native_sprite_vector_draw(&item){
+        let vector=api.native_sprite_vector_draw(&item).map(|(state,p)|(state,p,None))
+            .or_else(||api.native_backrpl_vector_draw(&item).map(|(state,bg)|(state,0,Some(bg))));
+        if let Some((state,parameter,background))=vector{
             let owner=item.owner_object.expect("vector owner");
-            let input=|role|textures.get(&format!("runtime:sprite-mode4:{owner}:{role}"))
+            let input=|role|textures.get(&api.native_vector_input_key(owner,role))
                 .map(|cached|cached.handle.id).ok_or_else(||EthornellError::Other("native Sprite vector input absent".into()));
             let mut draw=texture_command(&item,texture,graph_render_z(flattened_z),Some(parameter));
             let RenderCommand::DrawTexture{native_rgbx_vector_sample,linear_sampling,..}=&mut draw else{unreachable!()};
             *native_rgbx_vector_sample=Some(crate::render::shared::NativeRgbxVectorSample{
-                map_texture:input("map")?,wave_texture:input("waves")?,wave_count:state.wave_count,clip_xy:state.clip_xy});
+                map_texture:input("map")?,wave_texture:input("waves")?,wave_count:state.wave_count,clip_xy:state.clip_xy,background});
+            *linear_sampling=false;
+            commands.push(draw);continue;
+        }
+        if let Some(filter)=api.native_backgrd_draw(&item){
+            let mut draw=texture_command(&item,texture,graph_render_z(flattened_z),(filter.level!=0).then_some(0));
+            let RenderCommand::DrawTexture{native_rgbx_horizontal_filter,linear_sampling,..}=&mut draw else{unreachable!()};
+            *native_rgbx_horizontal_filter=(filter.level!=0).then_some(filter);
             *linear_sampling=false;
             commands.push(draw);continue;
         }
@@ -775,6 +792,7 @@ fn texture_command(
         native_rgbx_mask: None,
         native_rgbx_fixed16_sample: None,
         native_rgbx_vector_sample: None,
+        native_rgbx_horizontal_filter: None,
         rotation_degrees: item.rotation_degrees,
         destination_quad: item.destination_quad,
         linear_sampling: item.linear_sampling,

@@ -312,6 +312,9 @@ impl RuntimeTraceApi {
         }
         for object in objects {
             let _ = self.graph90_refresh_backf_primary(object);
+            if self.native_host_plan_enabled&&self.graph90_background_class(object)==Some(NativeBackgroundClass::BackGrd){
+                self.refresh_background_effect(object);
+            }
         }
     }
 
@@ -428,6 +431,9 @@ impl RuntimeTraceApi {
         }
         for object in objects {
             let _ = self.graph90_refresh_backf_primary(object);
+            if self.native_host_plan_enabled&&self.graph90_background_class(object)==Some(NativeBackgroundClass::BackGrd){
+                self.refresh_background_effect(object);
+            }
         }
     }
 
@@ -550,8 +556,10 @@ impl RuntimeTraceApi {
                         let _ = self.graph90_refresh_backf_primary(object);
                     }
                     NativeBackgroundClass::BackRpl => {
-                        let _ = self.graph90_refresh_vm_effect(object);
-                        self.refresh_background_effect(object);
+                        // 423E80 stores source translation; it does not refill
+                        // the separately owned wave table.
+                        let _ = self.graph90_refresh_vm_effect_inputs(object);
+                        if self.native_host_plan_enabled{self.graph_redraw_requested=Some(false);}
                     }
                     NativeBackgroundClass::BackMl => {
                         let properties = self.graph_object_properties.entry(object).or_default();
@@ -644,6 +652,12 @@ impl RuntimeTraceApi {
                 }
             }
             self.graph_layers.remove(&object);
+            self.native_sprite_vectors.remove(&object);
+            self.native_vm_effect_bindings.remove(&object);
+            for role in ["map","waves"] {
+                let key=format!("runtime:backrpl:{object}:{role}");
+                self.graph_images.remove(&key);self.graph_image_revisions.remove(&key);
+            }
             let mut properties = RuntimeGraphObjectProperties::default();
             let mut background = NativeBackgroundState::new(class);
             // sub_43E190 re-applies the manager's stored Graph90:4C pair.
@@ -681,7 +695,7 @@ impl RuntimeTraceApi {
         object
     }
 
-    fn graph90_sync_primary_layer(&mut self, object: i32, resource: i32, x: i32, y: i32) -> bool {
+    pub(super) fn graph90_sync_primary_layer(&mut self, object: i32, resource: i32, x: i32, y: i32) -> bool {
         let Some((key, source)) = self
             .resource_image_region(resource)
             .map(|(key, source)| (key.to_string(), source))
@@ -2018,14 +2032,32 @@ impl RuntimeTraceApi {
         if vector_info.format != 6 { return Err("VM auxiliary bitmap must have format 6".into()); }
         let size = if background { [self.screen_width.max(1) as u32, self.screen_height.max(1) as u32] } else { [source_info.width,source_info.height] };
         if (background && (vector_info.width < size[0] || vector_info.height < size[1])) || (!background && (vector_info.width != size[0] || vector_info.height != size[1])) { return Err("VM vector bitmap dimensions do not match the drawable".into()); }
-        if sprite && self.native_host_plan_enabled{
+        if (sprite||background) && self.native_host_plan_enabled{
             if !self.native_vm_effect_bindings_current(object){return Err("stale native VM vector descriptor".into());}
+            // BackRPL primary setter 423EC0 -> 424100 compares against
+            // the actual main-display RGBX descriptor format, not the
+            // Sprite's same-format intermediate.
+            if background && source_info.format!=1{return Err("native BackRPL primary must match RGBX target format".into());}
             // 42C960 stores an owned wave allocation. Only the actual
             // configuration/SetAlpha/wave-offset setter (42D4A2) refills
             // it; redefining the global wave table is not a live edit.
             let waves=if refresh_waves{Some(self.effects.vm_wave_samples(slot,count,offset,alpha)
                 .ok_or("VM wave slot is absent or too short")?)}else{None};
-            return self.prepare_native_sprite_vector(object,vector,size,waves.as_deref());
+            let prepared=self.prepare_native_sprite_vector(object,vector,
+                [vector_info.width,vector_info.height],waves.as_deref())?;
+            if background {
+                let saved=self.graph_object_properties[&object].background;
+                let raw_receipt=|layer:&RuntimeGraphLayer|(layer.key.clone(),layer.src_x,layer.src_y,layer.width,layer.height);
+                let prior=self.graph_layers.get(&object).map(raw_receipt);
+                if !self.graph90_sync_primary_layer(object,primary,0,0){return Err("missing VM primary bitmap".into());}
+                self.graph_object_properties.get_mut(&object).unwrap().background=saved;
+                // A revision poll after the authored setter must not
+                // manufacture a second unchanged display submission.
+                if refresh_waves||self.graph_layers.get(&object).map(raw_receipt)!=prior{
+                    self.graph_redraw_requested=Some(false);
+                }
+            }
+            return Ok(prepared);
         }
         let waves = self.effects.vm_wave_samples(slot,count,offset,alpha).ok_or("VM wave slot is absent or too short")?;
         let source = self.graph_bitmap_image(primary).ok_or("missing VM primary pixels")?;
@@ -2053,6 +2085,12 @@ impl RuntimeTraceApi {
         })
     }
 
+    pub(super) fn native_vector_input_key(&self,object:i32,role:&str)->String{
+        if self.graph90_background_class(object)==Some(NativeBackgroundClass::BackRpl){
+            format!("runtime:backrpl:{object}:{role}")
+        }else{format!("runtime:sprite-mode4:{object}:{role}")}
+    }
+
     fn prepare_native_sprite_vector(&mut self,object:i32,vector:i32,extent:[u32;2],waves:Option<&[i16]>)->std::result::Result<bool,String>{
         let revision=self.effects.native_vector_revision(vector).ok_or("missing VM vector pixels")?;
         let prior=self.native_sprite_vectors.get(&object).copied();
@@ -2062,7 +2100,7 @@ impl RuntimeTraceApi {
         else{
             let (map,max_phase)=self.effects.native_vector_table(vector).ok_or("unsupported native vector allocation")?;
             if usize::from(max_phase)>=wave_count{return Err("native vector phase exceeds wave descriptor".into());}
-            self.store_graph_image(format!("runtime:sprite-mode4:{object}:map"),map);
+            self.store_graph_image(self.native_vector_input_key(object,"map"),map);
             NativeSpriteVectorState{map_revision:revision,extent,max_phase,wave_count:0,clip_xy:false}
         };
         if usize::from(state.max_phase)>=wave_count{return Err("native vector phase exceeds wave descriptor".into());}
@@ -2075,7 +2113,7 @@ impl RuntimeTraceApi {
             let mut rgba=vec![0;width*height*4];
             for (i,wave) in waves[..wave_count].iter().enumerate(){rgba[i*4..i*4+2].copy_from_slice(&wave.to_le_bytes());}
             let wave=DecodedImage{width:width as u32,height:height as u32,rgba};
-            let key=format!("runtime:sprite-mode4:{object}:waves");
+            let key=self.native_vector_input_key(object,"waves");
             changed=self.graph_images.get(&key)!=Some(&wave);
             if changed{self.store_graph_image(key,wave);}
         }
@@ -2110,6 +2148,38 @@ impl RuntimeTraceApi {
             ||state.extent!=[region.width as u32,region.height as u32]{return None;}
         let effective=(p.alpha_multiplier*(256-p.mask_alpha))>>8;
         (item.opacity*256.0==effective as f32).then_some((state,(256-effective) as u16))
+    }
+
+    /// BackRPL is a direct format1 target write through 424210 -> 414900.
+    /// Its caller selects interpolation; amplitude controls the wave table,
+    /// never the final destination opacity.
+    pub(super) fn native_backrpl_vector_draw(&self,item:&RuntimeGraphDrawItem)
+        ->Option<(NativeSpriteVectorState,crate::render::shared::NativeRgbxBackgroundVector)> {
+        let owner=item.owner_object?;
+        if !self.native_host_plan_enabled||self.graph90_background_class(owner)!=Some(NativeBackgroundClass::BackRpl)
+            ||item.hit_id!=owner||item.blend_mode!=0x80||item.opacity!=1.0||!item.ignore_source_alpha
+            ||item.rotation_degrees!=0.0||item.destination_quad.is_some()
+            ||item.x!=0.0||item.y!=0.0||item.width!=self.screen_width.max(1) as f32||item.height!=self.screen_height.max(1) as f32
+            ||!self.native_vm_effect_bindings_current(owner)
+            ||item.clip.is_some_and(|c|![c.x,c.y,c.width,c.height].iter().all(|v|v.is_finite()&&v.fract()==0.0)){return None;}
+        let layer=self.graph_layers.get(&owner)?;
+        if layer.target_surface.is_some()||layer.scale_x!=1.0||layer.scale_y!=1.0{return None;}
+        let p=self.graph_object_properties.get(&owner)?;
+        let primary=p.format_resource?;
+        let (key,region)=self.resource_image_region(primary)?;
+        if self.bitmap_formats.get(&primary)!=Some(&1)||item.key!=key
+            ||[item.src_x,item.src_y,item.src_width,item.src_height]!=[region.x,region.y,region.width,region.height]
+            ||![region.x,region.y,region.width,region.height].iter().all(|v|v.is_finite()&&v.fract()==0.0&&*v>=0.0&&*v<=8192.0){return None;}
+        let state=*self.native_sprite_vectors.get(&owner)?;
+        let vector=*p.named_properties.get("target-auxiliary-resource")?;
+        if self.effects.native_vector_revision(vector)!=Some(state.map_revision)||self.effects.clip_vectors_xy!=state.clip_xy
+            ||state.extent[0]<self.screen_width.max(1) as u32||state.extent[1]<self.screen_height.max(1) as u32
+            ||state.extent.iter().any(|&v|v>8192){return None;}
+        let (ox,oy)=p.background?.integer_position()?;
+        if [ox,oy].iter().any(|&v|!(-8192..=8192).contains(&v)){return None;}
+        let bilinear=p.properties.get(&255).is_some_and(|v|v.0!=0);
+        Some((state,crate::render::shared::NativeRgbxBackgroundVector{
+            source_translation:[ox,oy],map_extent:state.extent,bilinear}))
     }
 
     fn graph90_sync_mode4_primary_layer(&mut self, args: &[i32]) -> bool {
@@ -3335,6 +3405,11 @@ impl RuntimeTraceApi {
                 let object =
                     self.graph90_prepare_current_background(NativeBackgroundClass::BackRpl);
                 if args.len() == 5 {
+                    // Original 423EC0 checks the live target format before
+                    // replacing an existing primary generation receipt.
+                    if self.native_host_plan_enabled&&self.query_bitmap_info(args[0]).is_some_and(|info|info.format!=1){
+                        return Some(Err(crate::VmError::Runtime("native BackRPL primary must match RGBX target format".into())));
+                    }
                     self.graph90_set_common_state(object, None, None, Some(args[4]), None);
                     let properties = self.graph_object_properties.entry(object).or_default();
                     properties.format_resource = Some(args[0]);
@@ -3347,11 +3422,14 @@ impl RuntimeTraceApi {
                     properties
                         .named_properties
                         .insert("target-record-pointer".to_string(), args[3]);
+                    properties.properties.remove(&0x100);
                 }
                 self.graph90_bind_vm_effect(object,args[0],args[1]);
                 if let Err(reason) = self.graph90_refresh_vm_effect(object) {
                     // sub_462740's codes in the target's texts.
-                    let message = if reason.contains("primary") {
+                    let message = if reason=="native BackRPL primary must match RGBX target format" {
+                        reason
+                    } else if reason.contains("primary") {
                         format!("指定されたビットマップ [ {} ] は存在しません", args[0])
                     } else if reason == "missing VM vector bitmap" {
                         format!("指定されたベクトル＆ディスタンスマップ [ {} ] は存在しません", args[1])

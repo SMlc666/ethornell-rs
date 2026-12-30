@@ -766,6 +766,7 @@ fn draw_runtime_region(
         // same source operation on demand. Ordinary strict GPU presentation
         // never enters this CPU snapshot path or materializes a faded copy.
         if composite_direct_backf_mask(api,out,src,&item,origin)||composite_direct_backf_sentinel(api,out,src,&item,origin)
+            ||composite_native_horizontal_filter(api,out,src,&item,origin)
             ||composite_native_mode1(api,out,src,&item,origin)||composite_native_sprite_mask(api,out,src,&item,origin)||composite_native_sprite_vector(api,out,src,&item,origin)||composite_native_fixed16_sprite(api,out,src,&item,origin) {continue;}
         let item = translated_item(item, origin);
         composite_runtime_item(out, src, &item);
@@ -1100,12 +1101,14 @@ fn composite_direct_backf_sentinel(
     item:&RuntimeGraphDrawItem,origin:[i32;2],
 )->bool {
     let Some(owner)=item.owner_object else {return false;};
-    let backn=api.native_host_plan_enabled&&api.display_tree.kind(owner)==Some(super::display_tree::NativeDisplayKind::BackN);
-    if backn&&item.key==super::native_background::BACK_INACTIVE_FILL_KEY {
+    let backn=api.native_host_plan_enabled&&matches!(api.display_tree.kind(owner),Some(super::display_tree::NativeDisplayKind::BackN|super::display_tree::NativeDisplayKind::BackD));
+    let direct_effect_fill=api.native_host_plan_enabled&&matches!(api.display_tree.kind(owner),
+        Some(super::display_tree::NativeDisplayKind::BackRpl|super::display_tree::NativeDisplayKind::BackGrd));
+    if (backn||direct_effect_fill)&&item.key==super::native_background::BACK_INACTIVE_FILL_KEY {
         clear_region(out);return true;
     }
     let backn_format=if backn {
-        let Some(format)=api.direct_backn_source_format(item) else{record_raster_error("Unqualified native BackN capture");return true;};
+        let Some(format)=api.direct_background_copy_source_format(item) else{record_raster_error("Unqualified native direct background capture");return true;};
         if !matches!(format,1|2){return true;}
         Some(format)
     }else{None};
@@ -1212,27 +1215,74 @@ fn composite_native_mode1(api:&RuntimeTraceApi,out:&mut DecodedImage,src:&Decode
     true
 }
 
+/// Native BackGRD's source was clipped before entering the horizontal
+/// kernel. Explicit Graph91 capture uses those exact descriptor-local
+/// bounds, never the whole original row outside the destination clip.
+fn composite_native_horizontal_filter(api:&RuntimeTraceApi,out:&mut DecodedImage,src:&DecodedImage,item:&RuntimeGraphDrawItem,origin:[i32;2])->bool{
+    let Some(owner)=item.owner_object else{return false;};
+    if !api.native_host_plan_enabled||api.display_tree.kind(owner)!=Some(super::display_tree::NativeDisplayKind::BackGrd){return false;}
+    if item.key==super::native_background::BACK_INACTIVE_FILL_KEY{clear_region(out);return true;}
+    let Some(filter)=api.native_backgrd_draw(item) else{
+        record_raster_error("Unqualified native horizontal RGBX snapshot");return true;
+    };
+    let item=translated_item(item.clone(),origin);
+    let (mut x0,mut y0)=(item.x.max(0.0),item.y.max(0.0));
+    let (mut x1,mut y1)=((item.x+item.width).min(out.width as f32),(item.y+item.height).min(out.height as f32));
+    if let Some(clip)=item.clip{x0=x0.max(clip.x);y0=y0.max(clip.y);x1=x1.min(clip.x+clip.width);y1=y1.min(clip.y+clip.height);}
+    if x1<=x0||y1<=y0{return true;}
+    let rect=RuntimeClipRect{x:item.src_x+x0-item.x,y:item.src_y+y0-item.y,width:x1-x0,height:y1-y0};
+    let cropped=super::graph::crop_decoded_image(src,rect);
+    let filtered=super::native_background_effect::native_horizontal_q16(&cropped,filter.level,filter.clamp_edges);
+    if !super::bitmap_blend::blit_mode(out,1,&filtered,1,x0 as i32,y0 as i32,0x80,0){
+        record_raster_error("Native horizontal RGBX snapshot failed");return true;
+    }
+    for y in y0 as usize..y1 as usize{for x in x0 as usize..x1 as usize{
+        out.rgba[(y*out.width as usize+x)*4+3]=255;
+    }}
+    true
+}
+
 /// An explicit Graph91 request may materialize the same-format sampled
 /// region, not an ordinary CPU display image.
 fn composite_native_sprite_vector(api:&RuntimeTraceApi,out:&mut DecodedImage,src:&DecodedImage,item:&RuntimeGraphDrawItem,origin:[i32;2])->bool{
-    let Some((state,p))=api.native_sprite_vector_draw(item) else{
-        if api.native_host_plan_enabled&&item.owner_object.is_some_and(|owner|api.graph90_sprite_mode(owner)==Some(4)){
-            record_raster_error("Unqualified native Sprite vector snapshot");return true;
+    let vector=api.native_sprite_vector_draw(item).map(|(state,p)|(state,p,None))
+        .or_else(||api.native_backrpl_vector_draw(item).map(|(state,bg)|(state,0,Some(bg))));
+    let Some((state,p,background))=vector else{
+        if api.native_host_plan_enabled&&item.owner_object.is_some_and(|owner|api.graph90_sprite_mode(owner)==Some(4)
+            ||api.display_tree.kind(owner)==Some(super::display_tree::NativeDisplayKind::BackRpl)){
+            record_raster_error("Unqualified native vector snapshot");return true;
         }
         return false;
     };
     let owner=item.owner_object.unwrap();
-    let (Some(map),Some(waves))=(api.graph_images.get(&format!("runtime:sprite-mode4:{owner}:map")),
-        api.graph_images.get(&format!("runtime:sprite-mode4:{owner}:waves"))) else{
+    let (Some(map),Some(waves))=(api.graph_images.get(&api.native_vector_input_key(owner,"map")),
+        api.graph_images.get(&api.native_vector_input_key(owner,"waves"))) else{
         record_raster_error("Native Sprite vector snapshot data absent");return true;
     };
+    if background.is_some()&&(origin!=[0,0]||out.width>api.screen_width.max(1) as u32||out.height>api.screen_height.max(1) as u32){
+        record_raster_error("Unqualified native BackRPL capture target geometry");return true;
+    }
     let item=translated_item(item.clone(),origin);
     let (mut x0,mut y0)=(item.x.max(0.0),item.y.max(0.0));
     let (mut x1,mut y1)=((item.x+item.width).min(out.width as f32),(item.y+item.height).min(out.height as f32));
     if let Some(clip)=item.clip{x0=x0.max(clip.x);y0=y0.max(clip.y);x1=x1.min(clip.x+clip.width);y1=y1.min(clip.y+clip.height);}
     let (x0,y0,x1,y1)=(x0 as i32,y0 as i32,x1 as i32,y1 as i32);
     if x1<=x0||y1<=y0{return true;}
-    let (w,h)=(state.extent[0] as i32,state.extent[1] as i32);
+    let (w,h)=(item.src_width as i32,item.src_height as i32);
+    // 409C00 intersects with the descriptor-local rect and leaves the
+    // old descriptor intact on an empty intersection. BackRPL calls it
+    // twice (shifted whole allocation; actual target clip), keeping the
+    // original full source separate for sampling bounds.
+    let crop=|rect:[i32;4],clip:[i32;4]|{
+        let [ox,oy,rw,rh]=rect;let [cx,cy,cw,ch]=clip;
+        let (l,t,r,b)=(cx.max(0),cy.max(0),(cx+cw).min(rw),(cy+ch).min(rh));
+        if l>=r||t>=b{rect}else{[ox+l,oy+t,r-l,b-t]}
+    };
+    let source_offset=background.map(|bg|{
+        let [ox,oy]=bg.source_translation;
+        let first=crop([0,0,w,h],[ox,oy,w,h]);
+        crop(first,[x0,y0,x1-x0,y1-y0])
+    });
     let fetch=|x:i32,y:i32|->[u8;4]{
         if state.clip_xy&&(x<0||y<0||x>=w||y>=h){return [0;4];}
         let index=y*w+x;
@@ -1243,13 +1293,17 @@ fn composite_native_sprite_vector(api:&RuntimeTraceApi,out:&mut DecodedImage,src
     let mut intermediate=DecodedImage{width:(x1-x0) as u32,height:(y1-y0) as u32,rgba:Vec::with_capacity(((x1-x0)*(y1-y0)*4) as usize)};
     for y in y0..y1{for x in x0..x1{
         let (px,py)=(x-item.x as i32,y-item.y as i32);
-        let at=((py*w+px)*8) as usize;
+        let at=((py*state.extent[0] as i32+px)*8) as usize;
         let (vx,vy,phase)=(i16::from_le_bytes(map.rgba[at..at+2].try_into().unwrap()),
             i16::from_le_bytes(map.rgba[at+2..at+4].try_into().unwrap()),u16::from_le_bytes(map.rgba[at+4..at+6].try_into().unwrap()));
         let phase=usize::from(phase)*4;
         let wave=i16::from_le_bytes(waves.rgba[phase..phase+2].try_into().unwrap());
         let (qx,qy)=(i32::from(vx)*i32::from(wave),i32::from(vy)*i32::from(wave));
-        let (sx,sy)=(px+(qx>>16),py+(qy>>16));let (fx,fy)=((qx>>12)&15,(qy>>12)&15);
+        let (bx,by)=source_offset.map_or((px,py),|offset|(offset[0]+x-x0,offset[1]+y-y0));
+        let (sx,sy)=(bx+(qx>>16),by+(qy>>16));let (fx,fy)=((qx>>12)&15,(qy>>12)&15);
+        if background.is_some_and(|bg|!bg.bilinear){
+            intermediate.rgba.extend_from_slice(&fetch(sx+((qx>>15)&1),sy+((qy>>15)&1)));continue;
+        }
         let (a,b,c,d)=(fetch(sx,sy),fetch(sx+1,sy),fetch(sx,sy+1),fetch(sx+1,sy+1));
         let lerp=|a:i32,b:i32,t:i32|a+(((b-a)*t)>>4);
         for i in 0..4{
@@ -1259,7 +1313,8 @@ fn composite_native_sprite_vector(api:&RuntimeTraceApi,out:&mut DecodedImage,src
         }
     }}
     let sf=if item.ignore_source_alpha{1}else{2};
-    if !super::bitmap_blend::blit_mode(out,1,&intermediate,sf,x0,y0,1,i32::from(p)){
+    let raw=if background.is_some(){0x80}else{1};
+    if !super::bitmap_blend::blit_mode(out,1,&intermediate,sf,x0,y0,raw,i32::from(p)){
         record_raster_error("Unsupported native Sprite vector capture");return true;
     }
     for y in y0..y1{for x in x0..x1{out.rgba[(y as usize*out.width as usize+x as usize)*4+3]=255;}}

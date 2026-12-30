@@ -87,7 +87,8 @@ impl RuntimeTraceApi {
                 if info.width != self.screen_width as u32
                     || info.height != self.screen_height as u32
                     || !(info.format == format
-                        || (matches!(info.format, 1 | 2) && matches!(format, 1 | 2)))
+                        || (!(self.native_host_plan_enabled&&matches!(selector,0x44|0x46))
+                            &&matches!(info.format, 1 | 2) && matches!(format, 1 | 2)))
                 {
                     return Err(invalid(index, bitmap, true));
                 }
@@ -161,7 +162,40 @@ impl RuntimeTraceApi {
         Ok(())
     }
 
+    /// BackD's original 421F60 checks only the currently selected table
+    /// entry's allocation generation. The table is validated in full
+    /// at configuration, but an unselected stale slot must not blank
+    /// the active frame.
+    pub(super) fn native_background_effect_source(&self,object:i32)->Option<i32>{
+        let p=self.graph_object_properties.get(&object)?;
+        if !self.native_host_plan_enabled{return None;}
+        let state=self.background_effects.get(&object)?;
+        let index=match (p.background?.class,state.selector){
+            (NativeBackgroundClass::BackD,0x44)=>p.alpha_parameter() as u32 as usize,
+            (NativeBackgroundClass::BackGrd,0x46)=>0,
+            _=>return None,
+        };
+        let &(bitmap,generation)=state.bindings.get(index)?;
+        (self.graph_resources.get(&bitmap)?.generation==generation&&self.bitmap_formats.get(&bitmap)==Some(&1)
+            &&self.resource_image_region(bitmap).is_some()).then_some(bitmap)
+    }
+
+    pub(super) fn native_backgrd_parameters(&self,object:i32)->Option<crate::render::shared::NativeRgbxHorizontalFilter>{
+        let p=self.graph_object_properties.get(&object)?;
+        let state=self.background_effects.get(&object)?;
+        if p.background?.class!=NativeBackgroundClass::BackGrd||state.selector!=0x46
+            ||[p.alpha_parameter(),p.mask_alpha,p.alpha_multiplier].iter().any(|v|!(0..=256).contains(v))
+            ||!matches!(state.args[1],0|1){return None;}
+        // Native 420810 GetMaskAlpha's mode-specific selector, not
+        // generic opacity or the unscaled stored alpha.
+        Some(crate::render::shared::NativeRgbxHorizontalFilter{
+            level:p.transparency_parameter() as u16,clamp_edges:state.args[1]==1})
+    }
+
     pub(super) fn background_effect_bindings_current(&self, object: i32) -> bool {
+        if self.native_host_plan_enabled&&matches!(self.graph90_background_class(object),Some(NativeBackgroundClass::BackD|NativeBackgroundClass::BackGrd)){
+            return self.native_background_effect_source(object).is_some();
+        }
         self.background_effects.get(&object).is_none_or(|state| {
             state.bindings.iter().all(|&(bitmap, generation)| {
                 self.graph_resources
@@ -184,6 +218,28 @@ impl RuntimeTraceApi {
             return false;
         };
         let alpha = properties.alpha_parameter();
+        if self.native_host_plan_enabled&&matches!(state.selector,0x44|0x46){
+            let Some(bitmap)=self.native_background_effect_source(object) else{
+                if self.graph_layers.remove(&object).is_some(){self.graph_redraw_requested=Some(false);}
+                return false;
+            };
+            let receipt=|layer:&RuntimeGraphLayer|(layer.key.clone(),layer.src_x,layer.src_y,layer.width,layer.height);
+            let prior=self.graph_layers.get(&object).map(receipt);
+            if !self.graph90_sync_primary_layer(object,bitmap,0,0){return false;}
+            if self.graph_layers.get(&object).map(receipt)!=prior{self.graph_redraw_requested=Some(false);}
+            // Only selected native texture bytes and actual filter/input
+            // parameters dirty a frame. Unselected table edits are quiet.
+            let mut signature=vec![self.graph_layers.get(&object).and_then(|l|self.graph_image_revisions.get(&l.key)).copied().unwrap_or(0)];
+            if state.selector==0x46{
+                signature.extend(self.native_backgrd_parameters(object).map_or([u64::MAX,0],|filter|
+                    [u64::from(filter.level),u64::from(filter.clamp_edges)]));
+            }
+            if signature!=state.signature{
+                self.background_effects.get_mut(&object).unwrap().signature=signature;
+                self.graph_redraw_requested=Some(false);
+            }
+            return true;
+        }
         let mut signature = vec![
             alpha as u64,
             self.effects.vector_revision,
@@ -243,7 +299,7 @@ impl RuntimeTraceApi {
                 };
                 image
             }
-            0x46 => native_horizontal_blur(&primary, alpha, a[1] != 0),
+            0x46 => native_horizontal_q16(&primary, alpha as u16, a[1] != 0),
             0x48 => {
                 let (x, y) = properties
                     .background
@@ -377,6 +433,37 @@ impl RuntimeTraceApi {
         self.graph_redraw_requested.get_or_insert(false);
         true
     }
+}
+
+/// 414540/414700: exact signed-window address with unsigned lane sum
+/// and unsigned high16 multiply. Level zero is the wrapper's literal
+/// copy. Each tap truncates its low bit *before* summation.
+pub(super) fn native_horizontal_q16(source:&DecodedImage,level:u16,clamp:bool)->DecodedImage{
+    if level==0||source.width==0||source.height==0{return source.clone();}
+    let radius=i32::from(level.min(255));let count=(2*radius+1) as u32;
+    let reciprocal=(131072/count+2)&65535;
+    let width=source.width as i32;
+    let mut output=source.clone();
+    for y in 0..source.height as usize{
+        let fetch=|x:i32|-> [u32;4]{
+            let x=if clamp{x.clamp(0,width-1)}else if !(0..width).contains(&x){return [0;4];}else{x};
+            let at=(y*width as usize+x as usize)*4;
+            std::array::from_fn(|i|u32::from(source.rgba[at+i])>>1)
+        };
+        let mut sum=[0u32;4];
+        for x in -radius..=radius{
+            let v=fetch(x);for i in 0..4{sum[i]+=v[i];}
+        }
+        for x in 0..width{
+            let at=(y*width as usize+x as usize)*4;
+            let old=fetch(x-radius);let next=fetch(x+radius+1);
+            for i in 0..4{
+                output.rgba[at+i]=(((sum[i]&65535)*reciprocal)>>16).min(255) as u8;
+                sum[i]=sum[i]-old[i]+next[i];
+            }
+        }
+    }
+    output
 }
 
 pub(super) fn native_horizontal_blur(source: &DecodedImage, alpha: i32, clamp: bool) -> DecodedImage {
