@@ -584,6 +584,7 @@ impl HostRuntime {
         }
         self.cpu = None;
         self.frame = None;
+        self.runtime.api.native_host_plan_enabled = true;
         self.plan_presenter = Some(host_render_plan::PacketPresenter::new(texture_sink));
         Ok(())
     }

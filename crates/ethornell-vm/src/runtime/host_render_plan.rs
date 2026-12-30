@@ -395,13 +395,21 @@ impl PacketPresenter {
                     blend_mode,
                     native_rgbx_parameter,
                     native_rgbx_transition,
+                    native_rgbx_mask,
                     ..
                 } => {
                     let image = self
                         .sink
                         .texture_info(texture)
                         .ok_or_else(|| error("host render texture absent"))?;
-                    let blend = if let Some(transition)=native_rgbx_transition {
+                    let blend = if let Some(mask)=native_rgbx_mask {
+                        let table=self.sink.texture_info(mask.coefficient_texture).ok_or_else(||error("native mask coefficient table absent"))?;
+                        if native_rgbx_transition.is_some()||native_rgbx_parameter.is_some()||blend_mode!=1||!ignore_source_alpha||opacity!=1.0
+                            ||!mask.mask_src.iter().all(|v|v.is_finite())||self.sink.texture_info(mask.mask_texture).is_none()
+                            ||table.width!=256||table.height!=1 {return Err(error("invalid native RGBX mask sources"));}
+                        used.insert(mask.mask_texture);used.insert(mask.coefficient_texture);
+                        HostPlanBlend::LegacyRgbxMasked
+                    }else if let Some(transition)=native_rgbx_transition {
                         if !matches!(blend_mode,0|1|0x20) || ignore_source_alpha || transition.mix>256 || transition.parameter>256
                             || !transition.secondary_src.iter().all(|v|v.is_finite())
                             || self.sink.texture_info(transition.secondary_texture).is_none()
@@ -414,7 +422,7 @@ impl PacketPresenter {
                         HostPlanBlend::LegacyRgbxArithmetic
                     } else if native_rgbx_parameter.is_some() && matches!(blend_mode,0x80|0xf0) {
                         HostPlanBlend::LegacyRgbxCopyInterpolation
-                    } else if native_rgbx_parameter.is_some() && matches!(blend_mode,0xc0|0xc1) {
+                    } else if native_rgbx_parameter.is_some() && matches!(blend_mode,5|0xc0|0xc1) {
                         HostPlanBlend::LegacyRgbxFade
                     } else if native_rgbx_parameter.is_some() && matches!(blend_mode,0x40|0x41|0xff) {
                         HostPlanBlend::LegacyRgbxMaskChannel
@@ -512,6 +520,7 @@ impl PacketPresenter {
                             blend_mode: 1,
                             native_rgbx_parameter: None,
                             native_rgbx_transition: None,
+                            native_rgbx_mask: None,
                             rotation_degrees: 0.0,
                             destination_quad: None,
                             linear_sampling: true,

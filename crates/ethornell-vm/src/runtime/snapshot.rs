@@ -1,5 +1,5 @@
 use crate::runtime::{
-    RuntimeTraceApi,
+    RuntimeTraceApi, NativeBackgroundClass, NativeBackgroundSecondaryResource,
     text::RuntimeTextNode,
     graph::{RuntimeClipRect, RuntimeGraphDrawItem, RuntimeGraphLayer},
 };
@@ -764,7 +764,7 @@ fn draw_runtime_region(
         // Script-visible Graph91:05 and the CPU RGBX display use the
         // same source operation on demand. Ordinary strict GPU presentation
         // never enters this CPU snapshot path or materializes a faded copy.
-        if composite_direct_backf_sentinel(api,out,src,&item,origin) {continue;}
+        if composite_direct_backf_mask(api,out,src,&item,origin)||composite_direct_backf_sentinel(api,out,src,&item,origin) {continue;}
         let item = translated_item(item, origin);
         composite_runtime_item(out, src, &item);
     }
@@ -1045,20 +1045,82 @@ pub(crate) fn compose_graph_object(
 /// The direct unmasked BackF sentinel is a raw native RGBX drawing
 /// operation, including the script-visible RGB bitmap capture route. Source
 /// and clip qualification happen before translation into the capture origin.
+/// Explicit on-demand script-visible RGBX capture; ordinary GPU plans retain
+/// only the source descriptors and integer coefficient table.
+fn composite_direct_backf_mask(api:&RuntimeTraceApi,out:&mut DecodedImage,src:&DecodedImage,
+    item:&RuntimeGraphDrawItem,origin:[i32;2])->bool {
+    if !api.native_host_plan_enabled {return false;}
+    let Some(owner)=item.owner_object else{return false;};
+    let Some(bg)=api.graph_object_properties.get(&owner).and_then(|p|p.background) else{return false;};
+    if bg.class!=NativeBackgroundClass::BackF||bg.backf.is_none_or(|b|b.mask_resource_binding.is_none()) {return false;}
+    if let Some(NativeBackgroundSecondaryResource::Sentinel(s @ (0x7000|0x7001)))=bg.secondary_resource_binding {
+        if item.key==format!("runtime:backf:{owner}:sentinel:{s}") {
+            let c=if s==0x7001 {255}else{0};
+            for pixel in out.rgba.as_chunks_mut::<4>().0 {*pixel=[c,c,c,255];}
+            return true;
+        }
+    }
+    if item.blend_mode!=1 {return false;}
+    let Some(mask)=api.direct_backf_mask_sources(item) else {
+        record_raster_error("Unqualified native BackF mask capture");return true;
+    };
+    if !mask.visible(){return true;}
+    let Some(mp)=api.graph_images.get(&mask.mask_key) else {record_raster_error("Native BackF mask pixels absent");return true;};
+    let offset_x=origin[0] as f32;let offset_y=origin[1] as f32;
+    let rect=mask.destination;
+    let mut bounds=RuntimeClipRect{x:rect.x-offset_x,y:rect.y-offset_y,width:rect.width,height:rect.height}
+        .intersection(RuntimeClipRect{x:0.0,y:0.0,width:out.width as f32,height:out.height as f32});
+    if let Some(clip)=item.clip {bounds=bounds.intersection(RuntimeClipRect{x:clip.x-offset_x,y:clip.y-offset_y,width:clip.width,height:clip.height});}
+    if bounds.width<=0.0||bounds.height<=0.0 {return true;}
+    let table:[i32;256]=std::array::from_fn(|m|i32::from(super::graph::backf_display_coefficient(m as u8,mask.parameter,mask.transparency,mask.control)));
+    for y in bounds.y as usize..(bounds.y+bounds.height) as usize {
+        for x in bounds.x as usize..(bounds.x+bounds.width) as usize {
+            let lx=x as f32+offset_x-rect.x;let ly=y as f32+offset_y-rect.y;
+            let sx=(mask.primary_rect.x+lx) as usize;let sy=(mask.primary_rect.y+ly) as usize;
+            let mx=(mask.mask_rect.x+lx) as usize;let my=(mask.mask_rect.y+ly) as usize;
+            if sx>=src.width as usize||sy>=src.height as usize||mx>=mp.width as usize||my>=mp.height as usize {
+                record_raster_error("Native BackF mask clip escaped source");return true;
+            }
+            let so=(sy*src.width as usize+sx)*4;let mo=(my*mp.width as usize+mx)*4;
+            let dst=(y*out.width as usize+x)*4;
+            let w=table[mp.rgba[mo] as usize]; // native format3 stores its byte in R
+            for c in 0..3 {
+                let d=i32::from(out.rgba[dst+c]);let s=i32::from(src.rgba[so+c]);
+                out.rgba[dst+c]=(d+(((s-d)*w)>>12)).clamp(0,255) as u8;
+            }
+        }
+    }
+    true
+}
+
 fn composite_direct_backf_sentinel(
     api:&RuntimeTraceApi,out:&mut DecodedImage,src:&DecodedImage,
     item:&RuntimeGraphDrawItem,origin:[i32;2],
 )->bool {
     let Some(owner)=item.owner_object else {return false;};
-    let Some((_,sentinel))=api.native_backf_sentinel(owner) else {return false;};
-    if matches!(sentinel,0x7000|0x7001)&&item.key==format!("runtime:backf:{owner}:sentinel:{sentinel}") {
+    let backn=api.native_host_plan_enabled&&api.display_tree.kind(owner)==Some(super::display_tree::NativeDisplayKind::BackN);
+    if backn&&item.key==super::native_background::BACK_INACTIVE_FILL_KEY {
+        clear_region(out);return true;
+    }
+    let backn_format=if backn {
+        let Some(format)=api.direct_backn_source_format(item) else{record_raster_error("Unqualified native BackN capture");return true;};
+        if !matches!(format,1|2){return true;}
+        Some(format)
+    }else{None};
+    let sentinel=api.native_backf_sentinel(owner).map(|(_,s)|s);
+    let masked_secondary=api.native_host_plan_enabled&&item.blend_mode==0x80
+        &&api.graph_object_properties.get(&owner).and_then(|p|p.background).is_some_and(|b|
+            b.class==NativeBackgroundClass::BackF&&b.backf.is_some_and(|state|state.mask_resource_binding.is_some()))
+        && api.native_rgbx_parameter_draw(item)==Some(0);
+    if sentinel.is_none()&&!masked_secondary&&!backn{return false;}
+    if let Some(sentinel @ (0x7000|0x7001))=sentinel && item.key==format!("runtime:backf:{owner}:sentinel:{sentinel}") {
         // Original fill acts on the actual target descriptor, including
         // a larger Graph91:05 capture, rather than a screen-sized source.
         let channel=if sentinel==0x7001 {255}else{0};
         for pixel in out.rgba.as_chunks_mut::<4>().0 {*pixel=[channel,channel,channel,255];}
         return true;
     }
-    let Some(parameter)=api.native_rgbx_parameter_draw(item) else {
+    let Some(parameter)=(if backn_format.is_some(){Some(0)}else{api.native_rgbx_parameter_draw(item)}) else {
         // Do not falsely claim exact C0/C1 if the actual source geometry
         // or format has not been recovered. Other portable draws remain
         // governed by their own independent existing reference contract.

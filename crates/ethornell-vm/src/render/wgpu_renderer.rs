@@ -169,7 +169,7 @@ fn native_pipeline_kind(blend_mode: i32, opacity: f32, texture_opaque: bool) -> 
         // Preserve standalone compatibility for unrecovered selectors. The
         // independent host packet retains them as an explicit unsupported path.
         HostPlanBlend::SourceOver | HostPlanBlend::Unrecovered(_) => NativePipelineKind::Alpha,
-        HostPlanBlend::LegacyRgbAlpha7 | HostPlanBlend::LegacyRgbxArithmetic | HostPlanBlend::LegacyRgbxCopyInterpolation | HostPlanBlend::LegacyRgbxFade | HostPlanBlend::LegacyRgbxMaskChannel | HostPlanBlend::LegacyRgbxTransition => unreachable!("legacy RGBX blend is an explicit host-plan capability"),
+        HostPlanBlend::LegacyRgbAlpha7 | HostPlanBlend::LegacyRgbxArithmetic | HostPlanBlend::LegacyRgbxCopyInterpolation | HostPlanBlend::LegacyRgbxFade | HostPlanBlend::LegacyRgbxMaskChannel | HostPlanBlend::LegacyRgbxTransition | HostPlanBlend::LegacyRgbxMasked => unreachable!("legacy RGBX blend is an explicit host-plan capability"),
     }
 }
 

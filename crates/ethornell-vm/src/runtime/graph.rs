@@ -246,6 +246,60 @@ pub(crate) struct RuntimeGraphResource {
     pub(crate) capture_revision: Option<u64>,
 }
 
+/// Exact coefficient table for the native format-3 BackF display family.
+/// The four 4186E0 scalar/SSE branches use Q7, Q8 or Q12; normalize
+/// the *coefficient*, not the resulting pixel, to the common Q12 domain.
+/// The current native double triangular table deliberately truncates
+/// intermediate arithmetic; do not substitute an exact-rational triangle.
+pub(crate) fn backf_display_coefficient(mask:u8, parameter:i32, transparency:i32, control:i32)->u16 {
+    debug_assert!((0..=256).contains(&transparency) && (0..=256).contains(&control));
+    let raw_parameter=parameter as u32;
+    if raw_parameter<8 {
+        let raw=256-transparency*((1<<raw_parameter)+1)+(i32::from(mask)<<raw_parameter);
+        if raw<=0 {return 0;}
+        let index=raw.min(256)>>1;
+        return if control==0 {(index*32) as u16} else {((index*(256-control))>>3) as u16};
+    }
+    let raw=256-2*transparency+i32::from(mask);
+    if raw<=0 {return 0;}
+    if control==0&&raw>=256 {return 4096;}
+    let index=raw.min(256) as f64;
+    let count=(2*(raw_parameter&7)+1) as f64;
+    let span=256.0/count;
+    let scale=count*(1.0/256.0);
+    let lobe=(index*scale) as i32;
+    let offset=index-(lobe as f64)*span;
+    let triangle=if lobe&1!=0 {span-offset}else{offset};
+    if control==0 {((triangle*256.0*scale) as i32*16).clamp(0,4096) as u16}
+    else {(((triangle*256.0*f64::from(control)*scale) as i32)>>4).clamp(0,4096) as u16}
+}
+
+#[derive(Debug,Clone)]
+pub(crate) struct DirectBackfMaskSources {
+    pub(crate) mask_key:String,
+    pub(crate) mask_rect:RuntimeClipRect,
+    pub(crate) primary_rect:RuntimeClipRect,
+    pub(crate) destination:RuntimeClipRect,
+    pub(crate) source_format:i32,
+    pub(crate) parameter:i32,
+    pub(crate) transparency:i32,
+    pub(crate) control:i32,
+}
+impl DirectBackfMaskSources {
+    pub(crate) fn visible(&self)->bool { self.source_format==1&&self.destination.width>0.0&&self.destination.height>0.0 }
+    pub(crate) fn coefficient_key(&self)->String {
+        format!("runtime:native-backf-coeff:{}:{}:{}",self.parameter,self.transparency,self.control)
+    }
+    pub(crate) fn coefficient_image(&self)->DecodedImage {
+        let mut rgba=Vec::with_capacity(1024);
+        for m in 0..=255u8 {
+            let [lo,hi]=backf_display_coefficient(m,self.parameter,self.transparency,self.control).to_le_bytes();
+            rgba.extend_from_slice(&[lo,hi,0,255]);
+        }
+        DecodedImage{width:256,height:1,rgba}
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct DirectRgbxTransitionSources {
     pub(crate) primary_key: String,

@@ -178,6 +178,21 @@ fn prepare_scene_frame(
     )?;
     api.materialize_active_draw_images();
     let mut items = api.graph_output_draw_items();
+    if api.native_host_plan_enabled {
+        for item in &items {
+            if item.owner_object.is_some_and(|owner|api.display_tree.kind(owner)==Some(NativeDisplayKind::BackN))
+                && item.key!=native_background::BACK_INACTIVE_FILL_KEY&&api.direct_backn_source_format(item).is_none() {
+                return Err(EthornellError::UnsupportedFormat("unqualified native BackN display source".into()));
+            }
+            if item.owner_object.and_then(|owner|api.graph_surfaces.get(&owner)).is_some_and(|surface|
+                api.direct_native_window_buffer(surface)&&api.resolve_resource_key(surface.id).is_some_and(|key|key==item.key))
+                &&matches!(item.blend_mode,0|1|0x20|2|3|4|5|6|7|8|9|0x21..=0x27|0x40|0x41|0x80|0xc0|0xc1|0xf0|0xff)
+                &&api.native_rgbx_parameter_draw(item).is_none() {
+                return Err(EthornellError::UnsupportedFormat(format!("unqualified native Window own-buffer selector {}",item.blend_mode)));
+            }
+        }
+        items.retain(|item|api.direct_backn_source_format(item).is_none_or(|format|matches!(format,1|2)));
+    }
     items.extend(api.native_control_draw_items());
     for item in &items {
         if !api.graph_images.contains_key(&item.key) {
@@ -236,10 +251,29 @@ fn prepare_scene_frame(
         api.ensure_graph_image_materialized(&sources.primary_key);
         api.ensure_graph_image_materialized(&sources.secondary_key);
     }
+    // The strict plan selects the same exact BackF operation whether a
+    // normal secondary or sentinel preceded it. No derived RGBA mask image.
+    let masks=items.iter().filter_map(|item|api.direct_backf_mask_sources(item)
+        .map(|sources|(item.owner_object.expect("qualified owner"),sources))).collect::<BTreeMap<_,_>>();
+    if !masks.is_empty() {
+        items.retain(|item|item.blend_mode!=1||item.owner_object.and_then(|owner|masks.get(&owner)).is_none_or(|m|m.visible()));
+        for mask in masks.values().filter(|m|m.visible()) {
+            api.ensure_graph_image_materialized(&mask.mask_key);
+            let key=mask.coefficient_key();
+            planes.entry(key).or_insert_with(||mask.coefficient_image());
+        }
+    }
     let image_for = |key: &str| planes.get(key).or_else(|| api.graph_images.get(key));
     let mut used = BTreeSet::new();
     for item in &items {
-        if let Some(sources)=direct.get(&item.key) {
+        if let Some(mask)=item.owner_object.and_then(|owner|masks.get(&owner)).filter(|_|item.blend_mode==1) {
+            used.insert(item.key.as_str());
+            used.insert(mask.mask_key.as_str());
+            // Immutable parameter table lives in this frame's bounded plane
+            // registry, and shares the normal native texture leases.
+            let (key,_)=planes.get_key_value(&mask.coefficient_key()).expect("registered table");
+            used.insert(key.as_str());
+        }else if let Some(sources)=direct.get(&item.key) {
             used.insert(sources.primary_key.as_str());
             used.insert(sources.secondary_key.as_str());
         } else { used.insert(item.key.as_str()); }
@@ -300,7 +334,9 @@ fn prepare_scene_frame(
         let Some(image) = image_for(key) else {
             continue;
         };
-        let revision = if planes.contains_key(*key) {
+        let revision = if key.starts_with("runtime:native-backf-coeff:") {
+            1 // all coefficient bytes are derived from this immutable key
+        }else if planes.contains_key(*key) {
             frame_counter
         } else {
             api.graph_image_revision(key)
@@ -345,7 +381,7 @@ fn prepare_scene_frame(
             }
         }
     }
-    compose_commands(api, items, textures, &masked_nodes, &direct)
+    compose_commands(api, items, textures, &masked_nodes, &direct, &masks)
 }
 
 fn compose_commands(
@@ -354,12 +390,31 @@ fn compose_commands(
     textures: &BTreeMap<String, CachedGraphTexture>,
     masked_nodes: &BTreeSet<i32>,
     direct: &BTreeMap<String, graph::DirectRgbxTransitionSources>,
+    masks:&BTreeMap<i32,graph::DirectBackfMaskSources>,
 ) -> Result<Vec<RenderCommand>> {
     let mut commands = vec![RenderCommand::Clear {
         color: [0.0, 0.0, 0.0, 1.0],
     }];
     let mut flattened_z = i32::MIN;
-    for item in items {
+    for mut item in items {
+        if let Some(mask)=item.owner_object.and_then(|owner|masks.get(&owner)).filter(|_|item.blend_mode==1) {
+            debug_assert!(mask.visible());
+            let primary=&textures.get(&item.key).ok_or_else(||EthornellError::Other("native masked primary absent".into()))?.handle;
+            let mask_texture=&textures.get(&mask.mask_key).ok_or_else(||EthornellError::Other("native mask texture absent".into()))?.handle;
+            let coefficients=&textures.get(&mask.coefficient_key()).ok_or_else(||EthornellError::Other("native mask coefficient table absent".into()))?.handle;
+            flattened_z=item.z.max(flattened_z);
+            item.x=mask.destination.x;item.y=mask.destination.y;
+            item.width=mask.destination.width;item.height=mask.destination.height;
+            item.src_x=mask.primary_rect.x;item.src_y=mask.primary_rect.y;
+            item.src_width=mask.primary_rect.width;item.src_height=mask.primary_rect.height;
+            let mut draw=texture_command(&item,primary,graph_render_z(flattened_z),None);
+            let RenderCommand::DrawTexture {native_rgbx_mask,linear_sampling,..}=&mut draw else {unreachable!()};
+            *native_rgbx_mask=Some(crate::render::shared::NativeRgbxMask{mask_texture:mask_texture.id,
+                mask_src:[mask.mask_rect.x/mask_texture.width as f32,mask.mask_rect.y/mask_texture.height as f32,
+                    mask.mask_rect.width/mask_texture.width as f32,mask.mask_rect.height/mask_texture.height as f32],coefficient_texture:coefficients.id});
+            *linear_sampling=false;
+            commands.push(draw);continue;
+        }
         if let Some(sources)=direct.get(&item.key) {
             let primary=&textures.get(&sources.primary_key).ok_or_else(||EthornellError::Other("native direct RGBX source absent".into()))?.handle;
             let secondary=&textures.get(&sources.secondary_key).ok_or_else(||EthornellError::Other("native direct RGBX second source absent".into()))?.handle;
@@ -599,6 +654,7 @@ fn texture_command(
         blend_mode: item.blend_mode,
         native_rgbx_parameter,
         native_rgbx_transition: None,
+        native_rgbx_mask: None,
         rotation_degrees: item.rotation_degrees,
         destination_quad: item.destination_quad,
         linear_sampling: item.linear_sampling,
@@ -712,7 +768,7 @@ mod tests {
             },
         )]);
         let nodes = plane.nodes.into_iter().collect();
-        let commands = compose_commands(&api, vec![plane.item], &textures, &nodes, &BTreeMap::new()).unwrap();
+        let commands = compose_commands(&api, vec![plane.item], &textures, &nodes, &BTreeMap::new(), &BTreeMap::new()).unwrap();
         let mut textures = 0;
         let mut highlights = 0;
         for command in commands {
@@ -745,7 +801,7 @@ mod tests {
             },
         )]);
         let commands =
-            compose_commands(&api(), vec![item(100), item(40), item(i32::MAX)], &textures, &BTreeSet::new(), &BTreeMap::new()).unwrap();
+            compose_commands(&api(), vec![item(100), item(40), item(i32::MAX)], &textures, &BTreeSet::new(), &BTreeMap::new(), &BTreeMap::new()).unwrap();
         let mut zs = Vec::new();
         for command in commands.into_iter().skip(1) {
             let RenderCommand::DrawTexture {
@@ -823,7 +879,7 @@ mod tests {
         api.surface_text_states.entry(window).or_default().font_size = 28;
         api.start_native_message("ab\ncd".into(), Some(window));
         api.reveal_text_on_input();
-        let commands = compose_commands(&api, Vec::new(), &BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new()).unwrap();
+        let commands = compose_commands(&api, Vec::new(), &BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new(), &BTreeMap::new()).unwrap();
         let pitches = commands
             .iter()
             .filter_map(|command| match command {
@@ -872,7 +928,7 @@ mod tests {
         };
         let layout = api.formatted_text_layout(&node);
         api.text_nodes.insert(2, node.clone());
-        let commands = compose_commands(&api, Vec::new(), &BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new()).unwrap();
+        let commands = compose_commands(&api, Vec::new(), &BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new(), &BTreeMap::new()).unwrap();
         assert_eq!(commands.len(), 5);
         let RenderCommand::DrawText {
             text,

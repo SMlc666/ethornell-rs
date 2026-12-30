@@ -189,6 +189,8 @@ pub enum HostPlanBlend {
     /// Premultiplication/truncation precede the destination blend; a rounded
     /// intermediate RGBA texture is not equivalent.
     LegacyRgbxTransition,
+    /// Native format-3 masked interpolation of original RGBX source pixels.
+    LegacyRgbxMasked,
     Unrecovered(i32),
 }
 
@@ -210,6 +212,13 @@ pub struct NativeRgbxTransition {
     pub secondary_src: [f32; 4],
     pub mix: u16,
     pub parameter: u16,
+}
+
+#[derive(Debug,Clone,Copy,PartialEq)]
+pub struct NativeRgbxMask {
+    pub mask_texture:TextureId,
+    pub mask_src:[f32;4],
+    pub coefficient_texture:TextureId,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -242,6 +251,7 @@ pub enum RenderCommand {
         native_rgbx_parameter: Option<u16>,
         /// Two actual immutable source textures for the native direct branch.
         native_rgbx_transition: Option<NativeRgbxTransition>,
+        native_rgbx_mask: Option<NativeRgbxMask>,
         rotation_degrees: f32,
         /// Optional affine destination footprint in virtual/game coordinates,
         /// ordered TL, BL, BR, TR. Native mode 5 supplies this directly from

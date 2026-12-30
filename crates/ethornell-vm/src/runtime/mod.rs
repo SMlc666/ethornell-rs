@@ -1380,6 +1380,8 @@ struct RuntimeTraceApi {
     native_filter_base: Option<native_map_filter::FilterBaseFrame>,
     backf_primary_cache: BTreeMap<i32, native_graph::BackfPrimaryCache>,
     defer_backf_refresh: bool,
+    /// The fresh host renderer receives source-qualified native draw operands.
+    native_host_plan_enabled: bool,
     deferred_backf_objects: Vec<i32>,
     defer_mode5_resync: bool,
     deferred_mode5_objects: Vec<i32>,
@@ -1903,6 +1905,7 @@ impl RuntimeTraceApi {
             native_filter_base: None,
             backf_primary_cache: BTreeMap::new(),
             defer_backf_refresh: false,
+            native_host_plan_enabled: false,
             deferred_backf_objects: Vec::new(),
             defer_mode5_resync: false,
             deferred_mode5_objects: Vec::new(),
@@ -9495,7 +9498,37 @@ impl RuntimeTraceApi {
             .then_some(parameter as u16)
     }
 
+    /// BackN's subclass Draw 423CE0 validates the bitmap generation and
+    /// invokes the clipped native router with literal raw128/p0. A source3
+    /// or other known incompatible format is a native no-op, not an alpha
+    /// blend. This check is independent of the object's stored selector/p.
+    fn direct_backn_source_format(&self,item:&RuntimeGraphDrawItem)->Option<i32> {
+        let owner=item.owner_object?;
+        if !self.native_host_plan_enabled||self.display_tree.kind(owner)!=Some(NativeDisplayKind::BackN)
+            ||item.blend_mode!=0x80||item.opacity!=1.0||item.x!=0.0||item.y!=0.0
+            ||item.rotation_degrees!=0.0||item.destination_quad.is_some()||item.width!=item.src_width||item.height!=item.src_height
+            ||![item.src_x,item.src_y,item.src_width,item.src_height].iter().all(|v|v.is_finite()&&v.fract()==0.0)
+            ||item.clip.is_some_and(|clip|![clip.x,clip.y,clip.width,clip.height].iter().all(|v|v.is_finite()&&v.fract()==0.0))
+        {return None;}
+        let background=self.graph_object_properties.get(&owner)?.background?;
+        if background.class!=NativeBackgroundClass::BackN||background.active==0||!self.object_enabled_for_layer(Some(owner))
+            ||!background.resources_are_current(|id|self.graph_resources.get(&id).map(|r|r.generation)) {return None;}
+        let (bitmap,_)=background.resource_binding?;
+        let format=*self.bitmap_formats.get(&bitmap)?;
+        let (key,source)=self.resource_image_region(bitmap)?;
+        let layer=self.graph_layers.get(&owner)?;
+        if !(0..=6).contains(&format)||layer.key!=key||item.key!=key||item.ignore_source_alpha!=(format==1)
+            ||layer.owner_object!=Some(owner)||layer.target_surface.is_some()||layer.scale_x!=1.0||layer.scale_y!=1.0||layer.opacity!=1.0
+            ||self.native_filters.contains_key(&owner)||self.native_sprite_masks.contains_key(&owner)||self.aux_masked_sprites.contains_key(&owner)
+            ||item.src_x!=source.x||item.src_y!=source.y||item.src_width!=source.width||item.src_height!=source.height
+        {return None;}
+        Some(format)
+    }
+
     fn native_rgbx_parameter_draw(&self, item: &RuntimeGraphDrawItem) -> Option<u16> {
+        // Source1/p0 is precisely the existing fast opaque replace draw;
+        // only ARGB→RGBX raw80 needs destination-independent integer Q7.
+        if self.direct_backn_source_format(item)==Some(2){return Some(0);}
         if !self.is_legacy_rgbx_draw(item) {return None;}
         if matches!(self.display_tree.kind(item.owner_object?),Some(NativeDisplayKind::BackB|NativeDisplayKind::BackF)) && item.blend_mode==0x80 {
             // Original paired background secondary call passes literal p=0,
@@ -9516,7 +9549,7 @@ impl RuntimeTraceApi {
     }
 
     fn is_legacy_rgbx_draw(&self, item: &RuntimeGraphDrawItem) -> bool {
-        if !matches!(item.blend_mode,0|1|0x20|2|3|4|6|7|8|9|0x21..=0x27|0x40|0x41|0x80|0xc0|0xc1|0xf0|0xff) || item.rotation_degrees != 0.0
+        if !matches!(item.blend_mode,0|1|0x20|2|3|4|5|6|7|8|9|0x21..=0x27|0x40|0x41|0x80|0xc0|0xc1|0xf0|0xff) || item.rotation_degrees != 0.0
             || item.destination_quad.is_some() || item.width != item.src_width
             || item.height != item.src_height || item.width <= 0.0 || item.height <= 0.0
             || ![item.x, item.y, item.width, item.height, item.src_x, item.src_y]
@@ -9536,7 +9569,11 @@ impl RuntimeTraceApi {
                 NativeBackgroundClass::BackB=>None,
                 NativeBackgroundClass::BackF=>{
                     let Some(state)=background.backf else {return false;};
-                    if state.mask_resource_binding.is_some() {return false;}
+                    if let Some((mask,_))=state.mask_resource_binding {
+                        // Native masked BackF still copies its actual secondary first.
+                        // Only the primary uses the specialized format-3 operation.
+                        if !self.native_host_plan_enabled||item.blend_mode!=0x80||self.bitmap_formats.get(&mask)!=Some(&3) {return false;}
+                    }
                     Some(state)
                 }
                 _=>return false,
@@ -9587,19 +9624,31 @@ impl RuntimeTraceApi {
             // push_surface_draw_items retains the actual window buffer's
             // resource, integer viewport crop, clip and quantized global *
             // own opacity. Do not accidentally admit its text or controls.
-            return matches!(item.blend_mode,0|1|0x20) && self.graph_surfaces.get(&owner).is_some_and(|surface| {
-                surface.display_attached && surface.parent_surface.is_none()
-                    && surface.resource_id.is_some_and(|bitmap| {
-                        let format = self.bitmap_formats.get(&bitmap).copied()
-                            .or_else(|| (bitmap == owner).then_some(surface.own_buffer_format).flatten());
-                        format == Some(if item.ignore_source_alpha { 1 } else { 2 })
-                            && self.resolve_resource_key(bitmap).is_some_and(|key| key == item.key)
+            return self.graph_surfaces.get(&owner).is_some_and(|surface| {
+                if self.direct_native_window_buffer(surface) {
+                    let Some((key,region))=self.resource_image_region(owner) else{return false;};
+                    let (x,y)=self.surface_world_position(owner);
+                    let vx=surface.viewport_x.max(0.0);let vy=surface.viewport_y.max(0.0);
+                    let w=surface.viewport_width.min(region.width-vx).max(0.0);
+                    let h=surface.viewport_height.min(region.height-vy).max(0.0);
+                    return !item.ignore_source_alpha&&key==item.key&&item.x==x&&item.y==y
+                        &&item.src_x==region.x+vx&&item.src_y==region.y+vy&&item.src_width==w&&item.src_height==h
+                        &&self.graph_object_properties.get(&owner).is_some_and(|p|(0..=256).contains(&p.alpha_parameter()));
+                }
+                // Preserve prior source-backed plain 0/1/20 contexts. New
+                // selectors do not inherit this broader historical route.
+                matches!(item.blend_mode,0|1|0x20)&&surface.display_attached&&surface.parent_surface.is_none()
+                    &&surface.resource_id.is_some_and(|bitmap| {
+                        let format=self.bitmap_formats.get(&bitmap).copied()
+                            .or_else(||(bitmap==owner).then_some(surface.own_buffer_format).flatten());
+                        format==Some(if item.ignore_source_alpha{1}else{2})
+                            &&self.resolve_resource_key(bitmap).is_some_and(|key|key==item.key)
                     })
             });
         }
         let Some(layer) = self.graph_layers.get(&owner) else { return false; };
         if self.display_tree.kind(owner) != Some(NativeDisplayKind::Sprite)
-            || (matches!(item.blend_mode,2|3|4|6|7|8|9|0x21..=0x27|0x40|0x41|0x80|0xc0|0xc1|0xf0|0xff)
+            || (matches!(item.blend_mode,2|3|4|5|6|7|8|9|0x21..=0x27|0x40|0x41|0x80|0xc0|0xc1|0xf0|0xff)
                 && (!self.graph_object_is_drawable(owner)||layer.opacity!=1.0))
             || layer.target_surface.is_some() || layer.scale_x != 1.0 || layer.scale_y != 1.0
             || self.native_sprite_masks.contains_key(&owner)
@@ -9619,6 +9668,50 @@ impl RuntimeTraceApi {
     /// two-ARGB-source RGBX kernel. Its premultiply/mix/over arithmetic is
     /// *not* the same as a rounded private cache followed by a normal blit.
     /// Other transition branches stay unrecovered, rather than reusing this.
+    fn direct_backf_mask_sources(&self,item:&RuntimeGraphDrawItem)->Option<graph::DirectBackfMaskSources> {
+        let owner=item.owner_object?;
+        if !self.native_host_plan_enabled||item.blend_mode!=1||self.display_tree.kind(owner)!=Some(NativeDisplayKind::BackF)
+            ||item.opacity!=1.0||item.rotation_degrees!=0.0||item.destination_quad.is_some()
+            ||![item.x,item.y,item.width,item.height,item.src_x,item.src_y].iter().all(|v|v.is_finite()&&v.fract()==0.0)
+            ||item.width!=item.src_width||item.height!=item.src_height
+            ||item.clip.is_some_and(|clip|![clip.x,clip.y,clip.width,clip.height].iter().all(|v|v.is_finite()&&v.fract()==0.0))
+        {return None;}
+        let properties=self.graph_object_properties.get(&owner)?;
+        let background=properties.background?;
+        let state=background.backf?;
+        let (bitmap,_)=background.resource_binding?;
+        let (mask,_)=state.mask_resource_binding?;
+        if background.class!=NativeBackgroundClass::BackF||background.active==0||!self.graph_object_is_drawable(owner)
+            ||!background.resources_are_current(|id|self.graph_resources.get(&id).map(|r|r.generation))
+            || self.bitmap_formats.get(&mask)!=Some(&3) {return None;}
+        let source_format=*self.bitmap_formats.get(&bitmap)?;
+        if !matches!(source_format,1|2)||item.ignore_source_alpha!=(source_format==1) {return None;}
+        let layer=self.graph_layers.get(&owner)?;
+        let (primary_key,primary)=self.resource_image_region(bitmap)?;
+        let (mask_key,mask_region)=self.resource_image_region(mask)?;
+        let (x,y)=background.integer_position()?;
+        if item.x!=-(x as f32)||item.y!=-(y as f32)||layer.key!=primary_key||item.key!=primary_key
+            ||layer.owner_object!=Some(owner)||layer.target_surface.is_some()||layer.scale_x!=1.0||layer.scale_y!=1.0||layer.opacity!=1.0
+            ||self.native_filters.contains_key(&owner)||self.native_sprite_masks.contains_key(&owner)||self.aux_masked_sprites.contains_key(&owner)
+            ||item.src_x!=primary.x||item.src_y!=primary.y||item.src_width!=primary.width||item.src_height!=primary.height
+            ||![mask_region.x,mask_region.y,mask_region.width,mask_region.height].iter().all(|v|v.is_finite()&&v.fract()==0.0)
+        {return None;}
+        let transparency=properties.transparency_parameter();
+        let control=Self::graph90_backf_mask_control_value(properties,state);
+        if !(0..=256).contains(&transparency)||!(0..=256).contains(&control) {return None;}
+        // The mask's draw origin is the destination, not primary position:
+        // the 4186E0 flag=1 branch intersects destination, primary and mask
+        // descriptors before the specialized format-3 kernel runs.
+        let destination=RuntimeClipRect{x:item.x,y:item.y,width:item.width,height:item.height}
+            .intersection(RuntimeClipRect{x:0.0,y:0.0,width:mask_region.width,height:mask_region.height});
+        let primary_rect=RuntimeClipRect{x:primary.x+destination.x-item.x,y:primary.y+destination.y-item.y,
+            width:destination.width,height:destination.height};
+        let mask_rect=RuntimeClipRect{x:mask_region.x+destination.x,y:mask_region.y+destination.y,
+            width:destination.width,height:destination.height};
+        Some(graph::DirectBackfMaskSources{mask_key:mask_key.to_owned(),mask_rect,primary_rect,destination,source_format,
+            parameter:state.mask_parameter,transparency,control})
+    }
+
     fn direct_rgbx_transition_sources(&self, item: &RuntimeGraphDrawItem) -> Option<graph::DirectRgbxTransitionSources> {
         let owner = item.owner_object?;
         if self.display_tree.kind(owner)!=Some(NativeDisplayKind::Sprite)
@@ -9669,6 +9762,27 @@ impl RuntimeTraceApi {
         self.push_surface_draw_items(&mut items);
         self.push_message_caret_draw_item(&mut items);
         let mut inactive_backgrounds = BTreeSet::new();
+        // Common native background Draw invokes the subclass only while
+        // active, and clears the actual target on missing/stale source. The
+        // strict BackN path must not vanish behind previously drawn siblings.
+        // Qualify the actual drawable owner even if its stale layer is gone.
+        if self.native_host_plan_enabled {
+            for (&owner,properties) in &self.graph_object_properties {
+                let Some(bg)=properties.background else{continue;};
+                if bg.class!=NativeBackgroundClass::BackN||self.display_tree.kind(owner)!=Some(NativeDisplayKind::BackN)
+                    ||!self.object_enabled_for_layer(Some(owner)){continue;}
+                let valid=bg.resource_binding.is_some_and(|(id,generation)|self.graph_resources.get(&id).is_some_and(|r|r.generation==generation)
+                    &&self.resource_image_region(id).is_some());
+                if bg.active!=0&&valid{continue;}
+                inactive_backgrounds.insert(owner);
+                let (width,height)=snapshot::runtime_frame_size(self);
+                items.push(RuntimeGraphDrawItem{owner_object:Some(owner),key:native_background::BACK_INACTIVE_FILL_KEY.to_owned(),
+                    x:0.0,y:0.0,width:width as f32,height:height as f32,src_x:0.0,src_y:0.0,src_width:1.0,src_height:1.0,
+                    opacity:1.0,ignore_source_alpha:true,rotation_degrees:0.0,destination_quad:None,linear_sampling:false,clip:None,
+                    z:self.display_tree.effective_depth(owner,properties.native.priority as i32),blend_mode:0x80,
+                    order_serial:self.display_order_serial(owner,None),hit_id:owner});
+            }
+        }
         let mut background_secondaries = Vec::new();
         for (layer_id, layer) in &self.graph_layers {
             let is_link_mask = mask_owners.contains(&layer.owner_object.unwrap_or(*layer_id));
@@ -9679,6 +9793,8 @@ impl RuntimeTraceApi {
                 .owner_object
                 .and_then(|object| self.graph_object_properties.get(&object))
                 .and_then(|properties| properties.background);
+            if self.native_host_plan_enabled && owner_background.is_some_and(|b|b.class==NativeBackgroundClass::BackN)
+                &&layer.owner_object.is_some_and(|owner|inactive_backgrounds.contains(&owner)){continue;}
             // CDspObjBack draw (sub_41C340) with +0x138 == 0 clears the
             // target to black instead of drawing any content layer.
             if let (Some(background), Some(object)) = (owner_background, layer.owner_object)
@@ -9742,6 +9858,7 @@ impl RuntimeTraceApi {
                 .map(RuntimeGraphObjectProperties::opacity)
                 .unwrap_or(1.0);
             let (blend_mode, node_opacity) = match owner_background {
+                Some(background) if background.class==NativeBackgroundClass::BackN&&self.native_host_plan_enabled => (0x80,1.0),
                 Some(background) if background.class == NativeBackgroundClass::BackB => {
                     if backb_secondary {
                         (0x80, 1.0)
@@ -9963,7 +10080,7 @@ impl RuntimeTraceApi {
             // the generic host opacity. Positive arithmetic p=256 is full
             // intensity (not invisible). Keep that endpoint only for the
             // source-proven untransformed native Sprite route.
-            let visible_native_endpoint=matches!(item.blend_mode,2|3|4|6|7|8|9|0x40|0x41|0x80|0xc0|0xc1|0xff)
+            let visible_native_endpoint=matches!(item.blend_mode,2|3|4|5|6|7|8|9|0x40|0x41|0x80|0xc0|0xc1|0xff)
                 && self.native_rgbx_parameter_draw(&item)==Some(256);
             // The real plain mode-0 0x80 router discards p altogether;
             // a still-drawable Sprite at p256 is a copy, not hidden. F0
@@ -10119,6 +10236,8 @@ impl RuntimeTraceApi {
                 ) {
                     return true;
                 }
+                if self.native_host_plan_enabled&&background.class==NativeBackgroundClass::BackN
+                    &&item.key==native_background::BACK_INACTIVE_FILL_KEY {return true;}
                 background.resources_are_current(|handle| {
                     self.graph_resources
                         .get(&handle)
@@ -10239,10 +10358,27 @@ impl RuntimeTraceApi {
             .properties.insert(0x88, (value, 0));
     }
 
+    /// Original CDspObjWindow::Draw 42FF80 uses its actual own format2
+    /// backing and one quantized global/own integer p, never a composed
+    /// generic parent-opacity factor. Child/private targets stay separate.
+    fn direct_native_window_buffer(&self,surface:&RuntimeSurface)->bool {
+        self.native_host_plan_enabled&&self.display_tree.kind(surface.id)==Some(NativeDisplayKind::Window)
+            &&surface.display_attached&&surface.enabled&&surface.parent_surface.is_none()
+            &&surface.opacity==1.0&&surface.resource_id==Some(surface.id)&&surface.own_buffer_format==Some(2)
+            &&self.bitmap_formats.get(&surface.id).is_none_or(|format|*format==2)
+            &&self.display_tree.chain_drawable(surface.id)&&self.graph_object_is_drawable(surface.id)
+            &&self.resource_image_region(surface.id).is_some()
+    }
+
     fn push_surface_draw_items(&self, items: &mut Vec<RuntimeGraphDrawItem>) {
         for surface in self.graph_surfaces.values() {
-            if !surface.display_attached || !self.surface_display_chain_visible(surface.id, surface)
-            {
+            let native_direct=self.direct_native_window_buffer(surface);
+            if self.native_host_plan_enabled&&self.display_tree.kind(surface.id)==Some(NativeDisplayKind::Window)
+                &&surface.resource_id==Some(surface.id)&&surface.own_buffer_format==Some(2)
+                &&!self.graph_object_is_drawable(surface.id) {
+                continue;
+            }
+            if !surface.display_attached || (!native_direct&&!self.surface_display_chain_visible(surface.id, surface)) {
                 continue;
             }
             if !self.window_background_enabled(surface.id) {
@@ -10290,7 +10426,12 @@ impl RuntimeTraceApi {
                 let own = properties.map_or(0, |properties| properties.transparency_parameter());
                 let own_factor = 1.0 - own as f32 / 256.0;
                 let combined = 256 - (((256 - global as u32) * (256 - own as u32)) >> 8) as i32;
-                if own_factor > 0.0 {
+                if native_direct {
+                    // The native drawable predicate is independent of p:
+                    // positive arithmetic/fade and raw copy may operate at
+                    // p256. Pass the exact combined integer even there.
+                    opacity=(256-combined) as f32/256.0;
+                }else if own_factor > 0.0 {
                     opacity = opacity / own_factor * (1.0 - combined as f32 / 256.0);
                 }
             }
@@ -16115,6 +16256,85 @@ mod input_tests {
         assert_eq!(generated[3], 128);
         assert_eq!(generated[7], 253);
         assert_eq!(api.graph_layers[&0].x, 1.0);
+    }
+
+    #[test]
+    fn strict_backn_capture_uses_literal_copy_and_fills_failed_descriptor(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        activate_backgrounds(&mut api);
+        api.native_host_plan_enabled=true;
+        api.screen_width=3;api.screen_height=2;
+        for (id,format,color) in [(601,2,[200,80,40,128]),(602,1,[17,90,220,255]),(603,3,[128,0,0,255])] {
+            let key=format!("authored:strict-backn:{id}");
+            api.store_graph_image(key.clone(),DecodedImage{width:3,height:2,rgba:color.repeat(6)});
+            api.graph_resources.insert(id,RuntimeGraphResource::whole(key));
+            api.bitmap_formats.insert(id,format);api.bitmap_dimensions.insert(id,(3,2));
+        }
+        call_graph(&mut api,0x90,0x40,&mut [601].map(Value::Int).to_vec()).unwrap();
+        call_graph(&mut api,0x90,0x38,&mut [0,1,4,0].map(Value::Int).to_vec()).unwrap();
+        call_graph(&mut api,0x90,0x38,&mut [0,2,256,0].map(Value::Int).to_vec()).unwrap();
+        call_graph(&mut api,0x90,0x11,&mut [604,4,2,1].map(Value::Int).to_vec()).unwrap();
+        let capture=|api:&mut super::RuntimeTraceApi|{
+            api.sync_display_tree_from_runtime();
+            assert_eq!(call_graph(api,0x91,0x05,&mut [604,0,0,32767].map(Value::Int).to_vec()).unwrap(),Value::Int(0));
+            api.graph_bitmap_pixels(604).unwrap().rgba.clone()
+        };
+        assert_eq!(capture(&mut api),[100,40,20,255,100,40,20,255,100,40,20,255,0,0,0,255].repeat(2));
+        assert_eq!(api.graph_images["authored:strict-backn:601"].rgba,[200,80,40,128].repeat(6));
+        // The actual generation fails after recreation; current source
+        // may only enter after an explicit native rebind.
+        call_graph(&mut api,0x90,0x11,&mut [601,3,2,2].map(Value::Int).to_vec()).unwrap();
+        assert_eq!(capture(&mut api),[0,0,0,255].repeat(8));
+        call_graph(&mut api,0x90,0x40,&mut [602].map(Value::Int).to_vec()).unwrap();
+        assert_eq!(capture(&mut api),[17,90,220,255,17,90,220,255,17,90,220,255,0,0,0,255].repeat(2));
+        call_graph(&mut api,0x90,0x4c,&mut [1,0].map(Value::Int).to_vec()).unwrap();
+        assert_eq!(capture(&mut api),[0,0,0,255].repeat(8));
+        call_graph(&mut api,0x90,0x40,&mut [603].map(Value::Int).to_vec()).unwrap();
+        call_graph(&mut api,0x90,0x4c,&mut [1,1].map(Value::Int).to_vec()).unwrap();
+        assert_eq!(capture(&mut api),[0,0,0,255].repeat(8));
+    }
+
+    #[test]
+    fn strict_backf_mask_capture_preserves_raw_sources_and_native_q12_geometry() {
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        activate_backgrounds(&mut api);
+        api.native_host_plan_enabled=true;
+        api.screen_width=3;api.screen_height=2;
+        for (id,format,pixels) in [(601,1,[190,11,80,17].repeat(6)),(602,2,[200,10,80,128].repeat(6)),
+            (603,3,[0,0,0,255,86,0,0,255,128,0,0,255].repeat(2))] {
+            let key=format!("authored:strict-mask:{id}");
+            api.store_graph_image(key.clone(),DecodedImage{width:3,height:2,rgba:pixels});
+            api.graph_resources.insert(id,RuntimeGraphResource::whole(key));
+            api.bitmap_formats.insert(id,format);api.bitmap_dimensions.insert(id,(3,2));
+        }
+        let mut args=[-1,0,601,0,0,0x7001,603,9,128].map(Value::Int).to_vec();
+        call_graph(&mut api,0x90,0x43,&mut args).unwrap();
+        api.sync_display_tree_from_runtime();
+        let items=api.graph_output_draw_items();
+        assert_eq!(items.len(),2);
+        let source=api.direct_backf_mask_sources(&items[1]).unwrap();
+        assert_eq!((source.destination.x,source.destination.y,source.destination.width,source.destination.height),(1.0,0.0,2.0,2.0));
+        assert_eq!((source.mask_rect.x,source.mask_rect.y,source.primary_rect.x),(1.0,0.0,0.0));
+        assert_eq!(super::graph::backf_display_coefficient(86,9,128,0),4048); // native double truncation, not rational 4064
+        assert_eq!(super::graph::backf_display_coefficient(128,9,128,0),2032);
+        assert_eq!(source.coefficient_image().rgba[4*86..4*86+4],[208,15,0,255]);
+        assert!(!api.graph_images.contains_key("runtime:backf:0:primary"));
+        assert_eq!(api.graph_images["authored:strict-mask:601"].rgba,[190,11,80,17].repeat(6));
+        let expected=[255,255,255,255,190,13,82,255,222,133,168,255,255,255,255,255].repeat(2);
+        call_graph(&mut api,0x90,0x11,&mut [604,4,2,1].map(Value::Int).to_vec()).unwrap();
+        assert_eq!(call_graph(&mut api,0x91,0x05,&mut [604,0,0,32767].map(Value::Int).to_vec()).unwrap(),Value::Int(0));
+        assert_eq!(api.graph_bitmap_pixels(604).unwrap().rgba,expected);
+        // Actual format2→RGBX1 masked router is a no-op *after* the fill.
+        let mut mismatch=[-1,0,602,0,0,0x7001,603,9,128].map(Value::Int).to_vec();
+        call_graph(&mut api,0x90,0x43,&mut mismatch).unwrap();
+        assert_eq!(call_graph(&mut api,0x91,0x05,&mut [604,0,0,32767].map(Value::Int).to_vec()).unwrap(),Value::Int(0));
+        assert_eq!(api.graph_bitmap_pixels(604).unwrap().rgba,[255;32]);
+        // Replacing the mask handle invalidates its bound generation. No
+        // stale primary, cached coefficients or substitute mask can present.
+        call_graph(&mut api,0x90,0x11,&mut [603,3,2,3].map(Value::Int).to_vec()).unwrap();
+        assert!(api.graph_output_draw_items().iter().all(|item|item.owner_object!=Some(0)));
     }
 
     #[test]
@@ -34909,6 +35129,7 @@ fn push_fit_texture_command(
         blend_mode: 128,
         native_rgbx_parameter: None,
         native_rgbx_transition: None,
+        native_rgbx_mask: None,
         rotation_degrees: 0.0,
         destination_quad: None,
         linear_sampling: true,

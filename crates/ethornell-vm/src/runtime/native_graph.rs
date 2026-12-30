@@ -783,7 +783,7 @@ impl RuntimeTraceApi {
         // using typed ignore-source-alpha; do not allocate an opaque copy.
         // Keep the distinct masked branch's existing materialization until
         // that native specialized path is independently recovered.
-        if mask!=-1 && secondary_image.is_some()
+        if !self.native_host_plan_enabled && mask!=-1 && secondary_image.is_some()
             && self.bitmap_formats.get(&secondary).copied() == Some(1)
             && let Some(mut image) = self.graph_bitmap_image(secondary)
         {
@@ -978,7 +978,7 @@ impl RuntimeTraceApi {
         Ok(())
     }
 
-    fn graph90_backf_mask_control_value(
+    pub(super) fn graph90_backf_mask_control_value(
         properties: &RuntimeGraphObjectProperties,
         backf: crate::runtime::native_background::NativeBackFState,
     ) -> i32 {
@@ -1053,6 +1053,18 @@ impl RuntimeTraceApi {
             crate::runtime::native_background::NativeBackgroundPosition::BackFSource { x, y } => (x, y),
             _ => (0, 0),
         };
+        if self.native_host_plan_enabled {
+            if let Some((mask,_))=backf.mask_resource_binding {
+                // Decode the two actual immutable resources only. The
+                // source-derived lookup and destination pixels remain the
+                // render target's responsibility; no opaque/alpha view copy.
+                for handle in [primary,mask] {
+                    if let Some(key)=self.resolve_resource_key(handle).map(str::to_owned) {
+                        self.ensure_graph_image_materialized(&key);
+                    }
+                }
+            }
+        }
         let primary_format = self.bitmap_formats.get(&primary).copied().unwrap_or(2);
         let key = format!("runtime:backf:{object}:primary");
         let primary_sig = self.backf_resource_sig(primary);
@@ -1076,7 +1088,7 @@ impl RuntimeTraceApi {
         };
 
         let runtime_result: Option<(DecodedImage, Option<BackfPrimaryCache>)> =
-            if let Some((mask, _generation)) = backf.mask_resource_binding {
+            if let Some((mask, _generation)) = backf.mask_resource_binding.filter(|_|!self.native_host_plan_enabled) {
                 if primary_format != 1 {
                     let mode = BackfModeSig::MaskedOtherFormat;
                     if let (Some(psig), Some(cached)) =
