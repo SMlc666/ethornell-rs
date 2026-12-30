@@ -761,6 +761,10 @@ fn draw_runtime_region(
         let Some(src) = api.graph_images.get(&item.key) else {
             continue;
         };
+        // Script-visible Graph91:05 and the CPU RGBX display use the
+        // same source operation on demand. Ordinary strict GPU presentation
+        // never enters this CPU snapshot path or materializes a faded copy.
+        if composite_direct_backf_sentinel(api,out,src,&item,origin) {continue;}
         let item = translated_item(item, origin);
         composite_runtime_item(out, src, &item);
     }
@@ -1036,6 +1040,66 @@ pub(crate) fn compose_graph_object(
     }
 
     Some(out)
+}
+
+/// The direct unmasked BackF sentinel is a raw native RGBX drawing
+/// operation, including the script-visible RGB bitmap capture route. Source
+/// and clip qualification happen before translation into the capture origin.
+fn composite_direct_backf_sentinel(
+    api:&RuntimeTraceApi,out:&mut DecodedImage,src:&DecodedImage,
+    item:&RuntimeGraphDrawItem,origin:[i32;2],
+)->bool {
+    let Some(owner)=item.owner_object else {return false;};
+    let Some((_,sentinel))=api.native_backf_sentinel(owner) else {return false;};
+    if matches!(sentinel,0x7000|0x7001)&&item.key==format!("runtime:backf:{owner}:sentinel:{sentinel}") {
+        // Original fill acts on the actual target descriptor, including
+        // a larger Graph91:05 capture, rather than a screen-sized source.
+        let channel=if sentinel==0x7001 {255}else{0};
+        for pixel in out.rgba.as_chunks_mut::<4>().0 {*pixel=[channel,channel,channel,255];}
+        return true;
+    }
+    let Some(parameter)=api.native_rgbx_parameter_draw(item) else {
+        // Do not falsely claim exact C0/C1 if the actual source geometry
+        // or format has not been recovered. Other portable draws remain
+        // governed by their own independent existing reference contract.
+        if matches!(item.blend_mode,0xc0|0xc1) {
+            record_raster_error("Unqualified native BackF sentinel snapshot");
+            return true;
+        }
+        return false;
+    };
+    if !matches!(item.blend_mode,0x80|0xc0|0xc1) {return false;}
+    let item=translated_item(item.clone(),origin);
+    let mut x0=item.x.max(0.0);
+    let mut y0=item.y.max(0.0);
+    let mut x1=(item.x+item.width).min(out.width as f32);
+    let mut y1=(item.y+item.height).min(out.height as f32);
+    if let Some(clip)=item.clip {
+        x0=x0.max(clip.x);y0=y0.max(clip.y);
+        x1=x1.min(clip.x+clip.width);y1=y1.min(clip.y+clip.height);
+    }
+    if x0>=x1||y0>=y1 {return true;}
+    let region=RuntimeClipRect{x:item.src_x+x0-item.x,y:item.src_y+y0-item.y,width:x1-x0,height:y1-y0};
+    let source=if region.x==0.0&&region.y==0.0&&region.width==src.width as f32&&region.height==src.height as f32 {
+        std::borrow::Cow::Borrowed(src)
+    }else{
+        std::borrow::Cow::Owned(super::graph::crop_decoded_image(src,region))
+    };
+    let sf=if item.ignore_source_alpha {1}else{2};
+    let ok=if item.blend_mode==0xc1 {
+        super::bitmap_blend::blit_display_white(out,1,&source,sf,x0 as i32,y0 as i32,i32::from(parameter))
+    }else {
+        super::bitmap_blend::blit_mode(out,1,&source,sf,x0 as i32,y0 as i32,item.blend_mode,i32::from(parameter))
+    };
+    if !ok {record_raster_error("Unsupported native BackF sentinel RGBX snapshot");return true;}
+    // Graph91:05 is explicitly an RGB bitmap destination. Preserve the
+    // host snapshot's established opaque fourth byte; it is not coverage
+    // or proof of original RGBX spare-byte provenance.
+    for y in y0 as usize..y1 as usize {
+        let row=(y*out.width as usize+x0 as usize)*4;
+        for pixel in out.rgba[row..row+(x1-x0) as usize*4].as_chunks_mut::<4>().0 {pixel[3]=255;}
+    }
+    true
 }
 
 fn translated_item(mut item: RuntimeGraphDrawItem, origin: [i32; 2]) -> RuntimeGraphDrawItem {

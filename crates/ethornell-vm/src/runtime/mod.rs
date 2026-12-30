@@ -9430,6 +9430,18 @@ impl RuntimeTraceApi {
             return false;
         }
         let display_object = layer.owner_object.unwrap_or(layer_id);
+        if matches!(layer_id,BACK_B_SECONDARY_LAYER_ID|BACK_F_SECONDARY_LAYER_ID) {
+            // Both background classes copy their independently bound
+            // secondary first. The owner's format_resource is the primary.
+            let class=if layer_id==BACK_B_SECONDARY_LAYER_ID {NativeBackgroundClass::BackB}else{NativeBackgroundClass::BackF};
+            return self.graph_object_properties.get(&display_object)
+                .and_then(|p|p.background)
+                .filter(|b|b.class==class)
+                .and_then(|b|match b.secondary_resource_binding {
+                    Some(NativeBackgroundSecondaryResource::Bitmap{handle,..})=>self.bitmap_formats.get(&handle),
+                    _=>None,
+                })==Some(&1);
+        }
         self.graph_object_properties
             .get(&display_object)
             .and_then(|properties| properties.format_resource)
@@ -9437,11 +9449,36 @@ impl RuntimeTraceApi {
             == Some(1)
     }
 
+    /// The unmasked sentinel path is an ordinary clipped bitmap draw
+    /// plus a conditional solid fill, not an interpolated private image.
+    fn native_backf_sentinel(&self,owner:i32)->Option<(NativeBackgroundState,i32)> {
+        let background=self.graph_object_properties.get(&owner)?.background?;
+        if background.class!=NativeBackgroundClass::BackF||background.active==0
+            ||background.backf?.mask_resource_binding.is_some()
+            ||!background.resources_are_current(|id|self.graph_resources.get(&id).map(|r|r.generation))
+        {return None;}
+        match background.secondary_resource_binding {
+            Some(NativeBackgroundSecondaryResource::Sentinel(sentinel @ (0x7000|0x7001|0x7fff|-1)))=>Some((background,sentinel)),
+            _=>None,
+        }
+    }
+
+    fn native_backf_sentinel_needs_fill(&self,background:NativeBackgroundState)->bool {
+        let Some((bitmap,_))=background.resource_binding else {return true;};
+        let Some((_,region))=self.resource_image_region(bitmap) else {return true;};
+        let Some((x,y))=background.integer_position() else {return true;};
+        // Original Draw's global display coverage check is independent of
+        // the actual destination descriptor filled by its solid routine.
+        x<0||y<0||region.width-(x as f32)<self.screen_width.max(1) as f32
+            ||region.height-(y as f32)<self.screen_height.max(1) as f32
+    }
+
     /// The target's ordinary mode-0 Sprite and directly attached Window
     /// own-buffer blit (sub_42B520) both invoke the bitmap blitter. Their
     /// display destination is RGBX (format 1), not a format-2 bitmap requiring
     /// normalized straight-alpha composition. Keep transforms, masks, child
-    /// surfaces, BackF and synthetic planes explicitly unrecovered.
+    /// surfaces, masked BackF and synthetic planes unrecovered.
+    /// Source-qualified direct background subpasses use the same router.
     /// Preserve the native raw integer transparency before presentation.
     /// A composed host float that disagrees with the recovered native
     /// parameter (for example an additional unproved layer factor) cannot
@@ -9458,13 +9495,28 @@ impl RuntimeTraceApi {
             .then_some(parameter as u16)
     }
 
-    fn legacy_rgb_alpha7_draw(&self, item: &RuntimeGraphDrawItem) -> Option<u16> {
+    fn native_rgbx_parameter_draw(&self, item: &RuntimeGraphDrawItem) -> Option<u16> {
         if !self.is_legacy_rgbx_draw(item) {return None;}
-        self.native_rgbx_parameter(item)
+        if matches!(self.display_tree.kind(item.owner_object?),Some(NativeDisplayKind::BackB|NativeDisplayKind::BackF)) && item.blend_mode==0x80 {
+            // Original paired background secondary call passes literal p=0,
+            // irrespective of the object's actual primary alpha.
+            return (item.opacity==1.0).then_some(0);
+        }
+        let parameter=self.native_rgbx_parameter(item)?;
+        if matches!(item.blend_mode,0x40|0x41|0xff) {
+            let raw=self.graph_object_properties.get(&item.owner_object?)?.alpha_parameter();
+            // These are data-selector parameters, not normalized opacity.
+            // The portable decoder can synthesize format-1's unused byte;
+            // raw fourth-channel extraction needs separate source proof.
+            if !(0..=256).contains(&raw) || (item.blend_mode==0xff && parameter==3 && item.ignore_source_alpha) {
+                return None;
+            }
+        }
+        Some(parameter)
     }
 
     fn is_legacy_rgbx_draw(&self, item: &RuntimeGraphDrawItem) -> bool {
-        if !matches!(item.blend_mode,0|1|0x20) || item.rotation_degrees != 0.0
+        if !matches!(item.blend_mode,0|1|0x20|2|3|4|6|7|8|9|0x21..=0x27|0x40|0x41|0x80|0xc0|0xc1|0xf0|0xff) || item.rotation_degrees != 0.0
             || item.destination_quad.is_some() || item.width != item.src_width
             || item.height != item.src_height || item.width <= 0.0 || item.height <= 0.0
             || ![item.x, item.y, item.width, item.height, item.src_x, item.src_y]
@@ -9474,11 +9526,68 @@ impl RuntimeTraceApi {
             || !(0.0..=1.0).contains(&item.opacity) || (item.opacity * 256.0).fract() != 0.0
         { return false; }
         let Some(owner) = item.owner_object else { return false; };
+        if matches!(self.display_tree.kind(owner),Some(NativeDisplayKind::BackB|NativeDisplayKind::BackF)) {
+            // BackB uses secondary raw128 p0 then F0 (or C0/C1 sentinel).
+            // Unmasked BackF uses the clipped wrapper: normal pair
+            // secondary raw128 p0 and primary raw1, or direct sentinel
+            // raw C0/C1/128. Masked composition is a different operation.
+            let Some(background)=self.graph_object_properties.get(&owner).and_then(|p|p.background) else {return false;};
+            let backf=match background.class {
+                NativeBackgroundClass::BackB=>None,
+                NativeBackgroundClass::BackF=>{
+                    let Some(state)=background.backf else {return false;};
+                    if state.mask_resource_binding.is_some() {return false;}
+                    Some(state)
+                }
+                _=>return false,
+            };
+            if background.class.display_kind()!=self.display_tree.kind(owner).unwrap()
+                || background.active==0 || !self.graph_object_is_drawable(owner)
+                || !background.resources_are_current(|id|self.graph_resources.get(&id).map(|r|r.generation))
+            {return false;}
+            let has_secondary=matches!(background.secondary_resource_binding,Some(NativeBackgroundSecondaryResource::Bitmap{..}));
+            let (layer_id,bitmap,position)=if item.blend_mode==0x80&&has_secondary {
+                let Some(NativeBackgroundSecondaryResource::Bitmap{handle,..})=background.secondary_resource_binding else {return false;};
+                let (id,position)=backf.map_or((BACK_B_SECONDARY_LAYER_ID,(0,0)),|state|
+                    (BACK_F_SECONDARY_LAYER_ID,(state.secondary_x,state.secondary_y)));
+                (id,handle,position)
+            } else {
+                let mode=match background.secondary_resource_binding {
+                    Some(NativeBackgroundSecondaryResource::Sentinel(0x7000))=>0xc0,
+                    Some(NativeBackgroundSecondaryResource::Sentinel(0x7001))=>0xc1,
+                    Some(NativeBackgroundSecondaryResource::Bitmap{..})=>if backf.is_some(){1}else{0xf0},
+                    Some(NativeBackgroundSecondaryResource::Sentinel(0x7fff|-1)) if backf.is_some()=>{
+                        if self.graph_object_properties[&owner].transparency_parameter()==0 {0x80}else{0xc0}
+                    }
+                    _=>return false,
+                };
+                if item.blend_mode!=mode {return false;}
+                let Some((handle,_))=background.resource_binding else {return false;};
+                let position=if backf.is_some() {
+                    let Some(position)=background.integer_position() else {return false;};
+                    position
+                }else{(0,0)};
+                (owner,handle,position)
+            };
+            if item.x!=-(position.0 as f32)||item.y!=-(position.1 as f32) {return false;}
+            let Some(layer)=self.graph_layers.get(&layer_id) else {return false;};
+            let Some((key,region))=self.resource_image_region(bitmap) else {return false;};
+            return layer.owner_object==Some(owner)
+                && layer.target_surface.is_none() && layer.opacity==1.0
+                && layer.scale_x==1.0 && layer.scale_y==1.0
+                && !self.native_filters.contains_key(&layer_id)
+                && !self.native_sprite_masks.contains_key(&layer_id)
+                && !self.aux_masked_sprites.contains_key(&layer_id)
+                && self.bitmap_formats.get(&bitmap)==Some(&if item.ignore_source_alpha {1}else{2})
+                && key==item.key && layer.key==item.key
+                && item.src_x==region.x && item.src_y==region.y
+                && item.src_width==region.width && item.src_height==region.height;
+        }
         if self.display_tree.kind(owner) == Some(NativeDisplayKind::Window) {
             // push_surface_draw_items retains the actual window buffer's
             // resource, integer viewport crop, clip and quantized global *
             // own opacity. Do not accidentally admit its text or controls.
-            return self.graph_surfaces.get(&owner).is_some_and(|surface| {
+            return matches!(item.blend_mode,0|1|0x20) && self.graph_surfaces.get(&owner).is_some_and(|surface| {
                 surface.display_attached && surface.parent_surface.is_none()
                     && surface.resource_id.is_some_and(|bitmap| {
                         let format = self.bitmap_formats.get(&bitmap).copied()
@@ -9490,6 +9599,8 @@ impl RuntimeTraceApi {
         }
         let Some(layer) = self.graph_layers.get(&owner) else { return false; };
         if self.display_tree.kind(owner) != Some(NativeDisplayKind::Sprite)
+            || (matches!(item.blend_mode,2|3|4|6|7|8|9|0x21..=0x27|0x40|0x41|0x80|0xc0|0xc1|0xf0|0xff)
+                && (!self.graph_object_is_drawable(owner)||layer.opacity!=1.0))
             || layer.target_surface.is_some() || layer.scale_x != 1.0 || layer.scale_y != 1.0
             || self.native_sprite_masks.contains_key(&owner)
             || self.aux_masked_sprites.contains_key(&owner)
@@ -9558,7 +9669,7 @@ impl RuntimeTraceApi {
         self.push_surface_draw_items(&mut items);
         self.push_message_caret_draw_item(&mut items);
         let mut inactive_backgrounds = BTreeSet::new();
-        let mut backf_secondaries = Vec::new();
+        let mut background_secondaries = Vec::new();
         for (layer_id, layer) in &self.graph_layers {
             let is_link_mask = mask_owners.contains(&layer.owner_object.unwrap_or(*layer_id));
             if !is_link_mask && !self.should_draw_graph_layer(*layer_id, layer) {
@@ -9607,6 +9718,11 @@ impl RuntimeTraceApi {
             let backf_secondary = *layer_id == BACK_F_SECONDARY_LAYER_ID
                 && owner_background
                     .is_some_and(|background| background.class == NativeBackgroundClass::BackF);
+            let backf_sentinel_solid=backf_secondary&&owner_background.is_some_and(|b|
+                matches!(b.secondary_resource_binding,Some(NativeBackgroundSecondaryResource::Sentinel(0x7000|0x7001))));
+            if backf_sentinel_solid && layer.owner_object.and_then(|owner|self.native_backf_sentinel(owner))
+                .is_some_and(|(background,_)|!self.native_backf_sentinel_needs_fill(background))
+            {continue;}
             let object_opacity = if backb_secondary
                 || backf_secondary
                 || (self.native_filters.contains_key(layer_id)
@@ -9658,58 +9774,23 @@ impl RuntimeTraceApi {
                             // object's transparency a second time.
                             (1, 1.0)
                         } else if sentinel {
-                            let primary_format = background
-                                .resource_binding
-                                .and_then(|(handle, _)| self.bitmap_formats.get(&handle).copied())
-                                .unwrap_or(2);
-                            if primary_format == 1 {
-                                // Recovered format-1 C0/C1 RGB transformation
-                                // is baked into the generated opaque primary.
-                                (0x80, 1.0)
-                            } else {
-                                // Format 2 has separate alpha-aware C0/C1
-                                // routines. Retain their raw selector instead
-                                // of applying the format-1 pre-bake. The
-                                // renderer still treats these as unrecovered.
-                                let transparency = owner_properties
-                                    .map(RuntimeGraphObjectProperties::transparency_parameter)
-                                    .unwrap_or(0);
-                                let mode = match background.secondary_resource_binding {
-                                    Some(NativeBackgroundSecondaryResource::Sentinel(0x7001)) => {
-                                        0xc1
-                                    }
-                                    Some(NativeBackgroundSecondaryResource::Sentinel(0x7000)) => {
-                                        0xc0
-                                    }
-                                    Some(NativeBackgroundSecondaryResource::Sentinel(
-                                        -1 | 0x7fff,
-                                    )) if transparency != 0 => 0xc0,
-                                    _ => 0x80,
-                                };
-                                (mode, node_opacity)
-                            }
-                        } else {
-                            // Target BackF uses selector 1 here. Only the
-                            // format-1 -> format-1 branch reaches sub_40B4B0,
-                            // whose constant interpolation is represented by
-                            // the renderer's 0xF0 path. Mixed/format-2 paths
-                            // dispatch to sub_40B5D0/40B6F0/40B9B0 instead, so
-                            // retain raw selector 1 there rather than applying
-                            // the format-1 formula to the wrong pixel layout.
-                            let primary_format = background
-                                .resource_binding
-                                .and_then(|(handle, _)| self.bitmap_formats.get(&handle).copied());
-                            let secondary_format = match background.secondary_resource_binding {
-                                Some(NativeBackgroundSecondaryResource::Bitmap {
-                                    handle, ..
-                                }) => self.bitmap_formats.get(&handle).copied(),
-                                _ => None,
+                            // Original unmasked sentinel invokes the same
+                            // raw clipped bitmap router, not a pre-baked
+                            // image. Fill is a separate conditional pass.
+                            let transparency=owner_properties.map(RuntimeGraphObjectProperties::transparency_parameter).unwrap_or(0);
+                            let mode=match background.secondary_resource_binding {
+                                Some(NativeBackgroundSecondaryResource::Sentinel(0x7001))=>0xc1,
+                                Some(NativeBackgroundSecondaryResource::Sentinel(0x7000))=>0xc0,
+                                Some(NativeBackgroundSecondaryResource::Sentinel(0x7fff|-1)) if transparency!=0=>0xc0,
+                                _=>0x80,
                             };
-                            if primary_format == Some(1) && secondary_format == Some(1) {
-                                (0xf0, node_opacity)
-                            } else {
-                                (1, node_opacity)
-                            }
+                            (mode,node_opacity)
+                        } else {
+                            // Actual unmasked BackF primary invokes raw
+                            // selector 1 through the clipped bitmap router,
+                            // regardless of the independently bound secondary
+                            // format. Preserve its genuine native selector.
+                            (1,node_opacity)
                         }
                     }
                 }
@@ -9736,9 +9817,6 @@ impl RuntimeTraceApi {
                 .map(|surface| self.surface_display_opacity(surface))
                 .unwrap_or(1.0)
                 * opacity;
-            if opacity <= 0.001 && !is_link_mask {
-                continue;
-            }
             if !is_link_mask && layer.target_surface.is_some_and(|surface| {
                 self.graph_surfaces
                     .get(&surface)
@@ -9792,8 +9870,9 @@ impl RuntimeTraceApi {
             if src_width <= 0.0 || src_height <= 0.0 {
                 continue;
             }
-            let width = (src_width * layer.scale_x).abs();
-            let height = (src_height * layer.scale_y).abs();
+            let (width,height)=if backf_sentinel_solid {
+                (self.screen_width.max(1) as f32,self.screen_height.max(1) as f32)
+            } else {((src_width*layer.scale_x).abs(),(src_height*layer.scale_y).abs())};
             if width <= 0.0 || height <= 0.0 {
                 continue;
             }
@@ -9827,13 +9906,12 @@ impl RuntimeTraceApi {
                 });
             }
             let mut order_serial = self.display_order_serial(*layer_id, layer.owner_object);
-            if backf_secondary {
-                // The secondary is BackF's first pass (sub_41D590), so it
-                // takes the object's own place in the chain, the primary's,
-                // and is moved in front of the primary after sorting.
+            if backb_secondary || backf_secondary {
+                // The secondary is the object's first pass, not an
+                // independently sorted object. Pin its chain order to
+                // the primary, then explicitly order the copy first.
                 let owner = layer.owner_object.unwrap_or(*layer_id);
                 order_serial = self.display_order_serial(owner, None);
-                backf_secondaries.push((Some(owner), draw_key.to_string()));
             }
             if self.surface_controls.contains_layer(*layer_id)
                 && let Some(surface) = layer
@@ -9856,7 +9934,7 @@ impl RuntimeTraceApi {
                     order_serial = (u64::from(key & 65535) << 32) | (order_serial & 0xffff_ffff);
                 }
             }
-            items.push(RuntimeGraphDrawItem {
+            let item=RuntimeGraphDrawItem {
                 owner_object: layer.owner_object.or(Some(*layer_id)),
                 key: draw_key.to_string(),
                 x,
@@ -9880,7 +9958,26 @@ impl RuntimeTraceApi {
                 blend_mode,
                 order_serial,
                 hit_id: layer.hit_id,
-            });
+            };
+            // CDspObj's real drawable predicate checks mask/multiplier, not
+            // the generic host opacity. Positive arithmetic p=256 is full
+            // intensity (not invisible). Keep that endpoint only for the
+            // source-proven untransformed native Sprite route.
+            let visible_native_endpoint=matches!(item.blend_mode,2|3|4|6|7|8|9|0x40|0x41|0x80|0xc0|0xc1|0xff)
+                && self.native_rgbx_parameter_draw(&item)==Some(256);
+            // The real plain mode-0 0x80 router discards p altogether;
+            // a still-drawable Sprite at p256 is a copy, not hidden. F0
+            // p256 is a no-op; C0/C1 p256 are the fade endpoints.
+            // Mask/clear/channel p is not generic opacity either.
+            // Qualified direct backgrounds use the same C0/C1 endpoints.
+            // Masked/synthetic or unqualified Window paths do not.
+            if opacity <= 0.001 && !is_link_mask && !visible_native_endpoint {continue;}
+            if backb_secondary || backf_secondary {
+                // Record the actual producer role, never infer it later
+                // from a texture key (primary and secondary may alias).
+                background_secondaries.push(items.len());
+            }
+            items.push(item);
         }
         for rain in self.effects.rain_draw_instances() {
             let Some((key, region)) = self.resource_image_region(rain.resource_id) else {
@@ -9938,7 +10035,23 @@ impl RuntimeTraceApi {
         // Native CObjectManager inserts equal-depth objects after existing
         // entries. Preserve that chain order; the old reversed order is only
         // available through ETHORNELL_LEGACY_REVERSE_EQUAL_DEPTH.
-        items.retain_mut(|item| include_masks || self.apply_linked_sprite_draw(item));
+        let mut retained_secondaries=Vec::with_capacity(background_secondaries.len());
+        if background_secondaries.is_empty() {
+            items.retain_mut(|item| include_masks || self.apply_linked_sprite_draw(item));
+        } else {
+            // Filtering can remove an earlier item. Carry the exact
+            // original source-role index into the retained item sequence.
+            let (mut original,mut retained)=(0,0);
+            items.retain_mut(|item| {
+                let keep=include_masks || self.apply_linked_sprite_draw(item);
+                if keep {
+                    if background_secondaries.contains(&original) {retained_secondaries.push(retained);}
+                    retained+=1;
+                }
+                original+=1;
+                keep
+            });
+        }
         for item in &mut items {
             if !include_masks {
                 self.apply_aux_masked_mode5_draw(item);
@@ -9959,25 +10072,27 @@ impl RuntimeTraceApi {
                 }
             }
         }
-        items.sort_by_key(native_draw_order);
-        for (owner, key) in backf_secondaries {
-            let Some(secondary) = items
-                .iter()
-                .position(|item| item.owner_object == owner && item.key == key)
-            else {
-                continue;
-            };
-            let order = native_draw_order(&items[secondary]);
-            if let Some(first) = items
-                .iter()
-                .position(|item| item.owner_object == owner && native_draw_order(item) == order)
-                && first < secondary
+        if retained_secondaries.is_empty() {
+            items.sort_by_key(native_draw_order);
+            return items;
+        }
+        // Only paired backgrounds need the role receipt. Preserve the
+        // existing stable ordering of all other items; move just the
+        // exact secondary ahead of its same-owner, same-chain primary.
+        let mut indexed=items.into_iter().enumerate().collect::<Vec<_>>();
+        indexed.sort_by_key(|(_,item)|native_draw_order(item));
+        for source in retained_secondaries {
+            let Some(secondary)=indexed.iter().position(|(original,_)|*original==source) else {continue;};
+            let owner=indexed[secondary].1.owner_object;
+            let order=native_draw_order(&indexed[secondary].1);
+            if let Some(first)=indexed.iter().position(|(_,item)|item.owner_object==owner&&native_draw_order(item)==order)
+                && first<secondary
             {
-                let item = items.remove(secondary);
-                items.insert(first, item);
+                let item=indexed.remove(secondary);
+                indexed.insert(first,item);
             }
         }
-        items
+        indexed.into_iter().map(|(_,item)|item).collect()
     }
 
     fn graph_output_draw_items(&self) -> Vec<RuntimeGraphDrawItem> {
@@ -15382,13 +15497,11 @@ mod input_tests {
         call_graph(&mut api, 0x90, 0x43, &mut configure).unwrap();
 
         let layer = &api.graph_layers[&0];
-        assert_eq!(layer.key, "runtime:backf:0:primary");
+        assert_eq!(layer.key,key);
         assert_eq!((layer.width, layer.height, layer.z), (4.0, 3.0, 1152));
         assert_eq!((layer.x, layer.y), (-50.0, -50.0));
-        assert_eq!(
-            api.graph_images["runtime:backf:0:primary"].rgba,
-            vec![0, 0, 0, 255].repeat(4 * 3)
-        );
+        assert!(!api.graph_images.contains_key("runtime:backf:0:primary"));
+        assert_eq!(api.graph_images[&key].rgba,vec![255;4*3*4]);
         assert_eq!(
             api.display_tree.kind(0),
             Some(super::display_tree::NativeDisplayKind::BackF)
@@ -15412,8 +15525,9 @@ mod input_tests {
         );
         let initial = api.graph_draw_items();
         assert_eq!(initial.len(), 1);
-        assert_eq!(initial[0].blend_mode, 0x80);
-        assert_eq!(initial[0].opacity, 1.0);
+        assert_eq!(initial[0].blend_mode, 0xc0);
+        assert_eq!(initial[0].opacity, 0.0);
+        assert_eq!(api.native_rgbx_parameter_draw(&initial[0]),Some(256));
 
         let mut position = vec![Value::Int(0), Value::Int(-20), Value::Int(30)];
         call_graph(&mut api, 0x90, 0x33, &mut position).unwrap();
@@ -15616,6 +15730,59 @@ mod input_tests {
     }
 
     #[test]
+    fn graph90_43_backf_unmasked_native_pair_retains_actual_source_bytes_and_raw_selector() {
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        activate_backgrounds(&mut api);
+        for (id,format,color) in [(411,1,[190,11,80,17]),(412,2,[20,110,40,128])] {
+            let key=format!("authored:backf:{id}");
+            api.store_graph_image(key.clone(),DecodedImage{width:3,height:2,rgba:color.repeat(6)});
+            api.graph_resources.insert(id,RuntimeGraphResource::whole(key));
+            api.bitmap_formats.insert(id,format);api.bitmap_dimensions.insert(id,(3,2));
+        }
+        for (primary,secondary) in [(411,412),(412,411),(411,411),(412,412)] {
+            for p in [0,1,27,128,255,256] {
+                let args=[1,0,primary,0,1,secondary,-1,0,p].map(Value::Int).to_vec();
+                call_graph(&mut api,0x90,0x43,&mut args.clone()).unwrap();
+                api.sync_display_tree_from_runtime();
+                let items=api.graph_output_draw_items();
+                assert_eq!(items.len(),if p==256 {1}else{2});
+                assert_eq!(items[0].blend_mode,0x80);
+                assert_eq!(items[0].key,format!("authored:backf:{secondary}"),"the actual binding, not an opaque CPU copy");
+                assert_eq!((items[0].x,items[0].y),(0.0,-1.0));
+                assert_eq!(items[0].ignore_source_alpha,secondary==411);
+                assert_eq!(api.native_rgbx_parameter_draw(&items[0]),Some(0));
+                if p!=256 {
+                    assert_eq!(items[1].blend_mode,1,"native unmasked primary raw selector");
+                    assert_eq!(items[1].key,format!("authored:backf:{primary}"));
+                    assert_eq!((items[1].x,items[1].y),(-1.0,0.0));
+                    assert_eq!(items[1].ignore_source_alpha,primary==411);
+                    assert_eq!(api.native_rgbx_parameter_draw(&items[1]),Some(p as u16));
+                    let mut wrong=items[1].clone();wrong.rotation_degrees=1.0;
+                    assert!(api.native_rgbx_parameter_draw(&wrong).is_none());
+                }
+            }
+        }
+        assert!(!api.graph_images.contains_key("runtime:backf:0:primary"));
+        assert!(!api.graph_images.contains_key("runtime:backf:0:secondary"));
+        assert_eq!(api.graph_images["authored:backf:411"].rgba,[190,11,80,17].repeat(6));
+        // Sentinel and masked primary are distinct native draw branches.
+        let mut sentinel=[0,0,412,0,0,0x7001,-1,0,27].map(Value::Int).to_vec();
+        call_graph(&mut api,0x90,0x43,&mut sentinel).unwrap();
+        let sentinel_items=api.graph_output_draw_items();
+        assert!(sentinel_items.iter().any(|item|item.blend_mode==0xc1&&api.native_rgbx_parameter_draw(item)==Some(27)));
+        assert!(sentinel_items.iter().all(|item|api.native_rgbx_parameter_draw(item).is_none()||item.blend_mode==0xc1));
+        // The masked route uses a different native operation. A prior
+        // direct qualification cannot be borrowed by either masked pass.
+        api.store_graph_image("authored:backf:mask".into(),DecodedImage{width:3,height:2,rgba:[0,0,0,128].repeat(6)});
+        api.graph_resources.insert(413,RuntimeGraphResource::whole("authored:backf:mask".into()));
+        api.bitmap_formats.insert(413,3);api.bitmap_dimensions.insert(413,(3,2));
+        let mut masked=[0,0,411,0,0,412,413,0,27].map(Value::Int).to_vec();
+        call_graph(&mut api,0x90,0x43,&mut masked).unwrap();
+        assert!(api.graph_output_draw_items().iter().all(|item|api.native_rgbx_parameter_draw(item).is_none()));
+    }
+
+    #[test]
     fn graph90_43_backf_normal_secondary_uses_target_selector1_weight_and_raw_alpha_state() {
         let manager =
             crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
@@ -15657,7 +15824,7 @@ mod input_tests {
         assert_eq!(items[0].blend_mode, 0x80);
         assert_eq!(items[0].opacity, 1.0);
         assert_eq!(items[1].key, "test:backf-selector1-primary");
-        assert_eq!(items[1].blend_mode, 0xf0);
+        assert_eq!(items[1].blend_mode, 1);
         assert!((items[1].opacity - 0.75).abs() < f32::EPSILON);
 
         // sub_47B7C0 rejects an alpha above 256 (sub_497DB0) before
@@ -15745,16 +15912,15 @@ mod input_tests {
             Value::Int(64),
         ];
         call_graph(&mut api, 0x90, 0x43, &mut configure).unwrap();
-        assert_eq!(
-            api.graph_images["runtime:backf:0:secondary"].rgba,
-            vec![10, 20, 30, 255]
-        );
+        assert!(!api.graph_images.contains_key("runtime:backf:0:secondary"));
+        assert_eq!(api.graph_images["test:backf-xrgb-secondary"].rgba,vec![10,20,30,7]);
         let items = api.graph_draw_items();
         assert_eq!(items.len(), 2);
-        assert_eq!(items[0].key, "runtime:backf:0:secondary");
+        assert_eq!(items[0].key,"test:backf-xrgb-secondary");
+        assert!(items[0].ignore_source_alpha);
         assert_eq!(items[0].blend_mode, 0x80);
         assert_eq!(items[0].opacity, 1.0);
-        assert_eq!(items[1].blend_mode, 0xf0);
+        assert_eq!(items[1].blend_mode, 1);
     }
 
     #[test]
@@ -15894,7 +16060,8 @@ mod input_tests {
         // 256 - (256 * (256-64) * (256-128) >> 16) = 160.
         assert_eq!(properties.transparency_parameter(), 160);
         let items = api.graph_draw_items();
-        assert_eq!(items[1].blend_mode, 0xf0);
+        assert_eq!(items[1].blend_mode, 1);
+        assert_eq!(api.native_rgbx_parameter_draw(&items[1]),Some(160));
         assert!((items[1].opacity - 0.375).abs() < f32::EPSILON);
     }
 
@@ -15951,7 +16118,72 @@ mod input_tests {
     }
 
     #[test]
-    fn graph90_43_backf_sentinel_paths_materialize_target_black_and_white_fades() {
+    fn graph90_43_backf_unmasked_sentinel_uses_conditional_solid_and_native_pixels() {
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        activate_backgrounds(&mut api);
+        api.screen_width=3;api.screen_height=2;
+        for (id,format,color) in [(501,1,[191,11,81,17]),(502,2,[200,10,80,128])] {
+            let key=format!("authored:backf-sentinel:{id}");
+            api.store_graph_image(key.clone(),DecodedImage{width:3,height:2,rgba:color.repeat(6)});
+            api.graph_resources.insert(id,RuntimeGraphResource::whole(key));
+            api.bitmap_formats.insert(id,format);api.bitmap_dimensions.insert(id,(3,2));
+        }
+        // Fully covered main display: a format2->RGBX C1 mismatch is no-op;
+        // the original does *not* clear the full target white in this case.
+        let mut full=[0,0,502,0,0,0x7001,-1,0,27].map(Value::Int).to_vec();
+        call_graph(&mut api,0x90,0x43,&mut full).unwrap();
+        api.sync_display_tree_from_runtime();
+        let items=api.graph_output_draw_items();
+        assert_eq!(items.len(),1,"do not unconditionally fill an otherwise covered target");
+        assert_eq!(items[0].blend_mode,0xc1);
+        assert_eq!(api.native_rgbx_parameter_draw(&items[0]),Some(27));
+
+        // Partial clip leaves a white base visible. The source RGB formula
+        // combines full weighted RGB before one shift (not separate floors).
+        let mut partial=[1,0,501,0,0,0x7001,-1,0,1].map(Value::Int).to_vec();
+        call_graph(&mut api,0x90,0x43,&mut partial).unwrap();
+        api.sync_display_tree_from_runtime();
+        let items=api.graph_output_draw_items();
+        assert_eq!(items.len(),2);assert_eq!(items[0].blend_mode,0x80);
+        assert_eq!(items[1].blend_mode,0xc1);assert_eq!(api.native_rgbx_parameter_draw(&items[1]),Some(1));
+        let solid=&api.graph_images[&items[0].key];assert_eq!((solid.width,solid.height,solid.rgba.len()),(1,1,4));
+        assert_eq!(items[1].key,"authored:backf-sentinel:501");
+        assert!(!api.graph_images.contains_key("runtime:backf:0:primary"));
+        assert_eq!(api.graph_images[&items[1].key].rgba,[191,11,81,17].repeat(6));
+        let capture=super::snapshot::compose_runtime_region(&api,false,None,[0,0],(3,2));
+        let expected=[191,11,81,255,191,11,81,255,255,255,255,255].repeat(2);
+        assert_eq!(capture.rgba,expected,"exact direct native source plus conditional fill");
+        // The descriptor fill covers a larger offscreen RGB snapshot too,
+        // not just the ordinary display-sized bitmap's previous allocation.
+        let capture=super::snapshot::compose_runtime_region(&api,false,None,[0,0],(4,2));
+        assert_eq!(&capture.rgba[12..16],&[255,255,255,255]);
+        // The real script-visible RGB bitmap capture uses the same exact
+        // native operation, without a resident display or faded CPU cache.
+        call_graph(&mut api,0x90,0x11,&mut [503,4,2,1].map(Value::Int).to_vec()).unwrap();
+        assert_eq!(call_graph(&mut api,0x91,0x05,&mut [503,0,0,32767].map(Value::Int).to_vec()).unwrap(),Value::Int(0));
+        let rgb=api.graph_bitmap_pixels(503).unwrap();
+        assert_eq!(rgb.rgba,capture.rgba);
+        let white_key=items[0].key.clone();
+        let revision=api.graph_image_revision(&white_key);
+        let mut partial_again=[1,0,501,0,0,0x7001,-1,0,27].map(Value::Int).to_vec();
+        call_graph(&mut api,0x90,0x43,&mut partial_again).unwrap();
+        assert_eq!(api.graph_image_revision(&white_key),revision,"do not rebuild constant fill for fading source");
+        let mut position=[0,0,0].map(Value::Int).to_vec();
+        call_graph(&mut api,0x90,0x33,&mut position).unwrap();
+        assert_eq!(api.graph_output_draw_items().len(),1,"panning back into full coverage removes the fill");
+        for (primary,x,sentinel,p,expected) in [
+            (502,0,0x7001,27,[0,0,0,255]),(502,1,0x7001,27,[255,255,255,255]),
+            (502,0,0x7000,27,[89,4,35,255]),(502,0,-1,0,[100,5,40,255]),
+        ] {
+            let mut args=[x,0,primary,0,0,sentinel,-1,0,p].map(Value::Int).to_vec();
+            call_graph(&mut api,0x90,0x43,&mut args).unwrap();
+            assert_eq!(super::snapshot::compose_runtime_region(&api,false,None,[0,0],(1,1)).rgba,expected);
+        }
+    }
+
+    #[test]
+    fn graph90_43_backf_sentinel_paths_keep_native_raw_source_and_exact_snapshot_fades() {
         let manager =
             crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
@@ -15982,17 +16214,19 @@ mod input_tests {
             Value::Int(128),
         ];
         call_graph(&mut api, 0x90, 0x43, &mut white).unwrap();
-        assert_eq!(
-            &api.graph_images["runtime:backf:0:primary"].rgba[..4],
-            &[227, 177, 152, 255]
-        );
+        assert!(!api.graph_images.contains_key("runtime:backf:0:primary"));
+        assert_eq!(api.graph_images[key].rgba,[200,100,50,255]);
+        let output=super::snapshot::compose_runtime_region(&api,false,None,[0,0],(1,1));
+        assert_eq!(output.rgba,[227,177,152,255]);
         assert_eq!(
             &api.graph_images["runtime:backf:0:sentinel:28673"].rgba[..4],
             &[255, 255, 255, 255]
         );
         let white_items = api.graph_draw_items();
         assert_eq!(white_items.len(), 2);
-        assert!(white_items.iter().all(|item| item.opacity == 1.0));
+        assert_eq!(white_items[0].opacity,1.0);
+        assert_eq!(white_items[1].opacity,0.5);
+        assert_eq!(white_items[1].blend_mode,0xc1);
 
         let mut black = vec![
             Value::Int(0),
@@ -16006,10 +16240,9 @@ mod input_tests {
             Value::Int(128),
         ];
         call_graph(&mut api, 0x90, 0x43, &mut black).unwrap();
-        assert_eq!(
-            &api.graph_images["runtime:backf:0:primary"].rgba[..4],
-            &[100, 50, 25, 255]
-        );
+        let output=super::snapshot::compose_runtime_region(&api,false,None,[0,0],(1,1));
+        assert_eq!(output.rgba,[100,50,25,255]);
+        assert!(!api.graph_images.contains_key("runtime:backf:0:primary"));
         assert_eq!(
             &api.graph_images["runtime:backf:0:sentinel:28672"].rgba[..4],
             &[0, 0, 0, 255]
@@ -16028,10 +16261,9 @@ mod input_tests {
         ];
         call_graph(&mut api, 0x90, 0x43, &mut no_base).unwrap();
         assert!(!api.graph_layers.contains_key(&BACK_F_SECONDARY_LAYER_ID));
-        assert_eq!(
-            &api.graph_images["runtime:backf:0:primary"].rgba[..4],
-            &[100, 50, 25, 255]
-        );
+        let output=super::snapshot::compose_runtime_region(&api,false,None,[0,0],(1,1));
+        assert_eq!(output.rgba,[100,50,25,255]);
+        assert!(!api.graph_images.contains_key("runtime:backf:0:primary"));
     }
 
     #[test]
@@ -16298,6 +16530,85 @@ mod input_tests {
     }
 
     #[test]
+    fn graph90_41_backb_main_rgbx_mixed_format_router_ownership() {
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        activate_backgrounds(&mut api);
+        for (id,format,color) in [(301,1,[190,11,80,17]),(302,2,[20,110,40,128])] {
+            let key=format!("authored:backb:{id}");
+            api.store_graph_image(key.clone(),DecodedImage{width:3,height:2,rgba:color.repeat(6)});
+            api.graph_resources.insert(id,RuntimeGraphResource::whole(key));
+            api.bitmap_formats.insert(id,format);api.bitmap_dimensions.insert(id,(3,2));
+        }
+        for (primary,secondary) in [(301,302),(302,301),(301,301),(302,302)] {
+            for p in [0,1,27,128,255,256] {
+                call_graph(&mut api,0x90,0x41,&mut vec![Value::Int(primary),Value::Int(secondary),Value::Int(p)]).unwrap();
+                api.sync_display_tree_from_runtime();
+                let items=api.graph_output_draw_items();
+                assert_eq!(items.len(),if p==256 {1}else{2});
+                assert_eq!(items[0].blend_mode,0x80);
+                assert_eq!(items[0].key,format!("authored:backb:{secondary}"));
+                assert_eq!(items[0].ignore_source_alpha,secondary==301,"secondary's actual bound format, never primary's");
+                assert_eq!(api.native_rgbx_parameter_draw(&items[0]),Some(0));
+                if p!=256 {
+                    assert_eq!(items[1].blend_mode,0xf0);
+                    assert_eq!(items[1].key,format!("authored:backb:{primary}"));
+                    assert_eq!(items[1].ignore_source_alpha,primary==301);
+                    assert_eq!(api.native_rgbx_parameter_draw(&items[1]),Some(p as u16));
+                }
+            }
+        }
+        for primary in [301,302] {
+            for (sentinel,mode) in [(0x7000,0xc0),(0x7001,0xc1)] {
+                for p in [0,1,27,128,255,256] {
+                    call_graph(&mut api,0x90,0x41,&mut vec![Value::Int(primary),Value::Int(sentinel),Value::Int(p)]).unwrap();
+                    api.sync_display_tree_from_runtime();
+                    let items=api.graph_output_draw_items();
+                    assert_eq!(items.len(),1);
+                    assert_eq!(items[0].blend_mode,mode);
+                    assert_eq!(items[0].ignore_source_alpha,primary==301);
+                    assert_eq!(api.native_rgbx_parameter_draw(&items[0]),Some(p as u16));
+                    let mut transformed=items[0].clone();transformed.rotation_degrees=1.0;
+                    assert!(api.native_rgbx_parameter_draw(&transformed).is_none());
+                    let mut clipped=items[0].clone();
+                    clipped.clip=Some(super::RuntimeClipRect{x:1.0,y:0.0,width:1.0,height:2.0});
+                    assert_eq!(api.native_rgbx_parameter_draw(&clipped),Some(p as u16));
+                    clipped.clip.as_mut().unwrap().x=0.5;
+                    assert!(api.native_rgbx_parameter_draw(&clipped).is_none());
+                    let mut wrong_source=items[0].clone();wrong_source.src_x=1.0;
+                    assert!(api.native_rgbx_parameter_draw(&wrong_source).is_none());
+                    let mut wrong_format=items[0].clone();wrong_format.ignore_source_alpha=!wrong_format.ignore_source_alpha;
+                    assert!(api.native_rgbx_parameter_draw(&wrong_format).is_none());
+                    let mut wrong_key=items[0].clone();wrong_key.key="unbound".into();
+                    assert!(api.native_rgbx_parameter_draw(&wrong_key).is_none());
+                }
+            }
+        }
+        // The same texture key in both background roles, and two other
+        // nearby display owners with that very key, must not be mistaken
+        // for the secondary copy during the source-role ordering.
+        call_graph(&mut api,0x90,0x41,&mut vec![Value::Int(302),Value::Int(302),Value::Int(27)]).unwrap();
+        call_graph(&mut api,0x90,0x3a,&mut vec![Value::Int(0),Value::Int(100)]).unwrap();
+        let mut sprites=Vec::new();
+        for priority in [99,101] {
+            let Value::Int(sprite)=call_graph(&mut api,0x90,0x50,&mut vec![]).unwrap() else {panic!("Sprite");};
+            call_graph(&mut api,0x90,0x56,&mut vec![Value::Int(sprite),Value::Int(0),Value::Int(0),Value::Int(302),Value::Int(128),Value::Int(0),Value::Int(priority)]).unwrap();
+            call_graph(&mut api,0x90,0x54,&mut vec![Value::Int(sprite),Value::Int(1)]).unwrap();
+            sprites.push(sprite);
+        }
+        api.sync_display_tree_from_runtime();
+        let items=api.graph_output_draw_items();
+        assert_eq!(items.len(),4);
+        assert_eq!(items.iter().map(|i|i.owner_object).collect::<Vec<_>>(),vec![Some(sprites[0]),Some(0),Some(0),Some(sprites[1])]);
+        assert_eq!(items.iter().map(|i|i.blend_mode).collect::<Vec<_>>(),vec![0x80,0x80,0xf0,0x80]);
+        for sprite in sprites {call_graph(&mut api,0x90,0x51,&mut vec![Value::Int(sprite)]).unwrap();}
+        // Replacing a bound resource generation invalidates both BackB
+        // passes rather than letting stale or mismatched pixels be admitted.
+        api.graph_resources.insert(302,RuntimeGraphResource::whole("authored:backb:302".into()));
+        assert!(api.graph_output_draw_items().is_empty());
+    }
+
+    #[test]
     fn graph90_42_backs_uses_target_quad_seam_and_generation_checks() {
         let manager =
             crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
@@ -16473,6 +16784,41 @@ mod input_tests {
         let mut draw = vec![Value::Int(sprite), Value::Int(1)];
         call_graph(&mut api, 0x90, 0x54, &mut draw).unwrap();
         assert_eq!(api.graph_draw_items().len(), 1);
+    }
+
+    #[test]
+    fn plain_sprite_arithmetic_keeps_native_parameter_and_qualified_endpoints() {
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        for format in [1,2] {
+            let bitmap=1200+format;
+            let key=format!("authored:arithmetic:{format}");
+            api.store_graph_image(key.clone(), DecodedImage{width:3,height:1,rgba:vec![12,240,30,0, 255,2,129,128, 90,100,20,255]});
+            api.graph_resources.insert(bitmap,RuntimeGraphResource::whole(key));
+            api.bitmap_formats.insert(bitmap,format);api.bitmap_dimensions.insert(bitmap,(3,1));
+            let Value::Int(sprite)=call_graph(&mut api,0x90,0x50,&mut vec![]).unwrap() else {panic!("Sprite");};
+            for mode in [2,3,4,6,7,8,9,0x21,0x22,0x23,0x24,0x25,0x26,0x27,0x80,0xf0,0xc0,0xc1,0x40,0x41,0xff] {
+                for p in if mode==0xff {vec![0,1,2,3,4,27,128,255,256]} else {vec![0,1,27,128,255,256]} {
+                    call_graph(&mut api,0x90,0x56,&mut [sprite,-1,5,bitmap,mode,p,100].map(Value::Int).to_vec()).unwrap();
+                    call_graph(&mut api,0x90,0x54,&mut [sprite,1].map(Value::Int).to_vec()).unwrap();
+                    api.sync_display_tree_from_runtime();
+                    let item=api.graph_draw_items().into_iter().find(|i|i.owner_object==Some(sprite));
+                    if ((0x21..=0x27).contains(&mode)||mode==0xf0) && p==256 {assert!(item.is_none(),"inverted alias/F0 p256 is no-op");continue;}
+                    let item=item.unwrap_or_else(||panic!("lost drawable mode {mode} p {p} format {format}"));
+                    assert_eq!(api.native_rgbx_parameter_draw(&item),if mode==0xff&&format==1&&p==3 {None} else {Some(p as u16)},"mode {mode} p {p} format {format}");
+                    assert_eq!(item.ignore_source_alpha,format==1);
+                    assert_eq!(item.blend_mode,mode);
+                    assert_eq!(item.opacity*256.0,(256-p) as f32);
+                    let mut transformed=item.clone();transformed.rotation_degrees=1.0;
+                    assert!(api.native_rgbx_parameter_draw(&transformed).is_none());
+                }
+            }
+            // Actual native drawable gate independent of mode p: full mask
+            // must still suppress the Sprite rather than restore full intensity.
+            api.graph_object_properties.get_mut(&sprite).unwrap().mask_alpha=256;
+            assert!(!api.graph_draw_items().iter().any(|i|i.owner_object==Some(sprite)));
+            call_graph(&mut api,0x90,0x51,&mut vec![Value::Int(sprite)]).unwrap();
+        }
     }
 
     #[test]
@@ -16706,7 +17052,7 @@ mod input_tests {
         let direct=api.direct_rgbx_transition_sources(&item).expect("real same-format unfiltered mode1 requires two native source leases");
         assert_eq!(direct.mix,64);
         assert_ne!(direct.primary_key,direct.secondary_key);
-        assert!(api.legacy_rgb_alpha7_draw(&item).is_none(),"rounded cache must not masquerade as exact direct blend");
+        assert!(api.native_rgbx_parameter_draw(&item).is_none(),"rounded cache must not masquerade as exact direct blend");
 
         // sub_428380 selector 1 changes +0x240 only; the base CDspObj
         // transparency at +0xAC must remain untouched.
@@ -17036,7 +17382,7 @@ mod input_tests {
             fading_output,
             vec![
                 key.clone(),
-                "runtime:backf:0:secondary".to_string(),
+                secondary_key.clone(),
                 backf_key.clone()
             ],
             "active BackF crossfade must not promote lower-priority sprites ahead of itself"
@@ -17052,7 +17398,7 @@ mod input_tests {
         assert_eq!(
             settled_output,
             vec![
-                "runtime:backf:0:secondary".to_string(),
+                secondary_key.clone(),
                 backf_key,
                 key
             ]
@@ -34561,7 +34907,7 @@ fn push_fit_texture_command(
         opacity: 1.0,
         ignore_source_alpha: false,
         blend_mode: 128,
-        legacy_rgb_alpha7: None,
+        native_rgbx_parameter: None,
         native_rgbx_transition: None,
         rotation_degrees: 0.0,
         destination_quad: None,

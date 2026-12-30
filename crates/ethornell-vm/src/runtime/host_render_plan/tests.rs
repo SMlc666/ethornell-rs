@@ -96,7 +96,7 @@ fn draws(texture: TextureId) -> Vec<RenderCommand> {
         opacity,
         ignore_source_alpha: opaque,
         blend_mode: mode,
-        legacy_rgb_alpha7: None,
+        native_rgbx_parameter: None,
         native_rgbx_transition: None,
         rotation_degrees: angle,
         destination_quad: quad,
@@ -504,7 +504,7 @@ fn write_generated_oracle(
                 HostPlanBlend::Replace=>"replace", HostPlanBlend::SourceOver=>"source_over",
                 HostPlanBlend::Additive=>"additive",HostPlanBlend::Subtractive=>"subtractive",
                 HostPlanBlend::ConstantInterpolation=>"constant_interpolation",
-                HostPlanBlend::LegacyRgbAlpha7 | HostPlanBlend::LegacyRgbxTransition=>panic!("legacy RGBX oracle requires separate integer reference"),
+                HostPlanBlend::LegacyRgbAlpha7 | HostPlanBlend::LegacyRgbxArithmetic | HostPlanBlend::LegacyRgbxCopyInterpolation | HostPlanBlend::LegacyRgbxFade | HostPlanBlend::LegacyRgbxMaskChannel | HostPlanBlend::LegacyRgbxTransition=>panic!("legacy RGBX oracle requires separate integer reference"),
                 HostPlanBlend::Unrecovered(_)=>panic!("test fixture must use recovered blends"),
             };
             let desc = state.textures[texture].0;
@@ -521,4 +521,133 @@ fn write_generated_oracle(
     json!({"name":name,"width":plan.size()[0],"height":plan.size()[1],
         "sequence":plan.sequence().to_string(),"stream":plan.stream_id().to_string(),
         "textures":textures,"commands":commands,"expected":frame})
+}
+
+/// Independent native bitmap arithmetic reference: use the VM's recovered
+/// integer kernels, not its standalone floating affine approximation. The
+/// source-qualified final draw uses the same main RGBX bitmap router.
+// Independent original display-router C1 reference. Unlike the older
+// mutating bitmap reference, the original white-color SSE route adds full
+// 16-bit contributions before a single shift; mismatched formats return
+// without touching destination. Keep this separate from Graph90 mutation.
+fn original_display_white_rgbx(dst:&mut DecodedImage, src:&DecodedImage, sf:i32,x:i32,y:i32,p:i32) {
+    if sf!=1 {return;}
+    for iy in 0..src.height as i32 {
+        for ix in 0..src.width as i32 {
+            let (dx,dy)=(x+ix,y+iy);
+            if dx<0||dy<0||dx>=dst.width as i32||dy>=dst.height as i32 {continue;}
+            let di=(dy as usize*dst.width as usize+dx as usize)*4;
+            let si=(iy as usize*src.width as usize+ix as usize)*4;
+            for lane in 0..3 {
+                dst.rgba[di+lane]=((i32::from(src.rgba[si+lane])*(256-p)+255*p)/256) as u8;
+            }
+        }
+    }
+}
+#[test]
+fn authored_plain_rgbx_native_arithmetic_matrix() {
+    use serde_json::json;
+    use std::path::PathBuf;
+    let output=std::env::var_os("ETHORNELL_NATIVE_RGBX_FIXTURE_DIR").map(PathBuf::from);
+    if let Some(dir)=&output {std::fs::create_dir_all(dir).unwrap();}
+    let source=|variant:u32| DecodedImage {width:7,height:3,rgba:(0..21u32).flat_map(move |i| [
+        ((i*37+variant*5)%256) as u8,((255-i*11+variant*3)%256) as u8,
+        ((i*83+variant*13)%256) as u8,[0,1,2,64,127,128,253,254,255][(i as usize+variant as usize)%9]
+    ]).collect()};
+    let a=source(0);let b=source(1);
+    let base=DecodedImage {width:64,height:64,rgba:(0..64*64u32).flat_map(|i| [
+        ((i*17+203)%256) as u8,((i*21+71)%256) as u8,((i*37+19)%256) as u8,255
+    ]).collect()};
+    let mut cases=Vec::new();
+    let mut copy_cases=Vec::new();
+    let mut fade_cases=Vec::new();
+    let mut mask_channel_cases=Vec::new();
+    let mut changed_cases=0;
+    for raw in [2,3,4,6,7,8,9,0x21,0x22,0x23,0x24,0x25,0x26,0x27,0x80,0xf0,0xc0,0xc1,0x40,0x41,0xff] {
+        let copy=matches!(raw,0x80|0xf0);
+        let fade=matches!(raw,0xc0|0xc1);
+        let mask_channel=matches!(raw,0x40|0x41|0xff);
+        let mut source_a=a.clone();let mut source_b=b.clone();
+        if mask_channel {
+            // RGBX mask must ignore its unused alpha and not clear RGB black.
+            source_a.rgba[..12].copy_from_slice(&[0,0,0,255, 100,30,80,0, 0,0,0,0]);
+            // ARGB mask distinguishes a=0,1,254,255 independently of RGB.
+            source_b.rgba[..16].copy_from_slice(&[0,0,0,255, 0,100,3,0, 33,4,99,1, 7,6,5,254]);
+        }
+        let name=if copy {format!("native-rgbx-copy-interpolation-{raw:02x}")} else if fade {format!("native-rgbx-fade-{raw:02x}")} else if mask_channel {format!("native-rgbx-mask-channel-{raw:02x}")} else {format!("native-rgbx-arithmetic-{raw:02x}")};
+        let typed_blend=if copy {"legacy_rgbx_copy_interpolation"} else if fade {"legacy_rgbx_fade"} else if mask_channel {"legacy_rgbx_mask_channel"} else {"legacy_rgbx_arithmetic"};
+        let mut expected=base.clone();
+        let mut commands=vec![json!({"op":"clear","color":[0,0,0,1]})];
+        let textures=[(&base,1,"img_000000000000a201"),(&source_a,2,"img_000000000000a202"),(&source_b,3,"img_000000000000a203")];
+        let mut texture_records=Vec::new();
+        for (image,id,key) in textures {
+            let file=format!("{name}-texture-{id}.rgba");
+            if let Some(dir)=&output {std::fs::write(dir.join(&file),&image.rgba).unwrap();}
+            texture_records.push(json!({"id":id,"revision":"1","key":key,"width":image.width,"height":image.height,"file":file}));
+        }
+        commands.push(json!({"op":"texture","texture":"img_000000000000a201","texture_id":1,"revision":"1",
+            "rect":[0,0,64,64],"src":[0,0,1,1],"quad":null,"rotation_degrees":0,"clip":null,"opacity":1,
+            "ignore_source_alpha":true,"sampling":"nearest","blend":"replace","native_blend":128,"rasterized_text":false}));
+        for (sf,img,key,id,y) in [(1,&source_a,"img_000000000000a202",2,4),(2,&source_b,"img_000000000000a203",3,12)] {
+            let params=if raw==0xff {vec![0,1,2,3,4,27,128,255,256]} else {vec![0,1,27,128,255,256]};
+            for (i,p) in params.into_iter().enumerate() {
+                if raw==0xff&&sf==1&&p==3 {continue;}
+                // Negative x clips the first source; last additional draw
+                // overlaps a real previous operation to verify ordering.
+                let x=(if raw==0xff {7} else {9})*i as i32-2;
+                let untouched=expected.rgba.clone();
+                let handled=if raw==0xc1 {
+                    original_display_white_rgbx(&mut expected,img,sf,x,y,p);
+                    if sf==2 {assert_eq!(expected.rgba,untouched,"format mismatch must be no-op");}
+                    true
+                } else {super::super::bitmap_blend::blit_mode(&mut expected,1,img,sf,x,y,raw,p)};
+                // Native cut-out router accepts only ARGB source. RGBX
+                // source is an exact no-op, not an invented composition.
+                if !handled {
+                    assert!(sf==1 && matches!(raw,7|0x25));
+                    assert_eq!(expected.rgba,untouched);
+                }
+                commands.push(json!({"op":"texture","texture":key,"texture_id":id,"revision":"1","rect":[x,y,7,3],
+                    "src":[0,0,1,1],"quad":null,"rotation_degrees":0,"clip":null,"opacity":(256-p) as f32/256.0,
+                    "ignore_source_alpha":sf==1,"sampling":"nearest","blend":typed_blend,"native_blend":raw,
+                    "native_bitmap_format":sf,"native_bitmap_parameter":p,"rasterized_text":false}));
+            }
+        }
+        if raw==0xc1 {
+            let previous=expected.rgba.clone();
+            original_display_white_rgbx(&mut expected,&source_b,2,17,12,127);
+            assert_eq!(expected.rgba,previous);
+        } else {assert!(super::super::bitmap_blend::blit_mode(&mut expected,1,&source_b,2,17,12,raw,127));}
+        commands.push(json!({"op":"texture","texture":"img_000000000000a203","texture_id":3,"revision":"1","rect":[17,12,7,3],
+            "src":[0,0,1,1],"quad":null,"rotation_degrees":0,"clip":null,"opacity":129.0/256.0,
+            "ignore_source_alpha":false,"sampling":"nearest","blend":typed_blend,"native_blend":raw,
+            "native_bitmap_format":2,"native_bitmap_parameter":127,"rasterized_text":false}));
+        // RGBX's unused fourth byte is not output coverage. The resident
+        // presentation keeps its clear alpha; compare every displayed RGB
+        // and opaque presentation alpha byte, including untouched pixels.
+        for p in expected.rgba.chunks_exact_mut(4){p[3]=255;}
+        assert_ne!(expected.rgba,base.rgba,"meaningful arithmetic case {raw}");changed_cases+=1;
+        let file=format!("{name}-native-rgbx.rgba");
+        if let Some(dir)=&output {std::fs::write(dir.join(&file),&expected.rgba).unwrap();}
+        let row=json!({"name":name,"width":64,"height":64,"sequence":changed_cases.to_string(),"stream":"241",
+            "textures":texture_records,"commands":commands,"expected":file,"submission":{"draw_lists":1,"draw_calls":1,
+                "dispatches":match raw {0xf0=>11,0xc1=>6,0xff=>18,_=>13}}});
+        if copy {copy_cases.push(row);} else if fade {fade_cases.push(row);} else if mask_channel {mask_channel_cases.push(row);} else {cases.push(row);}
+    }
+    assert_eq!(changed_cases,21);
+    assert_eq!(cases.len(),14); assert_eq!(copy_cases.len(),2); assert_eq!(fade_cases.len(),2); assert_eq!(mask_channel_cases.len(),3);
+    if let Some(dir)=output {
+        std::fs::write(dir.join("arithmetic_matrix.json"),serde_json::to_vec_pretty(&json!({
+            "schema":"ethornell.native-rgbx-arithmetic-oracle.v1","reference_backend":"native_bitmap_blend","cases":cases
+        })).unwrap()).unwrap();
+        std::fs::write(dir.join("copy_interpolation_matrix.json"),serde_json::to_vec_pretty(&json!({
+            "schema":"ethornell.native-rgbx-copy-interpolation-oracle.v1","reference_backend":"native_bitmap_blend","cases":copy_cases
+        })).unwrap()).unwrap();
+        std::fs::write(dir.join("fade_matrix.json"),serde_json::to_vec_pretty(&json!({
+            "schema":"ethornell.native-rgbx-fade-oracle.v1","reference_backend":"native_display_router_math","cases":fade_cases
+        })).unwrap()).unwrap();
+        std::fs::write(dir.join("mask_channel_matrix.json"),serde_json::to_vec_pretty(&json!({
+            "schema":"ethornell.native-rgbx-mask-channel-oracle.v1","reference_backend":"native_bitmap_blend","cases":mask_channel_cases
+        })).unwrap()).unwrap();
+    }
 }

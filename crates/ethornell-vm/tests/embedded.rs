@@ -361,7 +361,17 @@ fn authored_runtime_wgpu_timed_fixture() {
     let fnv = archive.iter().fold(0xcbf29ce484222325u64, |h, b| {
         (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
     });
-    assert_eq!(fnv, 0xe87239360c003d98);
+    // Preserve the previous portable Raw128 archive and reference exactly.
+    // A separately identified authored native F0 fade uses the real integer
+    // interpolation selector; these even p steps happen to be equivalent
+    // in the independent WGPU reference. Odd p/alpha cases are covered by
+    // the separate native bitmap oracle, not an approximation here.
+    let profile=std::env::var("ETHORNELL_TIMED_VM_PROFILE").unwrap_or_else(|_|"portable-raw128".into());
+    let sha=match profile.as_str() {
+        "portable-raw128" => { assert_eq!(fnv,0xe87239360c003d98); "accd004b88ae2838505c5c8feb81e8287459676ef8dbcd47ea9602d324c1e620" },
+        "native-f0" => { assert_eq!(fnv,0x07362182287203a8); "7a6a7973d259ad489a25646c68627ec165458961c11828cc9e1b7acb008d49cc" },
+        _ => panic!("unqualified timed reference profile"),
+    };
     fs::create_dir(&output).unwrap();
     let instance = wgpu::Instance::default();
     let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
@@ -461,12 +471,12 @@ fn authored_runtime_wgpu_timed_fixture() {
         serde_json::to_vec(&serde_json::json!({
             "backend": "Vulkan",
             "source": "HostRuntime.render_to",
-            "archive_sha256": "accd004b88ae2838505c5c8feb81e8287459676ef8dbcd47ea9602d324c1e620",
+            "archive_sha256": sha,
             "width": W, "height": H, "step_ms": 16, "vm_steps": 13,
             "dirty_ticks": DIRTY,
         }))
         .unwrap(),
     )
     .unwrap();
-    println!("ETHORNELL_TIMED_RUNTIME_WGPU=PASS VM_STEPS=13 DIRTY_FRAMES=10 EXACT_RGBA VULKAN");
+    println!("ETHORNELL_TIMED_RUNTIME_WGPU=PASS VM_STEPS=13 DIRTY_FRAMES=10 EXACT_RGBA VULKAN PROFILE={profile}");
 }

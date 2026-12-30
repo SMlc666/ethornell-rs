@@ -26,11 +26,6 @@ enum BackfModeSig {
         extra_control: i32,
     },
     MaskedOtherFormat,
-    Sentinel {
-        sentinel: i32,
-        transparency: i32,
-    },
-    OpaqueView,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -784,13 +779,11 @@ impl RuntimeTraceApi {
             }
         };
 
-        // Target format 1 is the XRGB-style path. Its high byte is copied as
-        // payload by the software routines but is not source-alpha coverage.
-        // The GPU compatibility renderer does interpret byte 3 as alpha, so
-        // only for a format-1 secondary carrying non-opaque legacy bytes,
-        // materialize a BackF-local opaque view. This keeps selector 128 as a
-        // true copy without mutating the source bitmap or changing generation.
-        if secondary_image.is_some()
+        // The direct unmasked pair now presents its actual XRGB source
+        // using typed ignore-source-alpha; do not allocate an opaque copy.
+        // Keep the distinct masked branch's existing materialization until
+        // that native specialized path is independently recovered.
+        if mask!=-1 && secondary_image.is_some()
             && self.bitmap_formats.get(&secondary).copied() == Some(1)
             && let Some(mut image) = self.graph_bitmap_image(secondary)
         {
@@ -901,24 +894,15 @@ impl RuntimeTraceApi {
                 },
             );
         } else if matches!(secondary, 0x7000 | 0x7001) {
-            // sub_41D590 uses 0x7000/0x7001 as black/white sentinel
-            // backgrounds. It conditionally clears only when the primary
-            // fails to cover the current draw context; materializing the
-            // solid layer unconditionally is equivalent because the primary
-            // pass is opaque wherever it covers that layer.
-            let width = self.screen_width.max(1) as u32;
-            let height = self.screen_height.max(1) as u32;
-            let channel: u8 = if secondary == 0x7001 { 0xff } else { 0x00 };
-            let key = format!("runtime:backf:{object}:sentinel:{secondary}");
-            self.store_graph_image(
-                key.clone(),
-                DecodedImage {
-                    width,
-                    height,
-                    rgba: [channel, channel, channel, 0xff]
-                        .repeat(width as usize * height as usize),
-                },
-            );
+            // A sentinel solid is a constant fill, not a screen-sized
+            // CPU image. The unmasked primary decides whether it is drawn
+            // from actual current bitmap coverage. Masked behavior remains
+            // a separate source operation and uses this same solid texture.
+            let channel: u8 = if secondary==0x7001 {0xff}else{0};
+            let key=format!("runtime:backf:{object}:sentinel:{secondary}");
+            if !self.graph_images.contains_key(&key) {
+                self.store_graph_image(key.clone(),DecodedImage{width:1,height:1,rgba:vec![channel,channel,channel,255]});
+            }
             owned_layers.insert(BACK_F_SECONDARY_LAYER_ID);
             self.graph_layers.insert(
                 BACK_F_SECONDARY_LAYER_ID,
@@ -929,8 +913,8 @@ impl RuntimeTraceApi {
                     target_surface: None,
                     x: 0.0,
                     y: 0.0,
-                    width: width as f32,
-                    height: height as f32,
+                    width: 1.0,
+                    height: 1.0,
                     src_x: 0.0,
                     src_y: 0.0,
                     opacity: 1.0,
@@ -940,8 +924,8 @@ impl RuntimeTraceApi {
                     transform_x: 0.0,
                     transform_y: 0.0,
                     transform_z: 0,
-                    scale_x: 1.0,
-                    scale_y: 1.0,
+                    scale_x:self.screen_width.max(1) as f32,
+                    scale_y:self.screen_height.max(1) as f32,
                     rotation_degrees: 0.0,
                     clip: None,
                 },
@@ -1258,134 +1242,15 @@ impl RuntimeTraceApi {
                     });
                     Some((out, cache_entry))
                 }
-            } else if let Some(NativeBackgroundSecondaryResource::Sentinel(sentinel)) =
-                background.secondary_resource_binding
-            {
-                let toward_white = sentinel == 0x7001;
-                let needs_black_fade = matches!(sentinel, 0x7000) || transparency != 0;
-                if primary_format != 1 || !(toward_white || needs_black_fade) {
-                    if self.graph_bitmap_pixels(primary).is_none() {
-                        clear_backf_layer(self);
-                        return Ok(());
-                    }
-                    None
-                } else {
-                    let mode = BackfModeSig::Sentinel {
-                        sentinel,
-                        transparency,
-                    };
-                    if let (Some(psig), Some(cached)) =
-                        (primary_sig.as_ref(), self.backf_primary_cache.get(&object))
-                        && cached.primary == *psig
-                        && cached.primary_format == primary_format
-                        && cached.mode == mode
-                        && self.graph_images.contains_key(&key)
-                    {
-                        let (w, h) = (cached.width, cached.height);
-                        sync_runtime_layer(self, w, h, key);
-                        return Ok(());
-                    }
-                    let existing = self.graph_images.remove(&key);
-                    let Some(primary_image) = self.graph_bitmap_pixels(primary) else {
-                        clear_backf_layer(self);
-                        return Ok(());
-                    };
-                    let inverse = 256 - transparency;
-                    let bias = if toward_white {
-                        (255 * transparency) >> 8
-                    } else {
-                        0
-                    };
-                    let mut rgb_lut = [0u8; 256];
-                    for c in 0..256usize {
-                        rgb_lut[c] = ((((c as i32) * inverse) >> 8) + bias).clamp(0, 255) as u8;
-                    }
-                    let mut out = match existing {
-                        Some(buf)
-                            if buf.width == primary_image.width
-                                && buf.height == primary_image.height
-                                && buf.rgba.len() == primary_image.rgba.len() =>
-                        {
-                            buf
-                        }
-                        _ => DecodedImage {
-                            width: primary_image.width,
-                            height: primary_image.height,
-                            rgba: vec![0; primary_image.rgba.len()],
-                        },
-                    };
-                    let dst_px = out.rgba.as_chunks_mut::<4>().0;
-                    let src_px = primary_image.rgba.as_chunks::<4>().0;
-                    for (dst, src) in dst_px.iter_mut().zip(src_px.iter()) {
-                        dst[0] = rgb_lut[usize::from(src[0])];
-                        dst[1] = rgb_lut[usize::from(src[1])];
-                        dst[2] = rgb_lut[usize::from(src[2])];
-                        dst[3] = 0xff;
-                    }
-                    let cache_entry = primary_sig.map(|psig| BackfPrimaryCache {
-                        primary: psig,
-                        primary_format,
-                        mode,
-                        width: out.width,
-                        height: out.height,
-                        rgb_preserved: false,
-                    });
-                    Some((out, cache_entry))
-                }
             } else {
-                let secondary_format = match background.secondary_resource_binding {
-                    Some(NativeBackgroundSecondaryResource::Bitmap { handle, .. }) => {
-                        self.bitmap_formats.get(&handle).copied().unwrap_or(2)
-                    }
-                    _ => 2,
-                };
-                if primary_format == 1 && secondary_format != 1 {
-                    let mode = BackfModeSig::OpaqueView;
-                    if let (Some(psig), Some(cached)) =
-                        (primary_sig.as_ref(), self.backf_primary_cache.get(&object))
-                        && cached.primary == *psig
-                        && cached.primary_format == primary_format
-                        && cached.mode == mode
-                        && self.graph_images.contains_key(&key)
-                    {
-                        let (w, h) = (cached.width, cached.height);
-                        sync_runtime_layer(self, w, h, key);
-                        return Ok(());
-                    }
-                    let Some(primary_image) = self.graph_bitmap_pixels(primary) else {
-                        clear_backf_layer(self);
-                        return Ok(());
-                    };
-                    let needs_opaque_view = primary_image
-                        .rgba
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .any(|pixel| pixel[3] != 0xff);
-                    if needs_opaque_view {
-                        let mut out = primary_image.into_owned();
-                        for pixel in out.rgba.as_chunks_mut::<4>().0 {
-                            pixel[3] = 0xff;
-                        }
-                        let cache_entry = primary_sig.map(|psig| BackfPrimaryCache {
-                            primary: psig,
-                            primary_format,
-                            mode,
-                            width: out.width,
-                            height: out.height,
-                            rgb_preserved: false,
-                        });
-                        Some((out, cache_entry))
-                    } else {
-                        None
-                    }
-                } else {
-                    if self.graph_bitmap_pixels(primary).is_none() {
-                        clear_backf_layer(self);
-                        return Ok(());
-                    }
-                    None
+                // The exact unmasked pair or sentinel borrows its actual
+                // bound source. Format1's unused fourth byte is not opacity;
+                // source metadata, rather than a CPU opaque copy, says so.
+                if self.resource_image_region(primary).is_none() {
+                    clear_backf_layer(self);
+                    return Ok(());
                 }
+                None
             };
 
         if let Some((image, cache_entry)) = runtime_result {

@@ -393,7 +393,7 @@ impl PacketPresenter {
                     opacity,
                     ignore_source_alpha,
                     blend_mode,
-                    legacy_rgb_alpha7,
+                    native_rgbx_parameter,
                     native_rgbx_transition,
                     ..
                 } => {
@@ -408,8 +408,16 @@ impl PacketPresenter {
                         { return Err(error("invalid native direct RGBX transition source")); }
                         used.insert(transition.secondary_texture);
                         HostPlanBlend::LegacyRgbxTransition
-                    } else if legacy_rgb_alpha7.is_some() && matches!(blend_mode, 0 | 1 | 0x20) {
+                    } else if native_rgbx_parameter.is_some() && matches!(blend_mode, 0 | 1 | 0x20) {
                         HostPlanBlend::LegacyRgbAlpha7
+                    } else if native_rgbx_parameter.is_some() && matches!(blend_mode, 2|3|4|6|7|8|9|0x21..=0x27) {
+                        HostPlanBlend::LegacyRgbxArithmetic
+                    } else if native_rgbx_parameter.is_some() && matches!(blend_mode,0x80|0xf0) {
+                        HostPlanBlend::LegacyRgbxCopyInterpolation
+                    } else if native_rgbx_parameter.is_some() && matches!(blend_mode,0xc0|0xc1) {
+                        HostPlanBlend::LegacyRgbxFade
+                    } else if native_rgbx_parameter.is_some() && matches!(blend_mode,0x40|0x41|0xff) {
+                        HostPlanBlend::LegacyRgbxMaskChannel
                     } else {
                         native_plan_blend(blend_mode, opacity, image.opaque || ignore_source_alpha)
                     };
@@ -502,7 +510,7 @@ impl PacketPresenter {
                             opacity: 1.0,
                             ignore_source_alpha: false,
                             blend_mode: 1,
-                            legacy_rgb_alpha7: None,
+                            native_rgbx_parameter: None,
                             native_rgbx_transition: None,
                             rotation_degrees: 0.0,
                             destination_quad: None,

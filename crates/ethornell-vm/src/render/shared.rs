@@ -163,8 +163,10 @@ impl TextCacheKey {
     }
 }
 
-/// Real native pixel path, independent of the GPU driver. Unknown selectors
-/// remain visible: a strict external host must not relabel them as source-over.
+/// Logical pixel operation, independent of the GPU driver. LegacyRgbx
+/// variants carry an original-source-qualified exact integer native path;
+/// generic variants are portable logical controls, not proof of every
+/// original format/geometry. Unknown selectors remain explicitly unrecovered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostPlanBlend {
     Replace,
@@ -175,6 +177,14 @@ pub enum HostPlanBlend {
     /// Exact native format-1 or format-2 plain bitmap blit into the RGBX display. This
     /// requires integer, destination-dependent 7-bit RGB arithmetic.
     LegacyRgbAlpha7,
+    /// Exact native destination-dependent integer arithmetic, qualified by the plain Sprite producer.
+    LegacyRgbxArithmetic,
+    /// Exact plain RGBX copy (0x80) or native Q7 interpolation (0xF0).
+    LegacyRgbxCopyInterpolation,
+    /// Exact source-qualified plain fade-to-black (0xC0) or white (0xC1).
+    LegacyRgbxFade,
+    /// Exact plain mask/rect clear (0x40/0x41) and qualified channel operation (0xFF).
+    LegacyRgbxMaskChannel,
     /// Exact direct native mode-1 two-ARGB-source interpolation into RGBX.
     /// Premultiplication/truncation precede the destination blend; a rounded
     /// intermediate RGBA texture is not equivalent.
@@ -227,9 +237,9 @@ pub enum RenderCommand {
         /// to dedicated pipelines; unknown values retain ordinary alpha.
         blend_mode: i32,
         /// The native graph producer proved the exact format-1/2 to RGBX plain
-        /// sprite path, with the authoritative native integer parameter;
+        /// sprite operation, with the authoritative mode-specific integer parameter;
         /// never inferred from the selector number or rounded host opacity.
-        legacy_rgb_alpha7: Option<u16>,
+        native_rgbx_parameter: Option<u16>,
         /// Two actual immutable source textures for the native direct branch.
         native_rgbx_transition: Option<NativeRgbxTransition>,
         rotation_degrees: f32,

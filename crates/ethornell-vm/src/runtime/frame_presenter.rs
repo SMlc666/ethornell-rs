@@ -388,7 +388,7 @@ fn compose_commands(
         // Preserve the recovered BackF exception for projected Sprite 5/6:
         // stable renderer z sorting must not undo native display-tree order.
         flattened_z = item.z.max(flattened_z);
-        commands.push(texture_command(&item, texture, graph_render_z(flattened_z), api.legacy_rgb_alpha7_draw(&item)));
+        commands.push(texture_command(&item, texture, graph_render_z(flattened_z), api.native_rgbx_parameter_draw(&item)));
     }
     for node in api
         .text_nodes
@@ -582,7 +582,7 @@ fn texture_command(
     item: &crate::runtime::graph::RuntimeGraphDrawItem,
     texture: &TextureHandle,
     z: i32,
-    legacy_rgb_alpha7: Option<u16>,
+    native_rgbx_parameter: Option<u16>,
 ) -> RenderCommand {
     RenderCommand::DrawTexture {
         texture: texture.id,
@@ -597,7 +597,7 @@ fn texture_command(
         opacity: item.opacity,
         ignore_source_alpha: item.ignore_source_alpha,
         blend_mode: item.blend_mode,
-        legacy_rgb_alpha7,
+        native_rgbx_parameter,
         native_rgbx_transition: None,
         rotation_degrees: item.rotation_degrees,
         destination_quad: item.destination_quad,

@@ -901,6 +901,26 @@ pub(crate) fn blit_fade_to_white(
     true
 }
 
+/// Newer native display-router C1 literal-white operation, separate
+/// from the older script bitmap mutation reference above. The original
+/// requires equal formats, combines the full unsigned contributions
+/// before shifting, and copies the source's fourth lane. RGBX displays
+/// separately keep their opaque presentation alpha.
+pub(crate) fn blit_display_white(
+    destination:&mut DecodedImage, destination_format:i32, source:&DecodedImage,
+    source_format:i32, x:i32,y:i32,parameter:i32,
+)->bool {
+    if !matches!(destination_format,1|2)||!matches!(source_format,1|2)||!(0..=256).contains(&parameter) {return false;}
+    if source_format!=destination_format {return true;}
+    for_each_pixel(destination,source,x,y,|s,d|{
+        for lane in 0..3 {
+            d[lane]=((i32::from(s[lane])*(256-parameter)+255*parameter)>>8) as u8;
+        }
+        d[3]=s[3];
+    });
+    true
+}
+
 /// Mode 0xFF (`sub_413900`): `p >= 4` is mode 0; otherwise one source channel
 /// is written as an opaque pixel (`sub_413930`). `p` selects the target's
 /// dword byte: 0 = blue, 1 = green, 2 = red (kept in place), 3 = alpha copied
@@ -1296,6 +1316,25 @@ mod tests {
             width: pixels.len() as u32,
             height: 1,
             rgba: pixels.concat(),
+        }
+    }
+
+    #[test]
+    fn native_display_white_same_format_combines_before_shift_and_keeps_alpha() {
+        let src=DecodedImage{width:3,height:1,rgba:vec![191,11,81,17, 201,111,55,128, 20,30,40,255]};
+        let original=DecodedImage{width:3,height:1,rgba:vec![90;12]};
+        for sf in [1,2] {
+            for df in [1,2] {
+                for p in [0,1,27,128,255,256] {
+                    let mut dst=original.clone();
+                    assert!(blit_display_white(&mut dst,df,&src,sf,0,0,p));
+                    if sf!=df {assert_eq!(dst,original);continue;}
+                    for (d,s) in dst.rgba.chunks_exact(4).zip(src.rgba.chunks_exact(4)) {
+                        assert_eq!(&d[..3],&s[..3].iter().map(|v|((i32::from(*v)*(256-p)+255*p)>>8) as u8).collect::<Vec<_>>());
+                        assert_eq!(d[3],s[3]);
+                    }
+                }
+            }
         }
     }
 
