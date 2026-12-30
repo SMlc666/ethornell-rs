@@ -69,7 +69,7 @@ impl RuntimeTraceApi {
         self.surface_text_states.remove(&bitmap);
         self.surface_text_buffers.remove(&bitmap);
         self.detach_graph_surface_relations(bitmap);
-        self.effects.remove_bitmap(bitmap);
+        self.release_native_effect_bitmap(bitmap);
         let prev_res = self.graph_resources.remove(&bitmap);
         self.graph_bindings.remove(&bitmap);
         self.graph_config.bitmap_priorities.remove(&bitmap);

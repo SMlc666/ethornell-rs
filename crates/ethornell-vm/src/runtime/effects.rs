@@ -248,8 +248,9 @@ impl RuntimeEffects {
 
     pub(crate) fn create_displacement_map(&mut self, bitmap: i32, width: u32, height: u32) {
         self.vector_revision = self.vector_revision.wrapping_add(1);
-        self.displacement_maps
-            .insert(bitmap, DisplacementMap::blank(width, height));
+        let mut map=DisplacementMap::blank(width,height);
+        map.revision=self.vector_revision;
+        self.displacement_maps.insert(bitmap,map);
     }
 
     pub(crate) fn remove_bitmap(&mut self, bitmap: i32) {
@@ -270,7 +271,8 @@ impl RuntimeEffects {
             }
         }
         match self.displacement_maps.get(&source).cloned() {
-            Some(map) => {
+            Some(mut map) => {
+                map.revision=self.vector_revision;
                 self.displacement_maps.insert(destination, map);
             }
             None => {
@@ -289,6 +291,8 @@ impl RuntimeEffects {
         }
         if let Some(map) = self.displacement_maps.get_mut(&bitmap) {
             map.samples.fill([0, 0]);
+            map.native_exact=true;
+            map.revision=self.vector_revision;
             cleared = true;
         }
         cleared
@@ -347,6 +351,8 @@ impl RuntimeEffects {
             && let Some(destination) = self.displacement_maps.get_mut(&destination)
         {
             destination.blit(&source, x, y);
+            destination.native_exact &= source.native_exact;
+            destination.revision=self.vector_revision;
             copied = true;
         }
         copied
@@ -373,7 +379,30 @@ impl RuntimeEffects {
             0x17 => map.radial_warp(parameters),
             _ => return false,
         }
+        if effect!=0x10 { map.native_exact=false; }
+        map.revision=self.vector_revision;
         true
+    }
+
+    pub(super) fn native_displacement_exact(&self,bitmap:i32)->bool{
+        self.displacement_maps.get(&bitmap).is_some_and(|map|map.native_exact)
+    }
+
+    /// A format-4 map is raw signed little-endian X/Y words, not
+    /// rendered RGBA. Preserve all four bytes and its own revision.
+    pub(super) fn native_displacement_revision(&self,bitmap:i32)->Option<u64>{
+        self.displacement_maps.get(&bitmap).map(|map|map.revision)
+    }
+
+    pub(super) fn native_displacement_table(&self,bitmap:i32)->Option<DecodedImage>{
+        let map=self.displacement_maps.get(&bitmap)?;
+        if map.width==0||map.height==0||map.width>8192||map.height>8192{return None;}
+        let mut rgba=Vec::with_capacity(map.samples.len().checked_mul(4)?);
+        for sample in &map.samples{
+            rgba.extend_from_slice(&sample[0].to_le_bytes());
+            rgba.extend_from_slice(&sample[1].to_le_bytes());
+        }
+        Some(DecodedImage{width:map.width,height:map.height,rgba})
     }
 
     pub(crate) fn warp_displacement_map(
@@ -630,6 +659,8 @@ struct VectorMap {
 struct DisplacementMap {
     width: u32,
     height: u32,
+    revision:u64,
+    native_exact:bool,
     samples: Vec<[i16; 2]>,
 }
 
@@ -638,6 +669,8 @@ impl DisplacementMap {
         Self {
             width,
             height,
+            revision:0,
+            native_exact:true,
             samples: vec![[0, 0]; width as usize * height as usize],
         }
     }
@@ -646,6 +679,22 @@ impl DisplacementMap {
         let [center_x, center_y, width_scale, height_scale, ..] = parameters else {
             return;
         };
+        // Native Graph91:10 rejects either zero span before entering the
+        // kernel. Its unsigned accumulator/divide and low-word store
+        // are intentional; saturating to i16 changes out-of-range maps.
+        self.native_exact=*width_scale!=0&&*height_scale!=0;
+        if self.native_exact && self.width!=0 && self.height!=0 {
+            let axis=|i:u32,center:i32,span:i32,n:u32|{
+                let ratio=i.wrapping_mul(span as u32).wrapping_shl(4)/n;
+                ratio.wrapping_add((center as u32).wrapping_sub(i).wrapping_shl(4)) as i16
+            };
+            let xs:Vec<_>=(0..self.width).map(|x|axis(x,*center_x,*width_scale,self.width)).collect();
+            for y in 0..self.height {
+                let dy=axis(y,*center_y,*height_scale,self.height);
+                for (x,&dx) in xs.iter().enumerate(){self.samples[y as usize*self.width as usize+x]=[dx,dy];}
+            }
+            return;
+        }
         let width = self.width.max(1) as i64;
         let height = self.height.max(1) as i64;
         for y in 0..self.height as i64 {
@@ -1343,6 +1392,28 @@ mod tests {
             effects.displacement_map(4).unwrap().samples,
             effects.displacement_map(3).unwrap().samples
         );
+    }
+
+    #[test]
+    fn native_format_four_zoom_wraps_full_words_and_preserves_qualification() {
+        let mut effects = RuntimeEffects::default();
+        effects.create_displacement_map(7,3,2);
+        let args=[i32::MIN+1,i32::MAX,-4000,3000,7].map(Value::Int);
+        assert!(effects.configure_displacement_map(0x10,&args));
+        assert!(effects.native_displacement_exact(7));
+        assert_eq!(effects.displacement_map(7).unwrap().samples,
+            [[-17536,1536],[4288,1536],[4266,1536],[-17536,1528],[4288,1528],[4266,1528]]);
+        let original=effects.native_displacement_revision(7).unwrap();
+        effects.clone_bitmap(8,7);
+        assert!(effects.native_displacement_exact(8));
+        assert_ne!(effects.native_displacement_revision(8),Some(original));
+        assert!(effects.configure_displacement_map(0x11,&[Value::Int(4),Value::Int(8)]));
+        assert!(!effects.native_displacement_exact(8));
+        assert!(effects.copy_vector_map(7,8,0,0));
+        assert!(!effects.native_displacement_exact(7));
+        assert!(effects.clear_vector_map(7));
+        assert!(effects.native_displacement_exact(7));
+        assert_eq!(effects.native_displacement_table(7).unwrap().rgba,vec![0;24]);
     }
 
     #[test]

@@ -699,7 +699,11 @@ pub(super) fn capture_runtime_region(
         return Err(missing());
     }
     api.clear_bitmap_text(bitmap);
-    if api.native_host_plan_enabled{api.refresh_pending_vm_effect_sources();api.refresh_native_transition_sources();}
+    if api.native_host_plan_enabled{
+        api.refresh_pending_vm_effect_sources();
+        api.refresh_native_transition_sources();
+        api.refresh_native_selected_backgrounds();
+    }
     api.refresh_aux_masked_mode5_sprites();
     api.refresh_linked_sprite_masks();
     api.refresh_native_sprite_filters();
@@ -766,7 +770,7 @@ fn draw_runtime_region(
         // same source operation on demand. Ordinary strict GPU presentation
         // never enters this CPU snapshot path or materializes a faded copy.
         if composite_direct_backf_mask(api,out,src,&item,origin)||composite_direct_backf_sentinel(api,out,src,&item,origin)
-            ||composite_native_horizontal_filter(api,out,src,&item,origin)
+            ||composite_native_horizontal_filter(api,out,src,&item,origin)||composite_native_mosaic(api,out,src,&item,origin)||composite_native_displacement(api,out,src,&item,origin)
             ||composite_native_mode1(api,out,src,&item,origin)||composite_native_sprite_mask(api,out,src,&item,origin)||composite_native_sprite_vector(api,out,src,&item,origin)||composite_native_fixed16_sprite(api,out,src,&item,origin) {continue;}
         let item = translated_item(item, origin);
         composite_runtime_item(out, src, &item);
@@ -1239,6 +1243,104 @@ fn composite_native_horizontal_filter(api:&RuntimeTraceApi,out:&mut DecodedImage
     for y in y0 as usize..y1 as usize{for x in x0 as usize..x1 as usize{
         out.rgba[(y*out.width as usize+x)*4+3]=255;
     }}
+    true
+}
+
+/// Source-qualified BackDST Graph91 screenshot. Each original native
+/// descriptor is translated/clipped together and then sampled against
+/// its *clipped* source bounds. No output intermediate is retained.
+fn composite_native_displacement(api:&RuntimeTraceApi,out:&mut DecodedImage,src:&DecodedImage,item:&RuntimeGraphDrawItem,origin:[i32;2])->bool{
+    let Some(owner)=item.owner_object else{return false;};
+    if !api.native_host_plan_enabled||api.display_tree.kind(owner)!=Some(super::display_tree::NativeDisplayKind::BackDst){return false;}
+    if item.key==super::native_background::BACK_INACTIVE_FILL_KEY{clear_region(out);return true;}
+    let Some(sources)=api.native_backdst_draw(item) else{
+        record_raster_error("Unqualified native BackDST capture");return true;
+    };
+    let item=translated_item(item.clone(),origin);
+    let (mut x0,mut y0)=(item.x.max(0.0),item.y.max(0.0));
+    let (mut x1,mut y1)=((item.x+item.width).min(out.width as f32),(item.y+item.height).min(out.height as f32));
+    if let Some(clip)=item.clip{x0=x0.max(clip.x);y0=y0.max(clip.y);x1=x1.min(clip.x+clip.width);y1=y1.min(clip.y+clip.height);}
+    if x1<=x0||y1<=y0{return true;}
+    let (w,h)=((x1-x0) as i32,(y1-y0) as i32);
+    let (mx,my)=((x0-item.x) as i32,(y0-item.y) as i32);
+    let (sx,sy)=(item.src_x as i32+mx,item.src_y as i32+my);
+    let map=sources.map.and_then(|id|api.graph_images.get(&RuntimeTraceApi::native_displacement_key(id)));
+    let other=sources.other.and_then(|id|api.graph_images.get(&RuntimeTraceApi::native_displacement_key(id)));
+    // A clipped source is a separate descriptor. Do not sample the
+    // original full allocation beyond its actual clipped edges.
+    if sx<0||sy<0||sx+w>src.width as i32||sy+h>src.height as i32||mx<0||my<0
+        ||sources.map.is_some()!=map.is_some()||sources.other.is_some()!=other.is_some()
+        ||[map,other].into_iter().flatten().any(|m|mx+w>m.width as i32||my+h>m.height as i32){
+        record_raster_error("Native BackDST capture descriptor differs");return true;
+    }
+    let words=|m:&DecodedImage,x:i32,y:i32|{
+        let at=((my+y) as usize*m.width as usize+(mx+x) as usize)*4;
+        [i16::from_le_bytes([m.rgba[at],m.rgba[at+1]]),i16::from_le_bytes([m.rgba[at+2],m.rgba[at+3]])]
+    };
+    let get=|x:i32,y:i32,c:usize|if x>=0&&y>=0&&x<w&&y<h{
+        i32::from(src.rgba[((sy+y) as usize*src.width as usize+(sx+x) as usize)*4+c])
+    }else{0};
+    for y in 0..h{for x in 0..w{
+        let delta=map.map_or([0,0],|map|{
+            let a=words(map,x,y);let b=other.map(|map|words(map,x,y));
+            std::array::from_fn(|c|{
+                let first=i32::from(a[c]);let level=i32::from(sources.level);
+                if let Some(second)=b{
+                    let q=((first>>1)+((i32::from(second[c].wrapping_sub(a[c]))*(level<<7))>>16)) as i16;
+                    if sources.bilinear{i32::from(q)<<1}else{i32::from(q.wrapping_add(4))>>3}
+                }else if sources.bilinear{
+                    if level==256{first}else{((first*level)>>9)<<1}
+                }else{(first*level+8)>>12}
+            })
+        });
+        let (xx,yy,fx,fy)=if sources.bilinear{(x+(delta[0]>>4),y+(delta[1]>>4),delta[0]&15,delta[1]&15)}
+            else{(x+delta[0],y+delta[1],0,0)};
+        let at=((y0 as i32+y) as usize*out.width as usize+(x0 as i32+x) as usize)*4;
+        for c in 0..3{
+            let a=get(xx,yy,c);let b=get(xx+1,yy,c);let d=get(xx,yy+1,c);let e=get(xx+1,yy+1,c);
+            let top=a+(((b-a)*fx)>>4);let bottom=d+(((e-d)*fx)>>4);
+            out.rgba[at+c]=(top+(((bottom-top)*fy)>>4)) as u8;
+        }
+        out.rgba[at+3]=255;
+    }}
+    true
+}
+
+/// Native BackMsc's two role-specific passes directly update the
+/// requested destination; only Graph91 or explicit snapshot materializes
+/// these pixels on CPU. Unqualified capture origins remain explicit.
+fn composite_native_mosaic(api:&RuntimeTraceApi,out:&mut DecodedImage,src:&DecodedImage,item:&RuntimeGraphDrawItem,origin:[i32;2])->bool{
+    use super::native_background_effect::{MosaicSecondary,native_mosaic_rgbx};
+    use crate::render::shared::NativeRgbxMosaic;
+    let Some(owner)=item.owner_object else{return false;};
+    if !api.native_host_plan_enabled||api.display_tree.kind(owner)!=Some(super::display_tree::NativeDisplayKind::BackMsc){return false;}
+    if item.key==super::native_background::BACK_INACTIVE_FILL_KEY{clear_region(out);return true;}
+    let Some((primary,secondary))=api.native_backmsc_draw(item) else{
+        record_raster_error("Unqualified native BackMsc capture");return true;
+    };
+    if origin!=[0,0]{record_raster_error("Unqualified native BackMsc capture origin");return true;}
+    let (mut x0,mut y0)=(item.x.max(0.0),item.y.max(0.0));
+    let (mut x1,mut y1)=((item.x+item.width).min(out.width as f32),(item.y+item.height).min(out.height as f32));
+    if let Some(clip)=item.clip{x0=x0.max(clip.x);y0=y0.max(clip.y);x1=x1.min(clip.x+clip.width);y1=y1.min(clip.y+clip.height);}
+    if x1<=x0||y1<=y0{return true;}
+    let dest=RuntimeClipRect{x:x0,y:y0,width:x1-x0,height:y1-y0};
+    match secondary {
+        Some(MosaicSecondary::Solid(value))=>{
+            for y in y0 as usize..y1 as usize{for x in x0 as usize..x1 as usize{
+                let n=(y*out.width as usize+x)*4;out.rgba[n..n+4].copy_from_slice(&[value,value,value,255]);
+            }}
+        },
+        Some(MosaicSecondary::Bitmap{key,region})=>{
+            if !api.graph_images.get(&key).is_some_and(|image|native_mosaic_rgbx(out,image,region,dest,NativeRgbxMosaic{
+                level:256-primary.level,average:primary.average,transparency:0})){
+                record_raster_error("Unqualified native BackMsc secondary capture");return true;
+            }
+        },
+        None=>{}
+    }
+    if !native_mosaic_rgbx(out,src,RuntimeClipRect{x:item.src_x,y:item.src_y,width:item.src_width,height:item.src_height},dest,primary){
+        record_raster_error("Unqualified native BackMsc primary capture");
+    }
     true
 }
 

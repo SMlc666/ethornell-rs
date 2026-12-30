@@ -2,6 +2,30 @@
 use super::*;
 use crate::GraphApi;
 
+#[derive(Debug,Clone,Copy)]
+pub(super) struct NativeDisplacementSources{
+    pub level:u16,
+    pub map:Option<i32>,
+    pub other:Option<i32>,
+    pub bilinear:bool,
+}
+
+#[derive(Debug,Clone)]
+pub(super) enum MosaicSecondary{
+    Solid(u8),
+    Bitmap{key:String,region:RuntimeClipRect},
+}
+impl MosaicSecondary{
+    pub(super) fn key(&self)->&str{
+        match self{
+            Self::Solid(0)=>"runtime:backmsc:solid:black",
+            Self::Solid(_)=>"runtime:backmsc:solid:white",
+            Self::Bitmap{key,..}=>key,
+        }
+    }
+}
+
+
 #[derive(Debug, Clone)]
 pub(crate) struct BackgroundEffect {
     selector: u16,
@@ -87,7 +111,7 @@ impl RuntimeTraceApi {
                 if info.width != self.screen_width as u32
                     || info.height != self.screen_height as u32
                     || !(info.format == format
-                        || (!(self.native_host_plan_enabled&&matches!(selector,0x44|0x46))
+                        || (!(self.native_host_plan_enabled&&matches!(selector,0x44|0x45|0x46|0x4A))
                             &&matches!(info.format, 1 | 2) && matches!(format, 1 | 2)))
                 {
                     return Err(invalid(index, bitmap, true));
@@ -110,8 +134,14 @@ impl RuntimeTraceApi {
             0x49 if args[1] == 0 => {
                 return Err(err(format!("無効な伸縮倍率 [ {} ] が指定されました", args[1])));
             }
-            0x4A if args[2] != 0 => {
+            0x4A if args[2] as u32 > 1 => {
                 return Err(err(format!("無効なスタイル [ {} ] が指定されました", args[2])));
+            }
+            0x4A if args[2] == 1 && !self.native_host_plan_enabled => {
+                // The standalone portable presenter still materializes
+                // its old style-zero image. Do not silently admit style1
+                // with that approximate implementation.
+                return Err(err("Native BackMsc averaged style requires the exact resident render plan".into()));
             }
             0x4A if args[4] as u32 > 1 => {
                 return Err(err(format!("無効な連動状態 [ {} ] が指定されました", args[4])));
@@ -172,12 +202,56 @@ impl RuntimeTraceApi {
         let state=self.background_effects.get(&object)?;
         let index=match (p.background?.class,state.selector){
             (NativeBackgroundClass::BackD,0x44)=>p.alpha_parameter() as u32 as usize,
-            (NativeBackgroundClass::BackGrd,0x46)=>0,
+            (NativeBackgroundClass::BackGrd,0x46)|(NativeBackgroundClass::BackMsc,0x4A)=>0,
+            (NativeBackgroundClass::BackDst,0x45)=>{
+                if !state.bindings.iter().skip(1).all(|&(map,generation)|
+                    self.graph_resources.get(&map).is_some_and(|r|r.generation==generation)
+                    &&self.bitmap_formats.get(&map)==Some(&4)&&self.effects.native_displacement_revision(map).is_some()){
+                    return None;
+                }
+                0
+            },
             _=>return None,
         };
         let &(bitmap,generation)=state.bindings.get(index)?;
         (self.graph_resources.get(&bitmap)?.generation==generation&&self.bitmap_formats.get(&bitmap)==Some(&1)
             &&self.resource_image_region(bitmap).is_some()).then_some(bitmap)
+    }
+
+    /// Effective native BackDST wrapper dispatch. At either dual-map
+    /// endpoint only the selected full-map kernel is sampled, while the
+    /// original subclass still validates every bound map generation.
+    pub(super) fn native_backdst_parameters(&self,object:i32)->Option<NativeDisplacementSources>{
+        let p=self.graph_object_properties.get(&object)?;
+        let state=self.background_effects.get(&object)?;
+        if p.background?.class!=NativeBackgroundClass::BackDst||state.selector!=0x45
+            ||[p.alpha_parameter(),p.mask_alpha,p.alpha_multiplier].iter().any(|v|!(0..=256).contains(v)){return None;}
+        let level=p.transparency_parameter() as u16;
+        let first=state.args[1];
+        let second=(state.args[2]!=-1).then_some(state.args[2]);
+        let (level,map,other)=match (level,second){
+            (0,None)=>(0,None,None), (0,Some(_))=>(256,Some(first),None),
+            (256,Some(second))=>(256,Some(second),None),
+            (level,second)=>(level,Some(first),second),
+        };
+        Some(NativeDisplacementSources{level,map,other,bilinear:state.args[4]!=0})
+    }
+
+    pub(super) fn native_displacement_key(bitmap:i32)->String{format!("runtime:displacement-map:{bitmap}")}
+
+    fn prepare_native_displacement_inputs(&mut self,object:i32)->Option<Vec<u64>>{
+        let sources=self.native_backdst_parameters(object)?;
+        let mut receipt=vec![u64::from(sources.level),u64::from(sources.bilinear)];
+        for bitmap in [sources.map,sources.other].into_iter().flatten(){
+            let key=Self::native_displacement_key(bitmap);
+            let revision=self.effects.native_displacement_revision(bitmap)?;
+            if self.graph_image_revisions.get(&key)!=Some(&revision){
+                let image=self.effects.native_displacement_table(bitmap)?;
+                self.store_graph_image_at_revision(key.clone(),image,revision);
+            }
+            receipt.extend([bitmap as u64,revision]);
+        }
+        Some(receipt)
     }
 
     pub(super) fn native_backgrd_parameters(&self,object:i32)->Option<crate::render::shared::NativeRgbxHorizontalFilter>{
@@ -192,8 +266,37 @@ impl RuntimeTraceApi {
             level:p.transparency_parameter() as u16,clamp_edges:state.args[1]==1})
     }
 
+    /// Native BackMsc checks the primary generation first. It checks
+    /// the independent secondary only for linkage, and skips a stale
+    /// secondary instead of invalidating the primary draw.
+    pub(super) fn native_backmsc_parameters(&self,object:i32)->Option<(u16,bool,bool)>{
+        let p=self.graph_object_properties.get(&object)?;
+        let state=self.background_effects.get(&object)?;
+        if p.background?.class!=NativeBackgroundClass::BackMsc||state.selector!=0x4A
+            ||[p.alpha_parameter(),p.mask_alpha,p.alpha_multiplier].iter().any(|v|!(0..=256).contains(v))
+            ||!matches!(state.args[2],0|1)||!matches!(state.args[4],0|1){return None;}
+        Some((p.transparency_parameter() as u16,state.args[2]==1,state.args[4]==1))
+    }
+
+    /// Source role derives from the configure-time handle and generation,
+    /// never from texture-key equality (front and back can alias).
+    pub(super) fn native_backmsc_secondary(&self,object:i32)->Option<MosaicSecondary>{
+        let (_,_,linked)=self.native_backmsc_parameters(object)?;
+        if !linked{return None;}
+        let state=self.background_effects.get(&object)?;
+        match state.args[1] {
+            id @ (0x7000|0x7001)=>Some(MosaicSecondary::Solid(if id==0x7001{255}else{0})),
+            bitmap=>{
+                let &(id,generation)=state.bindings.get(1)?;
+                if id!=bitmap||self.graph_resources.get(&id)?.generation!=generation||self.bitmap_formats.get(&id)!=Some(&1){return None;}
+                let (key,region)=self.resource_image_region(id)?;
+                Some(MosaicSecondary::Bitmap{key:key.to_owned(),region})
+            }
+        }
+    }
+
     pub(super) fn background_effect_bindings_current(&self, object: i32) -> bool {
-        if self.native_host_plan_enabled&&matches!(self.graph90_background_class(object),Some(NativeBackgroundClass::BackD|NativeBackgroundClass::BackGrd)){
+        if self.native_host_plan_enabled&&matches!(self.graph90_background_class(object),Some(NativeBackgroundClass::BackD|NativeBackgroundClass::BackDst|NativeBackgroundClass::BackGrd|NativeBackgroundClass::BackMsc)){
             return self.native_background_effect_source(object).is_some();
         }
         self.background_effects.get(&object).is_none_or(|state| {
@@ -203,6 +306,16 @@ impl RuntimeTraceApi {
                     .is_some_and(|r| r.generation == generation)
             })
         })
+    }
+
+    /// The VM can replace a native source after its timeline tick.
+    /// Refresh exact direct source receipts before the same presentation
+    /// boundary so no extra idle frame is submitted one callback later.
+    pub(super) fn refresh_native_selected_backgrounds(&mut self){
+        if !self.native_host_plan_enabled{return;}
+        let owners=self.background_effects.iter().filter_map(|(&owner,state)|
+            matches!(state.selector,0x44|0x45|0x46|0x4A).then_some(owner)).collect::<Vec<_>>();
+        for owner in owners{self.refresh_background_effect(owner);}
     }
 
     pub(super) fn refresh_background_effect(&mut self, object: i32) -> bool {
@@ -218,25 +331,38 @@ impl RuntimeTraceApi {
             return false;
         };
         let alpha = properties.alpha_parameter();
-        if self.native_host_plan_enabled&&matches!(state.selector,0x44|0x46){
+        if self.native_host_plan_enabled&&matches!(state.selector,0x44|0x45|0x46|0x4A){
             let Some(bitmap)=self.native_background_effect_source(object) else{
-                if self.graph_layers.remove(&object).is_some(){self.graph_redraw_requested=Some(false);}
+                if self.graph_layers.remove(&object).is_some(){self.graph_redraw_requested.get_or_insert(false);}
                 return false;
             };
+            let displacement=if state.selector==0x45{
+                self.prepare_native_displacement_inputs(object).unwrap_or_else(||vec![u64::MAX])
+            }else{Vec::new()};
             let receipt=|layer:&RuntimeGraphLayer|(layer.key.clone(),layer.src_x,layer.src_y,layer.width,layer.height);
             let prior=self.graph_layers.get(&object).map(receipt);
             if !self.graph90_sync_primary_layer(object,bitmap,0,0){return false;}
-            if self.graph_layers.get(&object).map(receipt)!=prior{self.graph_redraw_requested=Some(false);}
+            if self.graph_layers.get(&object).map(receipt)!=prior{self.graph_redraw_requested.get_or_insert(false);}
             // Only selected native texture bytes and actual filter/input
             // parameters dirty a frame. Unselected table edits are quiet.
             let mut signature=vec![self.graph_layers.get(&object).and_then(|l|self.graph_image_revisions.get(&l.key)).copied().unwrap_or(0)];
+            signature.extend(displacement);
             if state.selector==0x46{
                 signature.extend(self.native_backgrd_parameters(object).map_or([u64::MAX,0],|filter|
                     [u64::from(filter.level),u64::from(filter.clamp_edges)]));
             }
+            if state.selector==0x4A{
+                signature.extend(self.native_backmsc_parameters(object).map_or([u64::MAX,0,0],|(level,style,linked)|
+                    [u64::from(level),u64::from(style),u64::from(linked)]));
+                match self.native_backmsc_secondary(object){
+                    Some(MosaicSecondary::Solid(value))=>signature.extend([1,u64::from(value)]),
+                    Some(MosaicSecondary::Bitmap{key,..})=>signature.extend([2,self.graph_image_revisions.get(&key).copied().unwrap_or(0)]),
+                    None=>signature.push(0),
+                }
+            }
             if signature!=state.signature{
                 self.background_effects.get_mut(&object).unwrap().signature=signature;
-                self.graph_redraw_requested=Some(false);
+                self.graph_redraw_requested.get_or_insert(false);
             }
             return true;
         }
@@ -508,6 +634,83 @@ pub(super) fn native_horizontal_blur(source: &DecodedImage, alpha: i32, clamp: b
         }
     }
     output
+}
+
+/// Script-visible snapshot of one source-qualified native mosaic pass.
+/// Work is proportional to actual pixels, not a per-output block scan.
+/// The source starts at its own descriptor origin, independent of the
+/// destination clip; alpha is the unused byte of the RGBX target.
+pub(super) fn native_mosaic_rgbx(
+    destination:&mut DecodedImage,source:&DecodedImage,source_rect:RuntimeClipRect,
+    dest_rect:RuntimeClipRect,filter:crate::render::shared::NativeRgbxMosaic,
+)->bool{
+    let src=[source_rect.x,source_rect.y,source_rect.width,source_rect.height];
+    let dst=[dest_rect.x,dest_rect.y,dest_rect.width,dest_rect.height];
+    if src.into_iter().chain(dst).any(|v|!v.is_finite()||v.fract()!=0.0||v<0.0){return false;}
+    let [sx,sy,sw,sh]=src.map(|v|v as usize);
+    let [dx,dy,dw,dh]=dst.map(|v|v as usize);
+    if sx+sw>source.width as usize||sy+sh>source.height as usize
+        ||dx+dw>destination.width as usize||dy+dh>destination.height as usize
+        ||filter.level>256||filter.transparency>256{return false;}
+    if filter.transparency==256{return true;}
+    // Native p0 delegates to the copy/Q7 kernel that processes the entire
+    // source. Do not derive that semantics from the bounded mosaic branch.
+    if filter.level==0&&(dw<sw||dh<sh){return false;}
+    let (w,h)=(dw.min(sw),dh.min(sh));
+    let block=usize::from(filter.level)+1;
+    let average=|sum:u32,count:usize| -> u32 {
+        let coefficient=(65536/count as u32+1).min(65535);
+        (sum*coefficient+coefficient+1)>>16
+    };
+    let pixel=|x:usize,y:usize,c:usize|u32::from(source.rgba[((sy+y)*source.width as usize+sx+x)*4+c]);
+    let (weight,shift)=if block==1{(i32::from(filter.transparency)>>1,7)}else{(i32::from(filter.transparency),8)};
+    for y in (0..h).step_by(block){for x in (0..w).step_by(block){
+        let (bw,bh)=(block.min(w-x),block.min(h-y));
+        let color:[i32;3]=if filter.average&&block>1{
+            std::array::from_fn(|c|{
+                let vertical=(0..bh).map(|row|{
+                    let sum=(0..bw).map(|col|pixel(x+col,y+row,c)).sum::<u32>()&65535;
+                    average(sum,bw)
+                }).sum::<u32>().min(32767);
+                average(vertical,bh) as i32
+            })
+        }else{std::array::from_fn(|c|pixel(x,y,c) as i32)};
+        for row in 0..bh{for col in 0..bw{
+            let i=((dy+y+row)*destination.width as usize+dx+x+col)*4;
+            for (c,value) in color.into_iter().enumerate(){
+                let d=i32::from(destination.rgba[i+c]);
+                destination.rgba[i+c]=(value+(((d-value)*weight)>>shift)).clamp(0,255) as u8;
+            }
+            destination.rgba[i+3]=255;
+        }}
+    }}
+    true
+}
+
+#[cfg(test)]
+#[test]
+fn exact_mosaic_native_unsigned_word_and_signed_vertical_boundaries(){
+    use crate::render::shared::NativeRgbxMosaic;
+    let rect=|w,h|RuntimeClipRect{x:0.0,y:0.0,width:w as f32,height:h as f32};
+    let source=DecodedImage{width:257,height:1,rgba:[255,255,255,255].repeat(257)};
+    let mut dst=DecodedImage{width:257,height:1,rgba:[0,0,0,255].repeat(257)};
+    assert!(native_mosaic_rgbx(&mut dst,&source,rect(257,1),rect(257,1),
+        NativeRgbxMosaic{level:256,average:true,transparency:128}));
+    // 257 taps at255 yield intermediate256. Do not saturate before
+    // Q8 destination interpolation; the correct result is 128, not127.
+    assert_eq!(dst.rgba,[128,128,128,255].repeat(257));
+    let source=DecodedImage{width:257,height:257,rgba:[255,253,199,255].repeat(257*257)};
+    let mut dst=DecodedImage{width:257,height:257,rgba:[0,0,0,255].repeat(257*257)};
+    assert!(native_mosaic_rgbx(&mut dst,&source,rect(257,257),rect(257,257),
+        NativeRgbxMosaic{level:256,average:true,transparency:0}));
+    // Native 32767 vertical packed-word saturation: all three
+    // high channels map to128, unlike mathematical average.
+    assert_eq!(dst.rgba,[128,128,128,255].repeat(257*257));
+    let source=DecodedImage{width:1,height:1,rgba:vec![0,255,200,255]};
+    let mut dst=DecodedImage{width:1,height:1,rgba:vec![255,0,1,255]};
+    assert!(native_mosaic_rgbx(&mut dst,&source,rect(1,1),rect(1,1),
+        NativeRgbxMosaic{level:0,average:true,transparency:27}));
+    assert_eq!(dst.rgba,vec![25,229,179,255]);
 }
 
 fn native_mosaic_into(

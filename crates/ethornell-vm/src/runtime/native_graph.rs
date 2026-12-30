@@ -312,7 +312,7 @@ impl RuntimeTraceApi {
         }
         for object in objects {
             let _ = self.graph90_refresh_backf_primary(object);
-            if self.native_host_plan_enabled&&self.graph90_background_class(object)==Some(NativeBackgroundClass::BackGrd){
+            if self.native_host_plan_enabled&&matches!(self.graph90_background_class(object),Some(NativeBackgroundClass::BackDst|NativeBackgroundClass::BackGrd|NativeBackgroundClass::BackMsc)){
                 self.refresh_background_effect(object);
             }
         }
@@ -431,7 +431,7 @@ impl RuntimeTraceApi {
         }
         for object in objects {
             let _ = self.graph90_refresh_backf_primary(object);
-            if self.native_host_plan_enabled&&self.graph90_background_class(object)==Some(NativeBackgroundClass::BackGrd){
+            if self.native_host_plan_enabled&&matches!(self.graph90_background_class(object),Some(NativeBackgroundClass::BackDst|NativeBackgroundClass::BackGrd|NativeBackgroundClass::BackMsc)){
                 self.refresh_background_effect(object);
             }
         }

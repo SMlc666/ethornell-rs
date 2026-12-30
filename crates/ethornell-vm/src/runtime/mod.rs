@@ -2509,6 +2509,11 @@ impl RuntimeTraceApi {
         }
     }
 
+    fn release_native_effect_bitmap(&mut self,bitmap:i32){
+        self.effects.remove_bitmap(bitmap);
+        self.evict_graph_image_if_unreferenced(&Self::native_displacement_key(bitmap));
+    }
+
     fn remove_bitmap_derived_images(&mut self, bitmap_id: i32) {
         for candidate in [
             format!("runtime:bitmap:{bitmap_id}"),
@@ -2747,9 +2752,10 @@ impl RuntimeTraceApi {
         self.refresh_linked_sprite_masks();
         self.refresh_native_sprite_filters();
         self.refresh_native_filters();
+        self.refresh_native_selected_backgrounds();
         let captured = snapshot::compose_runtime_frame_through_priority(self, true, priority);
         self.clear_bitmap_text(bitmap);
-        self.effects.remove_bitmap(bitmap);
+        self.release_native_effect_bitmap(bitmap);
         self.graph_resources.remove(&bitmap);
         self.graph_bindings.remove(&bitmap);
         self.reset_bitmap_auxiliary_pair(bitmap);
@@ -3100,7 +3106,7 @@ impl RuntimeTraceApi {
         self.bitmap_dimensions.insert(destination, (width, height));
         self.bitmap_formats.insert(destination, 3);
         self.clear_bitmap_text(destination);
-        self.effects.remove_bitmap(destination);
+        self.release_native_effect_bitmap(destination);
         let mut surface = RuntimeSurface::bitmap(destination, width as f32, height as f32);
         surface.resource_id = Some(destination);
         self.graph_surfaces.insert(destination, surface);
@@ -8437,7 +8443,7 @@ impl RuntimeTraceApi {
         self.graph_bindings.remove(&bitmap_id);
         self.bitmap_dimensions.insert(bitmap_id, dimensions);
         self.clear_bitmap_text(bitmap_id);
-        self.effects.remove_bitmap(bitmap_id);
+        self.release_native_effect_bitmap(bitmap_id);
         let mut surface =
             RuntimeSurface::bitmap(bitmap_id, dimensions.0 as f32, dimensions.1 as f32);
         surface.resource_id = Some(bitmap_id);
@@ -9551,7 +9557,7 @@ impl RuntimeTraceApi {
     fn direct_background_copy_source_format(&self,item:&RuntimeGraphDrawItem)->Option<i32> {
         let owner=item.owner_object?;
         let kind=self.display_tree.kind(owner)?;
-        if !self.native_host_plan_enabled||!matches!(kind,NativeDisplayKind::BackN|NativeDisplayKind::BackD|NativeDisplayKind::BackGrd)
+        if !self.native_host_plan_enabled||!matches!(kind,NativeDisplayKind::BackN|NativeDisplayKind::BackD|NativeDisplayKind::BackDst|NativeDisplayKind::BackGrd|NativeDisplayKind::BackMsc)
             ||item.blend_mode!=0x80||item.opacity!=1.0||item.x!=0.0||item.y!=0.0
             ||item.rotation_degrees!=0.0||item.destination_quad.is_some()||item.width!=item.src_width||item.height!=item.src_height
             ||![item.src_x,item.src_y,item.src_width,item.src_height].iter().all(|v|v.is_finite()&&v.fract()==0.0)
@@ -9565,7 +9571,7 @@ impl RuntimeTraceApi {
                     ||!background.resources_are_current(|id|self.graph_resources.get(&id).map(|r|r.generation)){return None;}
                 background.resource_binding?.0
             },
-            NativeDisplayKind::BackD|NativeDisplayKind::BackGrd=>self.native_background_effect_source(owner)?,
+            NativeDisplayKind::BackD|NativeDisplayKind::BackDst|NativeDisplayKind::BackGrd|NativeDisplayKind::BackMsc=>self.native_background_effect_source(owner)?,
             _=>return None,
         };
         let format=*self.bitmap_formats.get(&bitmap)?;
@@ -9579,11 +9585,38 @@ impl RuntimeTraceApi {
         Some(format)
     }
 
+    fn native_backdst_draw(&self,item:&RuntimeGraphDrawItem)->Option<native_background_effect::NativeDisplacementSources>{
+        let owner=item.owner_object?;
+        if self.display_tree.kind(owner)!=Some(NativeDisplayKind::BackDst)
+            ||self.direct_background_copy_source_format(item)!=Some(1){return None;}
+        let sources=self.native_backdst_parameters(owner)?;
+        for bitmap in [sources.map,sources.other].into_iter().flatten(){
+            let key=Self::native_displacement_key(bitmap);
+            if !self.effects.native_displacement_exact(bitmap){return None;}
+            if self.graph_image_revisions.get(&key)!=self.effects.native_displacement_revision(bitmap).as_ref(){return None;}
+            let image=self.graph_images.get(&key)?;
+            if image.width as f32!=item.src_width||image.height as f32!=item.src_height{return None;}
+        }
+        Some(sources)
+    }
+
     fn native_backgrd_draw(&self,item:&RuntimeGraphDrawItem)->Option<crate::render::shared::NativeRgbxHorizontalFilter>{
         let owner=item.owner_object?;
         if self.display_tree.kind(owner)!=Some(NativeDisplayKind::BackGrd)
             ||self.direct_background_copy_source_format(item)!=Some(1){return None;}
         self.native_backgrd_parameters(owner)
+    }
+
+    fn native_backmsc_draw(&self,item:&RuntimeGraphDrawItem)->Option<(crate::render::shared::NativeRgbxMosaic,Option<native_background_effect::MosaicSecondary>)>{
+        let owner=item.owner_object?;
+        if self.display_tree.kind(owner)!=Some(NativeDisplayKind::BackMsc)
+            ||self.direct_background_copy_source_format(item)!=Some(1){return None;}
+        let (level,average,linked)=self.native_backmsc_parameters(owner)?;
+        let secondary=self.native_backmsc_secondary(owner);
+        let level_zero_copy=level==0||(level==256&&matches!(&secondary,Some(native_background_effect::MosaicSecondary::Bitmap{..})));
+        if level_zero_copy&&item.clip.is_some_and(|clip|clip.x>item.x||clip.y>item.y
+            ||clip.x+clip.width<item.x+item.width||clip.y+clip.height<item.y+item.height){return None;}
+        Some((crate::render::shared::NativeRgbxMosaic{level,average,transparency:if linked{level}else{0}},secondary))
     }
 
     fn native_rgbx_parameter_draw(&self, item: &RuntimeGraphDrawItem) -> Option<u16> {
@@ -10024,8 +10057,8 @@ impl RuntimeTraceApi {
                 let Some(bg)=properties.background else{continue;};
                 let backn=bg.class==NativeBackgroundClass::BackN&&self.display_tree.kind(owner)==Some(NativeDisplayKind::BackN);
                 let backrpl=bg.class==NativeBackgroundClass::BackRpl&&self.display_tree.kind(owner)==Some(NativeDisplayKind::BackRpl);
-                let direct_effect=matches!(bg.class,NativeBackgroundClass::BackD|NativeBackgroundClass::BackGrd)
-                    &&matches!(self.display_tree.kind(owner),Some(NativeDisplayKind::BackD|NativeDisplayKind::BackGrd));
+                let direct_effect=matches!(bg.class,NativeBackgroundClass::BackD|NativeBackgroundClass::BackDst|NativeBackgroundClass::BackGrd|NativeBackgroundClass::BackMsc)
+                    &&matches!(self.display_tree.kind(owner),Some(NativeDisplayKind::BackD|NativeDisplayKind::BackDst|NativeDisplayKind::BackGrd|NativeDisplayKind::BackMsc));
                 if !(backn||backrpl||direct_effect)||!self.object_enabled_for_layer(Some(owner)){continue;}
                 let valid=if direct_effect {self.native_background_effect_source(owner).is_some()}else if backrpl {
                     self.native_vm_effect_bindings_current(owner)
@@ -10058,7 +10091,7 @@ impl RuntimeTraceApi {
                 .owner_object
                 .and_then(|object| self.graph_object_properties.get(&object))
                 .and_then(|properties| properties.background);
-            if self.native_host_plan_enabled && owner_background.is_some_and(|b|matches!(b.class,NativeBackgroundClass::BackN|NativeBackgroundClass::BackRpl|NativeBackgroundClass::BackD|NativeBackgroundClass::BackGrd))
+            if self.native_host_plan_enabled && owner_background.is_some_and(|b|matches!(b.class,NativeBackgroundClass::BackN|NativeBackgroundClass::BackRpl|NativeBackgroundClass::BackD|NativeBackgroundClass::BackDst|NativeBackgroundClass::BackGrd|NativeBackgroundClass::BackMsc))
                 &&layer.owner_object.is_some_and(|owner|inactive_backgrounds.contains(&owner)){continue;}
             // CDspObjBack draw (sub_41C340) with +0x138 == 0 clears the
             // target to black instead of drawing any content layer.
@@ -10120,12 +10153,12 @@ impl RuntimeTraceApi {
                 .owner_object
                 .and_then(|object| self.graph_object_properties.get(&object));
             let raw_backrpl=self.native_host_plan_enabled&&owner_background.is_some_and(|b|b.class==NativeBackgroundClass::BackRpl);
-            let raw_direct_effect=self.native_host_plan_enabled&&owner_background.is_some_and(|b|matches!(b.class,NativeBackgroundClass::BackD|NativeBackgroundClass::BackGrd));
+            let raw_direct_effect=self.native_host_plan_enabled&&owner_background.is_some_and(|b|matches!(b.class,NativeBackgroundClass::BackD|NativeBackgroundClass::BackDst|NativeBackgroundClass::BackGrd|NativeBackgroundClass::BackMsc));
             let node_opacity = node_properties
                 .map(RuntimeGraphObjectProperties::opacity)
                 .unwrap_or(1.0);
             let (blend_mode, node_opacity) = match owner_background {
-                Some(background) if matches!(background.class,NativeBackgroundClass::BackN|NativeBackgroundClass::BackRpl|NativeBackgroundClass::BackD|NativeBackgroundClass::BackGrd)&&self.native_host_plan_enabled => (0x80,1.0),
+                Some(background) if matches!(background.class,NativeBackgroundClass::BackN|NativeBackgroundClass::BackRpl|NativeBackgroundClass::BackD|NativeBackgroundClass::BackDst|NativeBackgroundClass::BackGrd|NativeBackgroundClass::BackMsc)&&self.native_host_plan_enabled => (0x80,1.0),
                 Some(background) if background.class == NativeBackgroundClass::BackB => {
                     if backb_secondary {
                         (0x80, 1.0)
@@ -11933,6 +11966,7 @@ impl RuntimeEngine {
         self.api.defer_mode5_resync = prev_defer_mode5;
         self.api.flush_deferred_backf();
         self.api.flush_deferred_mode5();
+        self.api.refresh_native_selected_backgrounds();
         self.api.sync_display_tree_from_runtime();
         self.api.materialize_active_draw_images();
         self.api.refresh_aux_masked_sprites();
@@ -17912,6 +17946,151 @@ mod input_tests {
         call(&mut api,0x90,0x11,&[1403,3,2,2]);
         api.sync_display_tree_from_runtime();
         assert!(api.graph_output_draw_items().iter().all(|i|i.owner_object!=Some(sprite)));
+    }
+
+    #[test]
+    fn actual_native_backdst_signed_maps_clip_capture_and_qualified_producers(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.screen_width=9;api.screen_height=7;
+        let call=|api:&mut super::RuntimeTraceApi,group,id,args:&[i32]|call_graph(api,group,id,&mut args.iter().copied().map(Value::Int).collect()).unwrap();
+        let source:Vec<u8>=(0..63).flat_map(|i|[17*i+1,200-7*i,3+11*i,20+13*i].map(|v|v as u8)).collect();
+        api.store_runtime_bitmap(1550,DecodedImage{width:9,height:7,rgba:source.clone()},1);
+        api.store_runtime_bitmap(1551,DecodedImage{width:9,height:7,rgba:source.clone()},2);
+        for id in [1552,1553]{call(&mut api,0x90,0x11,&[id,9,7,4]);}
+        let maps=[[-2,1,10,6],[2,-1,8,9]];
+        for (id,q) in [1552,1553].into_iter().zip(maps){call(&mut api,0x91,0x10,&[id,q[0],q[1],q[2],q[3]]);}
+        assert!(call_graph(&mut api,0x90,0x45,&mut [1551,1552,-1,27,0].map(Value::Int).to_vec()).is_err());
+        let s16=|x:i32|(x+32768).rem_euclid(65536)-32768;
+        let word=|q:[i32;4],i:i32,c:usize| s16((q[c]-i)*16+i*q[c+2]*16/[9,7][c]);
+        for dual in [false,true]{for linear in [0,1]{for p in [0,1,27,128,255,256]{
+            call(&mut api,0x90,0x45,&[1550,1552,if dual{1553}else{-1},p,linear]);call(&mut api,0x90,0x4c,&[1,1]);
+            for [ox,oy,w,h] in [[0,0,9,7],[2,1,4,3],[-1,-2,8,7]]{
+                call(&mut api,0x90,0x11,&[1554,w,h,1]);
+                assert_eq!(call(&mut api,0x91,0x05,&[1554,ox,oy,32767]),Value::Int(0));
+                let (left,top,right,bottom)=(ox.max(0),oy.max(0),(ox+w).min(9),(oy+h).min(7));
+                let delta=|x:i32,c:usize|{
+                    let a=word(maps[0],x,c);let b=word(maps[1],x,c);
+                    let (v,k)=if dual&&p==0{(a,256)}else if dual&&p==256{(b,256)}else{(a,p)};
+                    if dual&&p!=0&&p!=256{
+                        let q=s16(a.div_euclid(2)+(s16(b-a)*p*128).div_euclid(65536));
+                        if linear!=0{q*2}else{s16(q+4).div_euclid(8)}
+                    }else if linear!=0{if k==256{v}else{(v*k).div_euclid(512)*2}}
+                    else{(v*k+8).div_euclid(4096)}
+                };
+                let get=|x:i32,y:i32,c:usize|if x>=left&&x<right&&y>=top&&y<bottom{
+                    i32::from(source[((y*9+x) as usize)*4+c])
+                }else{0};
+                let lerp=|a:i32,b:i32,f:i32|a+((b-a)*f).div_euclid(16);
+                let mut expected=Vec::new();
+                for y in oy..oy+h{for x in ox..ox+w{
+                    for c in 0..3{
+                        let mut color=0;
+                        if x>=left&&x<right&&y>=top&&y<bottom{
+                            let (dx,dy)=(delta(x,0),delta(y,1));
+                            if linear!=0{
+                                let (xx,yy)=(x+dx.div_euclid(16),y+dy.div_euclid(16));
+                                let (fx,fy)=(dx.rem_euclid(16),dy.rem_euclid(16));
+                                color=lerp(lerp(get(xx,yy,c),get(xx+1,yy,c),fx),lerp(get(xx,yy+1,c),get(xx+1,yy+1,c),fx),fy);
+                            }else{color=get(x+dx,y+dy,c);}
+                        }
+                        expected.push(color as u8);
+                    }expected.push(255);
+                }}
+                assert_eq!(api.graph_bitmap_pixels(1554).unwrap().rgba,expected,"dual{dual} p{p} linear{linear} clip {ox},{oy},{w},{h}");
+            }
+        }}}
+        // An actual stale required map is original black. In contrast,
+        // a present but semantically unqualified sampled generator must
+        // refuse, not pretend to be an ordinary black/fixed image.
+        call(&mut api,0x90,0x45,&[1550,1552,1553,256,0]);
+        call(&mut api,0x90,0x11,&[1552,9,7,4]);
+        api.refresh_native_selected_backgrounds();api.sync_display_tree_from_runtime();
+        assert_eq!(api.graph_output_draw_items()[0].key,super::native_background::BACK_INACTIVE_FILL_KEY);
+        call(&mut api,0x90,0x45,&[1550,1552,1553,256,0]);
+        assert!(api.effects.configure_displacement_map(0x11,&[Value::Int(3),Value::Int(1553)]));
+        api.refresh_native_selected_backgrounds();api.sync_display_tree_from_runtime();
+        let item=api.graph_output_draw_items().remove(0);
+        assert_ne!(item.key,super::native_background::BACK_INACTIVE_FILL_KEY);
+        assert!(api.native_backdst_draw(&item).is_none());
+        call(&mut api,0x91,0x10,&[1553,2,-1,8,9]);
+        api.refresh_native_selected_backgrounds();api.sync_display_tree_from_runtime();
+        assert!(api.native_backdst_draw(&api.graph_output_draw_items()[0]).is_some());
+    }
+
+    #[test]
+    fn actual_native_backmsc_exact_dual_roles_and_mosaic_styles(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.screen_width=9;api.screen_height=7;
+        let call=|api:&mut super::RuntimeTraceApi,group,id,args:&[i32]|call_graph(api,group,id,&mut args.iter().copied().map(Value::Int).collect()).unwrap();
+        let pattern=|seed:i32|(0..63).flat_map(|i|[seed+13*i,seed-7*i,seed*2+11*i,20+13*i].map(|v|v as u8)).collect::<Vec<_>>();
+        let front=pattern(19);let back=pattern(117);
+        for (id,format,pixels) in [(1540,1,&front),(1541,1,&back),(1542,2,&front)]{
+            api.store_runtime_bitmap(id,DecodedImage{width:9,height:7,rgba:pixels.clone()},format);
+        }
+        api.native_host_plan_enabled=false;
+        assert!(call_graph(&mut api,0x90,0x4a,&mut [1540,1541,1,27,1].map(Value::Int).to_vec()).is_err(),
+            "standalone legacy approximate style must not be silently admitted");
+        api.native_host_plan_enabled=true;
+        assert!(call_graph(&mut api,0x90,0x4a,&mut [1540,1542,0,27,1].map(Value::Int).to_vec()).is_err());
+        assert!(call_graph(&mut api,0x90,0x4a,&mut [1540,1541,2,27,1].map(Value::Int).to_vec()).is_err());
+        let reference=|pixels:&[u8],x:usize,y:usize,c:usize,level:usize,style:bool,w:usize,h:usize|{
+            let step=level+1;let (left,top)=(x/step*step,y/step*step);
+            let (right,bottom)=((left+step).min(w),(top+step).min(h));
+            let texel=|xx,yy|usize::from(pixels[(yy*9+xx)*4+c]);
+            if !style||level==0{return texel(left,top) as i32;}
+            let q16=|n,denominator:usize|{
+                let reciprocal=65535.min(65536/denominator+1);
+                ((n+1)*reciprocal+1)/65536
+            };
+            let vertical=(top..bottom).map(|yy|q16((left..right).map(|xx|texel(xx,yy)).sum::<usize>()%65536,right-left)).sum::<usize>().min(32767);
+            q16(vertical,bottom-top) as i32
+        };
+        for style in [0,1]{for linked in [0,1]{for level in [0,1,2,7,27,127,255,256]{
+            call(&mut api,0x90,0x4a,&[1540,1541,style,level,linked]);
+            call(&mut api,0x90,0x4c,&[1,1]);
+            api.sync_display_tree_from_runtime();
+            let item=api.graph_output_draw_items().into_iter().find(|i|i.owner_object==Some(0)).unwrap();
+            let (primary,secondary)=api.native_backmsc_draw(&item).expect("qualified primary");
+            assert_eq!((primary.level,primary.average,primary.transparency),(level as u16,style==1,if linked==1{level as u16}else{0}));
+            assert_eq!(secondary.is_some(),linked==1);assert_eq!(item.key,api.resolve_resource_key(1540).unwrap());
+            assert!(!api.graph_images.contains_key("runtime:background-effect:0"));
+            for (w,h) in [(9,7),(5,3)]{
+                // Native p0 copy consumes the whole source; only nonzero
+                // blocks qualify a smaller destination descriptor.
+                if (w,h)!=(9,7)&&(level==0||(linked==1&&level==256)){continue;}
+                call(&mut api,0x90,0x11,&[1543,w,h,1]);
+                assert_eq!(call(&mut api,0x91,0x05,&[1543,0,0,32767]),Value::Int(0));
+                let mut expected=Vec::new();
+                for y in 0..h as usize{for x in 0..w as usize{
+                    for c in 0..3{
+                        let d=if linked==1{reference(&back,x,y,c,256-level as usize,style==1,w as usize,h as usize).min(255)}else{0};
+                        let s=reference(&front,x,y,c,level as usize,style==1,w as usize,h as usize);
+                        let k=if linked==1{level}else{0};
+                        expected.push(if k==256{d as u8}else{(s+(((d-s)*k)>>8)).clamp(0,255) as u8});
+                    }expected.push(255);
+                }}
+                assert_eq!(api.graph_bitmap_pixels(1543).unwrap().rgba,expected,"style{style} linked{linked} p{level} {w}x{h}");
+            }
+        }}}
+        // Both role identity and the stale-secondary distinction survive
+        // a resource replacement; a stale primary clears the actual target.
+        call(&mut api,0x90,0x4a,&[1540,1540,1,27,1]);
+        api.sync_display_tree_from_runtime();let item=api.graph_output_draw_items().remove(0);
+        let (_,secondary)=api.native_backmsc_draw(&item).unwrap();
+        assert_eq!(secondary.unwrap().key(),item.key);
+        for sentinel in [0x7000,0x7001]{
+            call(&mut api,0x90,0x4a,&[1540,sentinel,0,256,1]);
+            call(&mut api,0x90,0x11,&[1543,9,7,1]);
+            assert_eq!(call(&mut api,0x91,0x05,&[1543,0,0,32767]),Value::Int(0));
+            let v=if sentinel==0x7000{0}else{255};assert_eq!(api.graph_bitmap_pixels(1543).unwrap().rgba,[v,v,v,255].repeat(63));
+        }
+        call(&mut api,0x90,0x4a,&[1540,1541,1,27,1]);
+        call(&mut api,0x90,0x11,&[1541,9,7,1]);api.sync_display_tree_from_runtime();
+        let item=api.graph_output_draw_items().remove(0);assert!(api.native_backmsc_draw(&item).unwrap().1.is_none());
+        call(&mut api,0x90,0x11,&[1540,9,7,1]);api.sync_display_tree_from_runtime();
+        assert_eq!(api.graph_output_draw_items()[0].key,super::native_background::BACK_INACTIVE_FILL_KEY);
     }
 
     #[test]
@@ -32694,7 +32873,7 @@ impl crate::GraphApi for RuntimeTraceApi {
                         6 => self
                             .effects
                             .create_vector_map(bitmap_id, width as u32, height as u32),
-                        _ => self.effects.remove_bitmap(bitmap_id),
+                        _ => self.release_native_effect_bitmap(bitmap_id),
                     }
                     trace_graph!(
                         self,
@@ -32714,7 +32893,7 @@ impl crate::GraphApi for RuntimeTraceApi {
                 self.surface_text_states.remove(&bitmap_id);
                 self.surface_text_buffers.remove(&bitmap_id);
                 self.detach_graph_surface_relations(bitmap_id);
-                self.effects.remove_bitmap(bitmap_id);
+                self.release_native_effect_bitmap(bitmap_id);
                 self.bitmap_dimensions.remove(&bitmap_id);
                 self.bitmap_formats.remove(&bitmap_id);
                 self.reset_bitmap_auxiliary_pair(bitmap_id);
@@ -36374,6 +36553,8 @@ fn push_fit_texture_command(
         native_rgbx_fixed16_sample: None,
         native_rgbx_vector_sample: None,
         native_rgbx_horizontal_filter: None,
+        native_rgbx_mosaic: None,
+        native_rgbx_displacement: None,
         rotation_degrees: 0.0,
         destination_quad: None,
         linear_sampling: true,

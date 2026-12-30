@@ -192,6 +192,14 @@ fn prepare_scene_frame(
                 &&item.key!=native_background::BACK_INACTIVE_FILL_KEY&&api.native_backgrd_draw(item).is_none(){
                 return Err(EthornellError::UnsupportedFormat("unqualified native BackGRD source".into()));
             }
+            if item.owner_object.is_some_and(|owner|api.display_tree.kind(owner)==Some(NativeDisplayKind::BackDst))
+                &&item.key!=native_background::BACK_INACTIVE_FILL_KEY&&api.native_backdst_draw(item).is_none(){
+                return Err(EthornellError::UnsupportedFormat("unqualified native BackDST source".into()));
+            }
+            if item.owner_object.is_some_and(|owner|api.display_tree.kind(owner)==Some(NativeDisplayKind::BackMsc))
+                &&item.key!=native_background::BACK_INACTIVE_FILL_KEY&&api.native_backmsc_draw(item).is_none(){
+                return Err(EthornellError::UnsupportedFormat("unqualified native BackMsc source".into()));
+            }
             if item.owner_object.is_some_and(|owner|api.display_tree.kind(owner)==Some(NativeDisplayKind::BackRpl))
                 &&item.key!=native_background::BACK_INACTIVE_FILL_KEY&&api.native_backrpl_vector_draw(item).is_none(){
                 return Err(EthornellError::UnsupportedFormat("unqualified native BackRPL source".into()));
@@ -286,10 +294,27 @@ fn prepare_scene_frame(
             planes.entry(key).or_insert_with(||mask.coefficient_image());
         }
     }
+    let mosaics=items.iter().filter_map(|item|api.native_backmsc_draw(item)
+        .map(|sources|(item.owner_object.expect("qualified owner"),sources))).collect::<BTreeMap<_,_>>();
+    for (_,secondary) in mosaics.values(){
+        if let Some(secondary)=secondary{
+            command_count=command_count.saturating_add(1);
+            match secondary {
+                native_background_effect::MosaicSecondary::Solid(channel)=>{
+                    planes.entry(secondary.key().to_owned()).or_insert_with(||DecodedImage{
+                        width:1,height:1,rgba:vec![*channel,*channel,*channel,255]});
+                },
+                native_background_effect::MosaicSecondary::Bitmap{key,..}=>{api.ensure_graph_image_materialized(key);},
+            }
+        }
+    }
     let image_for = |key: &str| planes.get(key).or_else(|| api.graph_images.get(key));
     let mut used = BTreeSet::new();
     for item in &items {
-        if let Some(mask)=item.owner_object.and_then(|owner|masks.get(&owner)).filter(|_|item.blend_mode==1) {
+        if let Some((primary,secondary))=item.owner_object.and_then(|owner|mosaics.get(&owner)){
+            if primary.transparency<256{used.insert(item.key.as_str());}
+            if let Some(source)=secondary{used.insert(source.key());}
+        } else if let Some(mask)=item.owner_object.and_then(|owner|masks.get(&owner)).filter(|_|item.blend_mode==1) {
             used.insert(item.key.as_str());
             used.insert(mask.mask_key.as_str());
             // Immutable parameter table lives in this frame's bounded plane
@@ -301,6 +326,13 @@ fn prepare_scene_frame(
             used.insert(sources.secondary_key.as_str());
         } else {
             used.insert(item.key.as_str());
+            if let Some(displacement)=api.native_backdst_draw(item){
+                for bitmap in [displacement.map,displacement.other].into_iter().flatten(){
+                    let (key,_)=api.graph_images.get_key_value(&RuntimeTraceApi::native_displacement_key(bitmap))
+                        .ok_or_else(||EthornellError::Other("native displacement map absent".into()))?;
+                    used.insert(key.as_str());
+                }
+            }
             if api.native_sprite_vector_draw(item).is_some()||api.native_backrpl_vector_draw(item).is_some(){
                 let owner=item.owner_object.expect("vector owner");
                 for role in ["map","waves"]{
@@ -461,6 +493,42 @@ fn compose_commands(
     }];
     let mut flattened_z = i32::MIN;
     for mut item in items {
+        if let Some((primary,secondary))=api.native_backmsc_draw(&item){
+            use native_background_effect::MosaicSecondary;
+            flattened_z=item.z.max(flattened_z);
+            let z=graph_render_z(flattened_z);
+            // Each subpass borrows the current frame's immutable source.
+            // They share a single native chain position; the actual back
+            // role precedes front even when both refer to the same key.
+            if let Some(source)=secondary {
+                let mut back=item.clone();
+                let texture=&textures.get(source.key()).ok_or_else(||EthornellError::Other("native BackMsc secondary absent".into()))?.handle;
+                let filter=match source{
+                    MosaicSecondary::Solid(_)=>{
+                        back.src_x=0.0;back.src_y=0.0;back.src_width=1.0;back.src_height=1.0;
+                        None
+                    },
+                    MosaicSecondary::Bitmap{region,..}=>{
+                        back.src_x=region.x;back.src_y=region.y;back.src_width=region.width;back.src_height=region.height;
+                        let level=256-primary.level;
+                        (level!=0).then_some(crate::render::shared::NativeRgbxMosaic{level,average:primary.average,transparency:0})
+                    },
+                };
+                let mut draw=texture_command(&back,texture,z,filter.map(|_|0));
+                let RenderCommand::DrawTexture{native_rgbx_mosaic,linear_sampling,..}=&mut draw else{unreachable!()};
+                *native_rgbx_mosaic=filter;*linear_sampling=false;
+                commands.push(draw);
+            }
+            if primary.transparency<256 {
+                let texture=&textures.get(&item.key).ok_or_else(||EthornellError::Other("native BackMsc primary absent".into()))?.handle;
+                let filter=(primary.level!=0||primary.transparency!=0).then_some(primary);
+                let mut draw=texture_command(&item,texture,z,filter.map(|_|0));
+                let RenderCommand::DrawTexture{native_rgbx_mosaic,linear_sampling,..}=&mut draw else{unreachable!()};
+                *native_rgbx_mosaic=filter;*linear_sampling=false;
+                commands.push(draw);
+            }
+            continue;
+        }
         if let Some(mask)=item.owner_object.and_then(|owner|masks.get(&owner)).filter(|_|item.blend_mode==1) {
             debug_assert!(mask.visible());
             let primary=&textures.get(&item.key).ok_or_else(||EthornellError::Other("native masked primary absent".into()))?.handle;
@@ -518,6 +586,19 @@ fn compose_commands(
             let RenderCommand::DrawTexture{native_rgbx_vector_sample,linear_sampling,..}=&mut draw else{unreachable!()};
             *native_rgbx_vector_sample=Some(crate::render::shared::NativeRgbxVectorSample{
                 map_texture:input("map")?,wave_texture:input("waves")?,wave_count:state.wave_count,clip_xy:state.clip_xy,background});
+            *linear_sampling=false;
+            commands.push(draw);continue;
+        }
+        if let Some(displacement)=api.native_backdst_draw(&item){
+            let mut draw=texture_command(&item,texture,graph_render_z(flattened_z),displacement.map.map(|_|0));
+            let RenderCommand::DrawTexture{native_rgbx_displacement,linear_sampling,..}=&mut draw else{unreachable!()};
+            if let Some(bitmap)=displacement.map{
+                let input=|id|textures.get(&RuntimeTraceApi::native_displacement_key(id)).map(|cached|cached.handle.id)
+                    .ok_or_else(||EthornellError::Other("native displacement input absent".into()));
+                *native_rgbx_displacement=Some(crate::render::shared::NativeRgbxDisplacement{
+                    map_texture:input(bitmap)?,second_texture:displacement.other.map(input).transpose()?,
+                    level:displacement.level,bilinear:displacement.bilinear});
+            }
             *linear_sampling=false;
             commands.push(draw);continue;
         }
@@ -793,6 +874,8 @@ fn texture_command(
         native_rgbx_fixed16_sample: None,
         native_rgbx_vector_sample: None,
         native_rgbx_horizontal_filter: None,
+        native_rgbx_mosaic: None,
+        native_rgbx_displacement: None,
         rotation_degrees: item.rotation_degrees,
         destination_quad: item.destination_quad,
         linear_sampling: item.linear_sampling,

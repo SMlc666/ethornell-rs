@@ -258,6 +258,23 @@ pub struct NativeRgbxHorizontalFilter{
     pub level:u16,
     pub clamp_edges:bool,
 }
+/// Direct native mosaic block and destination-retention weight. Source
+/// extent, target clipping and layer ordering remain ordinary draw geometry.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct NativeRgbxMosaic{
+    pub level:u16,
+    pub average:bool,
+    pub transparency:u16,
+}
+/// Direct native displacement map sampling on a clipped RGBX
+/// descriptor. Auxiliary map texels carry signed X/Y words unchanged.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct NativeRgbxDisplacement{
+    pub map_texture:TextureId,
+    pub second_texture:Option<TextureId>,
+    pub level:u16,
+    pub bilinear:bool,
+}
 /// Native intermediate sampling before the existing exact RGBX router.
 /// Source-qualified fixed16 inverse map at the actual clipped raster.
 /// Original nearest and signed two-stage Q4 bilinear are explicit, never
@@ -322,6 +339,8 @@ pub enum RenderCommand {
         native_rgbx_fixed16_sample: Option<NativeRgbxFixed16Sample>,
         native_rgbx_vector_sample: Option<NativeRgbxVectorSample>,
         native_rgbx_horizontal_filter: Option<NativeRgbxHorizontalFilter>,
+        native_rgbx_mosaic: Option<NativeRgbxMosaic>,
+        native_rgbx_displacement: Option<NativeRgbxDisplacement>,
         rotation_degrees: f32,
         /// Optional affine destination footprint in virtual/game coordinates,
         /// ordered TL, BL, BR, TR. Native mode 5 supplies this directly from

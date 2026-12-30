@@ -399,6 +399,8 @@ impl PacketPresenter {
                     native_rgbx_fixed16_sample,
                     native_rgbx_vector_sample,
                     native_rgbx_horizontal_filter,
+                    native_rgbx_mosaic,
+                    native_rgbx_displacement,
                     ..
                 } => {
                     let image = self
@@ -431,8 +433,33 @@ impl PacketPresenter {
                     if let Some(filter)=native_rgbx_horizontal_filter{
                         if !(1..=256).contains(&filter.level)||blend_mode!=0x80||!ignore_source_alpha||opacity!=1.0
                             ||native_rgbx_parameter!=Some(0)||native_rgbx_fixed16_sample.is_some()
-                            ||native_rgbx_mask.is_some()||native_rgbx_transition.is_some()||native_rgbx_vector_sample.is_some(){
+                            ||native_rgbx_mask.is_some()||native_rgbx_transition.is_some()||native_rgbx_vector_sample.is_some()||native_rgbx_mosaic.is_some()||native_rgbx_displacement.is_some(){
                             return Err(error("invalid native horizontal RGBX filter"));
+                        }
+                    }
+                    if let Some(mosaic)=native_rgbx_mosaic{
+                        if mosaic.level>256||mosaic.transparency>255||blend_mode!=0x80||!ignore_source_alpha||opacity!=1.0
+                            ||native_rgbx_parameter!=Some(0)||native_rgbx_fixed16_sample.is_some()
+                            ||native_rgbx_mask.is_some()||native_rgbx_transition.is_some()||native_rgbx_vector_sample.is_some()
+                            ||native_rgbx_horizontal_filter.is_some()||native_rgbx_displacement.is_some(){
+                            return Err(error("invalid native RGBX mosaic filter"));
+                        }
+                    }
+                    if let Some(displacement)=native_rgbx_displacement{
+                        let map=self.sink.texture_info(displacement.map_texture).ok_or_else(||error("native displacement map absent"))?;
+                        if !(1..=256).contains(&displacement.level)||blend_mode!=0x80||!ignore_source_alpha||opacity!=1.0
+                            ||native_rgbx_parameter!=Some(0)||native_rgbx_fixed16_sample.is_some()||native_rgbx_mask.is_some()
+                            ||native_rgbx_transition.is_some()||native_rgbx_vector_sample.is_some()||native_rgbx_horizontal_filter.is_some()
+                            ||native_rgbx_mosaic.is_some()||displacement.map_texture==texture||map.width!=image.width||map.height!=image.height{
+                            return Err(error("invalid native RGBX displacement"));
+                        }
+                        used.insert(displacement.map_texture);
+                        if let Some(second)=displacement.second_texture{
+                            let other=self.sink.texture_info(second).ok_or_else(||error("native second displacement map absent"))?;
+                            if displacement.level==256||second==texture||map.width!=other.width||map.height!=other.height{
+                                return Err(error("invalid native dual displacement geometry"));
+                            }
+                            used.insert(second);
                         }
                     }
                     if let Some(vector)=native_rgbx_vector_sample{
@@ -607,6 +634,8 @@ impl PacketPresenter {
                             native_rgbx_fixed16_sample: None,
                             native_rgbx_vector_sample: None,
                             native_rgbx_horizontal_filter: None,
+                            native_rgbx_mosaic: None,
+                            native_rgbx_displacement: None,
                             rotation_degrees: 0.0,
                             destination_quad: None,
                             linear_sampling: true,
