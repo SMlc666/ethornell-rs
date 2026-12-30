@@ -20,8 +20,17 @@ struct MovieStamp {
 struct SceneStamp {
     canvas: (i32, i32),
     images: Vec<(RuntimeGraphDrawItem, Option<u64>)>,
+    // BackML's owner marker is not a derived image. Its actual ordered
+    // render receipts and immutable source revisions decide dirty/idle.
+    backml: Vec<BackMlStamp>,
     text: Vec<TextStamp>,
     masks: Vec<(i32, i32, Vec<(i32, i32)>)>,
+}
+
+#[derive(PartialEq)]
+struct BackMlStamp {
+    owner:i32,
+    layers:Option<Vec<(native_backml::NativeBackMlLayer,Option<u64>)>>,
 }
 
 #[derive(PartialEq)]
@@ -50,6 +59,18 @@ impl SceneStamp {
                 ));
             }
         }
+        let backml=if api.native_host_plan_enabled{
+            items.iter().filter_map(|item|{
+                let owner=item.owner_object?;
+                if api.display_tree.kind(owner)!=Some(NativeDisplayKind::BackMl){return None;}
+                let layers=api.native_backml_layers(owner,[api.screen_width as u32,api.screen_height as u32],[0,0]).map(|layers|
+                    layers.into_iter().map(|layer|{
+                        let revision=api.graph_images.contains_key(&layer.key).then(||api.graph_image_revision(&layer.key));
+                        (layer,revision)
+                    }).collect());
+                Some(BackMlStamp{owner,layers})
+            }).collect()
+        }else{Vec::new()};
         let images = items
             .into_iter()
             .map(|item| {
@@ -88,6 +109,7 @@ impl SceneStamp {
         Self {
             canvas: (api.screen_width, api.screen_height),
             images,
+            backml,
             text,
             masks,
         }

@@ -120,6 +120,7 @@ impl Default for Graph91MultiLayerRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct Graph91MultiLayerBackgroundState {
+    pub owner: Option<i32>,
     pub active: bool,
     pub object_x_16_16: i32,
     pub object_y_16_16: i32,
@@ -2260,6 +2261,7 @@ impl RuntimeTraceApi {
         self.graph91_multilayer_background.object_x_16_16 = x;
         self.graph91_multilayer_background.object_y_16_16 = y;
         let object = self.graph90_prepare_current_background(NativeBackgroundClass::BackMl);
+        self.graph91_multilayer_background.owner=Some(object);
         if let Some(background) = self
             .graph_object_properties
             .get_mut(&object)

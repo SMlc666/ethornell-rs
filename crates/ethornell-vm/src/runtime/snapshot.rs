@@ -769,8 +769,9 @@ fn draw_runtime_region(
         // Script-visible Graph91:05 and the CPU RGBX display use the
         // same source operation on demand. Ordinary strict GPU presentation
         // never enters this CPU snapshot path or materializes a faded copy.
-        if composite_direct_backf_mask(api,out,src,&item,origin)||composite_direct_backf_sentinel(api,out,src,&item,origin)
+        if composite_native_backml(api,out,&item,origin)||composite_direct_backf_mask(api,out,src,&item,origin)||composite_direct_backf_sentinel(api,out,src,&item,origin)
             ||composite_native_horizontal_filter(api,out,src,&item,origin)||composite_native_mosaic(api,out,src,&item,origin)||composite_native_displacement(api,out,src,&item,origin)
+            ||composite_native_affine_background(api,out,src,&item)
             ||composite_native_mode1(api,out,src,&item,origin)||composite_native_sprite_mask(api,out,src,&item,origin)||composite_native_sprite_vector(api,out,src,&item,origin)||composite_native_fixed16_sprite(api,out,src,&item,origin) {continue;}
         let item = translated_item(item, origin);
         composite_runtime_item(out, src, &item);
@@ -1105,7 +1106,7 @@ fn composite_direct_backf_sentinel(
     item:&RuntimeGraphDrawItem,origin:[i32;2],
 )->bool {
     let Some(owner)=item.owner_object else {return false;};
-    let backn=api.native_host_plan_enabled&&matches!(api.display_tree.kind(owner),Some(super::display_tree::NativeDisplayKind::BackN|super::display_tree::NativeDisplayKind::BackD));
+    let backn=api.native_host_plan_enabled&&matches!(api.display_tree.kind(owner),Some(super::display_tree::NativeDisplayKind::BackN|super::display_tree::NativeDisplayKind::BackS|super::display_tree::NativeDisplayKind::BackD));
     let direct_effect_fill=api.native_host_plan_enabled&&matches!(api.display_tree.kind(owner),
         Some(super::display_tree::NativeDisplayKind::BackRpl|super::display_tree::NativeDisplayKind::BackGrd));
     if (backn||direct_effect_fill)&&item.key==super::native_background::BACK_INACTIVE_FILL_KEY {
@@ -1242,6 +1243,80 @@ fn composite_native_horizontal_filter(api:&RuntimeTraceApi,out:&mut DecodedImage
     }
     for y in y0 as usize..y1 as usize{for x in x0 as usize..x1 as usize{
         out.rgba[(y*out.width as usize+x)*4+3]=255;
+    }}
+    true
+}
+
+/// Script capture only. BackML's virtual temporary has the same RGB1
+/// format as its bound bitmap; the ordinary host never materializes it.
+fn composite_native_backml(api:&RuntimeTraceApi,out:&mut DecodedImage,item:&RuntimeGraphDrawItem,origin:[i32;2])->bool{
+    use crate::render::shared::NativeFixed16Kind;
+    let Some(owner)=item.owner_object else{return false;};
+    if !api.native_host_plan_enabled||api.display_tree.kind(owner)!=Some(super::display_tree::NativeDisplayKind::BackMl){return false;}
+    let Some(layers)=api.native_backml_layers(owner,[out.width,out.height],origin)else{
+        record_raster_error("Unqualified native BackML capture");return true;};
+    if layers.first().is_none_or(|layer|layer.index!=0){clear_region(out);}
+    for layer in layers{
+        let Some(src)=api.graph_images.get(&layer.key)else{record_raster_error("Native BackML source absent");return true;};
+        let (sx,sy,sw,sh)=(layer.region.x as i32,layer.region.y as i32,layer.region.width as i32,layer.region.height as i32);
+        if sx<0||sy<0||sx+sw>src.width as i32||sy+sh>src.height as i32{record_raster_error("Native BackML source extent escaped allocation");return true;}
+        let (w,h)=(out.width,out.height);
+        let axis=layer.axis;
+        let tap=|x:i32,y:i32,c:usize|if x>=0&&y>=0&&x<sw&&y<sh{i32::from(src.rgba[((sy+y) as usize*src.width as usize+(sx+x) as usize)*4+c])}else{0};
+        let mix=|a:i32,b:i32,f:i32|a+(((b-a)*f)>>4);
+        let mut intermediate=super::native_map_filter::blank(w,h);
+        for y in 0..h as i32{for x in 0..w as i32{
+            let q:[i32;2]=std::array::from_fn(|c|axis.start_q16[c]+x*axis.step_x_q16[c]+y*axis.step_y_q16[c]);
+            let at=(y as usize*w as usize+x as usize)*4;
+            let (nx,ny)=((q[0]+32768)>>16,(q[1]+32768)>>16);
+            for c in 0..3{
+                let s=if axis.bilinear_q4{
+                    let (xx,yy)=(q[0]>>16,q[1]>>16);let (fx,fy)=((q[0]>>12)&15,(q[1]>>12)&15);
+                    mix(mix(tap(xx,yy,c),tap(xx+1,yy,c),fx),mix(tap(xx,yy+1,c),tap(xx+1,yy+1,c),fx),fy)
+                }else{tap(nx,ny,c)};
+                if axis.kind==NativeFixed16Kind::BackgroundDirectLayer{
+                    let p=i32::from(layer.parameter);
+                    let odd_outside=!axis.bilinear_q4&&w%2==1&&x==w as i32-1&&(nx<0||ny<0||nx>=sw||ny>=sh)&&p>0;
+                    out.rgba[at+c]=if odd_outside{0}else{(s+(((i32::from(out.rgba[at+c])-s)*(p>>1))>>7)) as u8};
+                }else{intermediate.rgba[at+c]=s as u8;}
+            }
+            if axis.kind==NativeFixed16Kind::BackgroundDirectLayer{out.rgba[at+3]=255;}
+            else{intermediate.rgba[at+3]=255;}
+        }}
+        if axis.kind!=NativeFixed16Kind::BackgroundDirectLayer{
+            if !super::bitmap_blend::blit_mode(out,1,&intermediate,1,0,0,layer.mode,i32::from(layer.parameter)){
+                record_raster_error("Native BackML final bitmap selector unsupported");return true;
+            }
+            for p in out.rgba.as_chunks_mut::<4>().0{p[3]=255;}
+        }
+    }
+    true
+}
+
+/// The original STR/RTT callback uses the actual target descriptor
+/// dimensions and ignores the Graph91 capture translation. Recompute its
+/// shared inverse receipt for this explicit script-visible target only.
+fn composite_native_affine_background(api:&RuntimeTraceApi,out:&mut DecodedImage,src:&DecodedImage,item:&RuntimeGraphDrawItem)->bool{
+    let Some(owner)=item.owner_object else{return false;};
+    if !api.native_host_plan_enabled||!matches!(api.display_tree.kind(owner),Some(super::display_tree::NativeDisplayKind::BackStr|super::display_tree::NativeDisplayKind::BackRtt)){return false;}
+    if item.key==super::native_background::BACK_INACTIVE_FILL_KEY{clear_region(out);return true;}
+    let Some(background)=api.native_affine_background_draw(item,[out.width,out.height]) else{
+        record_raster_error("Unqualified native affine background capture");return true;
+    };
+    let super::native_background_effect::NativeAffineBackground::Copy(axis)=background else{return true;};
+    let (sx,sy,sw,sh)=(item.src_x as i32,item.src_y as i32,item.src_width as i32,item.src_height as i32);
+    let tap=|x:i32,y:i32,c:usize|if x>=0&&y>=0&&x<sw&&y<sh{i32::from(src.rgba[((sy+y) as usize*src.width as usize+(sx+x) as usize)*4+c])}else{0};
+    let blend=|a:i32,b:i32,f:i32|a+(((b-a)*f)>>4);
+    for y in 0..out.height as i32{for x in 0..out.width as i32{
+        let q:[i32;2]=std::array::from_fn(|c|axis.start_q16[c]+x*axis.step_x_q16[c]+y*axis.step_y_q16[c]);
+        let at=(y as usize*out.width as usize+x as usize)*4;
+        for c in 0..3{
+            out.rgba[at+c]=if axis.bilinear_q4{
+                let (xx,yy)=(q[0]>>16,q[1]>>16);let (fx,fy)=((q[0]>>12)&15,(q[1]>>12)&15);
+                blend(blend(tap(xx,yy,c),tap(xx+1,yy,c),fx),blend(tap(xx,yy+1,c),tap(xx+1,yy+1,c),fx),fy) as u8
+            }else{tap((q[0]+32768)>>16,(q[1]+32768)>>16,c) as u8};
+        }
+        out.rgba[at+3]=255;
     }}
     true
 }

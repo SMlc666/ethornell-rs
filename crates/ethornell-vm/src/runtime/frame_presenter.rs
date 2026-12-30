@@ -181,7 +181,7 @@ fn prepare_scene_frame(
     let mut items = api.graph_output_draw_items();
     if api.native_host_plan_enabled {
         for item in &items {
-            if item.owner_object.is_some_and(|owner|matches!(api.display_tree.kind(owner),Some(NativeDisplayKind::BackN|NativeDisplayKind::BackD)))
+            if item.owner_object.is_some_and(|owner|matches!(api.display_tree.kind(owner),Some(NativeDisplayKind::BackN|NativeDisplayKind::BackS|NativeDisplayKind::BackD)))
                 && item.key!=native_background::BACK_INACTIVE_FILL_KEY&&api.direct_background_copy_source_format(item).is_none() {
                 return Err(EthornellError::UnsupportedFormat("unqualified native direct background copy source".into()));
             }
@@ -191,6 +191,10 @@ fn prepare_scene_frame(
             if item.owner_object.is_some_and(|owner|api.display_tree.kind(owner)==Some(NativeDisplayKind::BackGrd))
                 &&item.key!=native_background::BACK_INACTIVE_FILL_KEY&&api.native_backgrd_draw(item).is_none(){
                 return Err(EthornellError::UnsupportedFormat("unqualified native BackGRD source".into()));
+            }
+            if item.owner_object.is_some_and(|owner|matches!(api.display_tree.kind(owner),Some(NativeDisplayKind::BackStr|NativeDisplayKind::BackRtt)))
+                &&item.key!=native_background::BACK_INACTIVE_FILL_KEY&&api.native_affine_background_draw(item,[api.screen_width as u32,api.screen_height as u32]).is_none(){
+                return Err(EthornellError::UnsupportedFormat("unqualified native affine background source".into()));
             }
             if item.owner_object.is_some_and(|owner|api.display_tree.kind(owner)==Some(NativeDisplayKind::BackDst))
                 &&item.key!=native_background::BACK_INACTIVE_FILL_KEY&&api.native_backdst_draw(item).is_none(){
@@ -219,7 +223,10 @@ fn prepare_scene_frame(
             }
         }
         items.retain(|item|api.direct_background_copy_source_format(item).is_none_or(|format|matches!(format,1|2))
-            &&api.native_mode1_sources(item).is_none_or(|sources|sources.kind!=graph::NativeTransitionKind::DirectNoop));
+            &&api.native_mode1_sources(item).is_none_or(|sources|sources.kind!=graph::NativeTransitionKind::DirectNoop)
+            &&api.native_affine_background_draw(item,[api.screen_width as u32,api.screen_height as u32])!=Some(native_background_effect::NativeAffineBackground::NoDraw)
+            &&(!item.owner_object.is_some_and(|owner|api.display_tree.kind(owner)==Some(NativeDisplayKind::BackS))
+                ||item.x+item.width>0.0&&item.y+item.height>0.0&&item.x<api.screen_width as f32&&item.y<api.screen_height as f32));
     }
     items.extend(api.native_control_draw_items());
     for item in &items {
@@ -308,9 +315,25 @@ fn prepare_scene_frame(
             }
         }
     }
+    let mut backml=BTreeMap::new();
+    if api.native_host_plan_enabled{
+        for owner in items.iter().filter_map(|item|item.owner_object){
+            if api.display_tree.kind(owner)!=Some(NativeDisplayKind::BackMl){continue;}
+            let layers=api.native_backml_layers(owner,[api.screen_width as u32,api.screen_height as u32],[0,0])
+                .ok_or_else(||EthornellError::UnsupportedFormat("unqualified native BackML layer format or selector".into()))?;
+            command_count=command_count.saturating_add(layers.len());
+            for layer in &layers{api.ensure_graph_image_materialized(&layer.key);}
+            backml.insert(owner,layers);
+        }
+    }
     let image_for = |key: &str| planes.get(key).or_else(|| api.graph_images.get(key));
     let mut used = BTreeSet::new();
     for item in &items {
+        if let Some(layers)=item.owner_object.and_then(|owner|backml.get(&owner)){
+            if layers.first().is_none_or(|layer|layer.index!=0){used.insert(item.key.as_str());}
+            for layer in layers{used.insert(layer.key.as_str());}
+            continue;
+        }
         if let Some((primary,secondary))=item.owner_object.and_then(|owner|mosaics.get(&owner)){
             if primary.transparency<256{used.insert(item.key.as_str());}
             if let Some(source)=secondary{used.insert(source.key());}
@@ -461,7 +484,7 @@ fn prepare_scene_frame(
             }
         }
     }
-    compose_commands(api, items, textures, &masked_nodes, &direct, &masks)
+    compose_commands(api, items, textures, &masked_nodes, &direct, &masks, &backml)
 }
 
 /// Both roles are owner-qualified. A second normal draw sharing the
@@ -487,12 +510,32 @@ fn compose_commands(
     masked_nodes: &BTreeSet<i32>,
     direct: &BTreeMap<i32, graph::NativeMode1Sources>,
     masks:&BTreeMap<i32,graph::DirectBackfMaskSources>,
+    backml:&BTreeMap<i32,Vec<native_backml::NativeBackMlLayer>>,
 ) -> Result<Vec<RenderCommand>> {
     let mut commands = vec![RenderCommand::Clear {
         color: [0.0, 0.0, 0.0, 1.0],
     }];
     let mut flattened_z = i32::MIN;
     for mut item in items {
+        if let Some(layers)=item.owner_object.and_then(|owner|backml.get(&owner)){
+            flattened_z=item.z.max(flattened_z);
+            let z=graph_render_z(flattened_z);
+            if layers.first().is_none_or(|layer|layer.index!=0){
+                let texture=&textures.get(&item.key).ok_or_else(||EthornellError::Other("native BackML black source absent".into()))?.handle;
+                commands.push(texture_command(&item,texture,z,None));
+            }
+            for layer in layers{
+                let texture=&textures.get(&layer.key).ok_or_else(||EthornellError::Other("native BackML layer source absent".into()))?.handle;
+                let mut draw_item=item.clone();
+                draw_item.key=layer.key.clone();draw_item.src_x=layer.region.x;draw_item.src_y=layer.region.y;
+                draw_item.src_width=layer.region.width;draw_item.src_height=layer.region.height;
+                draw_item.blend_mode=layer.mode;draw_item.opacity=f32::from(256-layer.parameter)/256.0;
+                let mut draw=texture_command(&draw_item,texture,z,Some(layer.parameter));
+                let RenderCommand::DrawTexture{native_rgbx_fixed16_sample,..}=&mut draw else{unreachable!()};
+                *native_rgbx_fixed16_sample=Some(layer.axis);commands.push(draw);
+            }
+            continue;
+        }
         if let Some((primary,secondary))=api.native_backmsc_draw(&item){
             use native_background_effect::MosaicSecondary;
             flattened_z=item.z.max(flattened_z);
@@ -588,6 +631,14 @@ fn compose_commands(
                 map_texture:input("map")?,wave_texture:input("waves")?,wave_count:state.wave_count,clip_xy:state.clip_xy,background});
             *linear_sampling=false;
             commands.push(draw);continue;
+        }
+        if let Some(background)=api.native_affine_background_draw(&item,[api.screen_width as u32,api.screen_height as u32]){
+            if let native_background_effect::NativeAffineBackground::Copy(axis)=background{
+                let mut draw=texture_command(&item,texture,graph_render_z(flattened_z),Some(0));
+                let RenderCommand::DrawTexture{native_rgbx_fixed16_sample,linear_sampling,..}=&mut draw else{unreachable!()};
+                *native_rgbx_fixed16_sample=Some(axis);*linear_sampling=false;commands.push(draw);
+            }
+            continue;
         }
         if let Some(displacement)=api.native_backdst_draw(&item){
             let mut draw=texture_command(&item,texture,graph_render_z(flattened_z),displacement.map.map(|_|0));
@@ -989,7 +1040,7 @@ mod tests {
             },
         )]);
         let nodes = plane.nodes.into_iter().collect();
-        let commands = compose_commands(&api, vec![plane.item], &textures, &nodes, &BTreeMap::new(), &BTreeMap::new()).unwrap();
+        let commands = compose_commands(&api, vec![plane.item], &textures, &nodes, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new()).unwrap();
         let mut textures = 0;
         let mut highlights = 0;
         for command in commands {
@@ -1022,7 +1073,7 @@ mod tests {
             },
         )]);
         let commands =
-            compose_commands(&api(), vec![item(100), item(40), item(i32::MAX)], &textures, &BTreeSet::new(), &BTreeMap::new(), &BTreeMap::new()).unwrap();
+            compose_commands(&api(), vec![item(100), item(40), item(i32::MAX)], &textures, &BTreeSet::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new()).unwrap();
         let mut zs = Vec::new();
         for command in commands.into_iter().skip(1) {
             let RenderCommand::DrawTexture {
@@ -1100,7 +1151,7 @@ mod tests {
         api.surface_text_states.entry(window).or_default().font_size = 28;
         api.start_native_message("ab\ncd".into(), Some(window));
         api.reveal_text_on_input();
-        let commands = compose_commands(&api, Vec::new(), &BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new(), &BTreeMap::new()).unwrap();
+        let commands = compose_commands(&api, Vec::new(), &BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new()).unwrap();
         let pitches = commands
             .iter()
             .filter_map(|command| match command {
@@ -1149,7 +1200,7 @@ mod tests {
         };
         let layout = api.formatted_text_layout(&node);
         api.text_nodes.insert(2, node.clone());
-        let commands = compose_commands(&api, Vec::new(), &BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new(), &BTreeMap::new()).unwrap();
+        let commands = compose_commands(&api, Vec::new(), &BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new()).unwrap();
         assert_eq!(commands.len(), 5);
         let RenderCommand::DrawText {
             text,

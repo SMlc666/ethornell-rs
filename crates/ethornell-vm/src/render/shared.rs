@@ -290,6 +290,8 @@ pub struct NativeRgbxSourceMix {
     pub secondary_texture:TextureId,
     pub mix:u16,
 }
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum NativeFixed16Kind { Sprite, BackgroundCopy, BackgroundLayer, BackgroundDirectLayer }
 #[derive(Debug,Clone,Copy,PartialEq)]
 pub struct NativeRgbxFixed16Sample {
     pub destination:[i32;4],
@@ -302,6 +304,9 @@ pub struct NativeRgbxFixed16Sample {
     /// may use the separate direct affine alpha LUT.
     pub source_format:u8,
     pub direct_alpha:bool,
+    /// Background writes same-format sampled RGB directly, including zero
+    /// outside the native source. Unlike Sprite this is not ARGB coverage.
+    pub kind:NativeFixed16Kind,
     pub row_deform:Option<NativeRgbxRowDeform>,
     pub source_mix:Option<NativeRgbxSourceMix>,
 }

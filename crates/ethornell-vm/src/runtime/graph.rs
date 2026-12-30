@@ -95,38 +95,40 @@ impl NativeFixed16Raster {
         // inverse transform, not full-raster start + truncated increments.
         if self.scales.contains(&0){return None;}
         if dest[2]==0||dest[3]==0{
-            return Some(crate::render::shared::NativeRgbxFixed16Sample{destination:[0;4],start_q16:[0;2],step_x_q16:[0;2],step_y_q16:[0;2],bilinear_q4:self.bilinear_q4,source_format,direct_alpha,row_deform:None,source_mix:None});
+            return Some(crate::render::shared::NativeRgbxFixed16Sample{destination:[0;4],start_q16:[0;2],step_x_q16:[0;2],step_y_q16:[0;2],bilinear_q4:self.bilinear_q4,source_format,direct_alpha,kind:crate::render::shared::NativeFixed16Kind::Sprite,row_deform:None,source_mix:None});
         }
-        let theta=-(f64::from(self.rotation)*std::f64::consts::PI/11_796_480.0);
-        let cos=libm::cos(theta);let sin=libm::sin(theta);
-        let inverse_x=65536.0/f64::from(self.scales[0]);
-        let inverse_y=65536.0/f64::from(self.scales[1]);
         let dx=f64::from(dest[0]-raster_xy[0]-self.origin[0])-f64::from(self.display_fraction_q16[0])/65536.0;
         let dy=f64::from(dest[1]-raster_xy[1]-self.origin[1])-f64::from(self.display_fraction_q16[1])/65536.0;
-        let start=[
-            (f64::from(self.pivot_q16[0])/65536.0+(dx*cos+dy*sin)*inverse_x)*65536.0,
-            (f64::from(self.pivot_q16[1])/65536.0- (dx*sin-dy*cos)*inverse_y)*65536.0,
-        ];
-        let step_x=[inverse_x*cos*65536.0,inverse_y*sin*(-65536.0)];
-        let perpendicular=theta+std::f64::consts::FRAC_PI_2;
-        let step_y=[inverse_x*libm::cos(perpendicular)*(-65536.0),inverse_y*libm::sin(perpendicular)*65536.0];
-        let to_i32=|v:f64|->Option<i32>{let t=v.trunc();(t.is_finite()&&t>=f64::from(i32::MIN)&&t<=f64::from(i32::MAX)).then_some(t as i32)};
-        let map=|v:[f64;2]|->Option<[i32;2]>{Some([to_i32(v[0])?,to_i32(v[1])?])};
-        let start=map(start)?;let step_x=map(step_x)?;let step_y=map(step_y)?;
-        // Check intermediate multiplication/addition as well as extrema.
-        // GLSL signed integer operations cannot be allowed to wrap.
-        for c in 0..2 {
-            for x in [0,i64::from(dest[2].saturating_sub(1).max(0))] {
-                for y in [0,i64::from(dest[3].saturating_sub(1).max(0))] {
-                    let (a,b)=(i64::from(step_x[c])*x,i64::from(step_y[c])*y);
-                    let s=i64::from(start[c])+a;
-                    let q=s+b;
-                    if [a,b,s,q,q+32768].iter().any(|v|i32::try_from(*v).is_err()){return None;}
-                }
-            }
-        }
-        Some(crate::render::shared::NativeRgbxFixed16Sample{destination:dest,start_q16:start,step_x_q16:step_x,step_y_q16:step_y,bilinear_q4:self.bilinear_q4,source_format,direct_alpha,row_deform:None,source_mix:None})
+        native_fixed16_inverse(dest,self.pivot_q16,[dx,dy],self.rotation,self.scales.map(|s|s as u32),
+            self.bilinear_q4,source_format,direct_alpha,false)
     }
+}
+
+/// One original fixed16 inverse coefficient compiler for Sprite and
+/// fullscreen Background. Geometry/qualification stays with the caller.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn native_fixed16_inverse(dest:[i32;4],pivot_q16:[i32;2],offset:[f64;2],rotation:i32,scales:[u32;2],
+    bilinear_q4:bool,source_format:u8,direct_alpha:bool,background_copy:bool)->Option<crate::render::shared::NativeRgbxFixed16Sample>{
+    if scales.contains(&0){return None;}
+    let theta=-(f64::from(rotation)*std::f64::consts::PI/11_796_480.0);
+    let cos=libm::cos(theta);let sin=libm::sin(theta);
+    let inverse_x=65536.0/f64::from(scales[0]);let inverse_y=65536.0/f64::from(scales[1]);
+    let [dx,dy]=offset;
+    let start=[(f64::from(pivot_q16[0])/65536.0+(dx*cos+dy*sin)*inverse_x)*65536.0,
+        (f64::from(pivot_q16[1])/65536.0-(dx*sin-dy*cos)*inverse_y)*65536.0];
+    let step_x=[inverse_x*cos*65536.0,inverse_y*sin*(-65536.0)];
+    let perpendicular=theta+std::f64::consts::FRAC_PI_2;
+    let step_y=[inverse_x*libm::cos(perpendicular)*(-65536.0),inverse_y*libm::sin(perpendicular)*65536.0];
+    let to_i32=|v:f64|->Option<i32>{let t=v.trunc();(t.is_finite()&&t>=f64::from(i32::MIN)&&t<=f64::from(i32::MAX)).then_some(t as i32)};
+    let map=|v:[f64;2]|->Option<[i32;2]>{Some([to_i32(v[0])?,to_i32(v[1])?])};
+    let start=map(start)?;let step_x=map(step_x)?;let step_y=map(step_y)?;
+    // Preserve the established signed shader arithmetic bounds.
+    for c in 0..2 {for x in [0,i64::from(dest[2].saturating_sub(1).max(0))]{for y in [0,i64::from(dest[3].saturating_sub(1).max(0))]{
+        let (a,b)=(i64::from(step_x[c])*x,i64::from(step_y[c])*y);let s=i64::from(start[c])+a;let q=s+b;
+        if [a,b,s,q,q+32768].iter().any(|v|i32::try_from(*v).is_err()){return None;}
+    }}}
+    Some(crate::render::shared::NativeRgbxFixed16Sample{destination:dest,start_q16:start,step_x_q16:step_x,step_y_q16:step_y,
+        bilinear_q4,source_format,direct_alpha,kind:if background_copy{crate::render::shared::NativeFixed16Kind::BackgroundCopy}else{crate::render::shared::NativeFixed16Kind::Sprite},row_deform:None,source_mix:None})
 }
 
 #[cfg(test)]

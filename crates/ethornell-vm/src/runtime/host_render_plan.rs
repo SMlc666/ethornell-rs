@@ -408,11 +408,23 @@ impl PacketPresenter {
                         .texture_info(texture)
                         .ok_or_else(|| error("host render texture absent"))?;
                     if let Some(axis)=native_rgbx_fixed16_sample {
-                        if axis.destination[2]<0||axis.destination[3]<0||ignore_source_alpha
+                        use crate::render::shared::NativeFixed16Kind;
+                        let background=axis.kind!=NativeFixed16Kind::Sprite;
+                        if axis.destination[2]<0||axis.destination[3]<0||ignore_source_alpha!=background
                             ||!matches!(axis.source_format,1|2)||axis.direct_alpha!=(axis.source_format==2&&matches!(blend_mode,0|1|0x20))
                             ||native_rgbx_parameter.is_none()||native_rgbx_mask.is_some()||native_rgbx_transition.is_some()||native_rgbx_vector_sample.is_some()
                             ||!matches!(blend_mode,0|1|0x20|2|3|4|5|6|7|8|9|0x21..=0x27|0x40|0x41|0x80|0xc0|0xc1|0xf0|0xff){
                             return Err(error("invalid native fixed16 RGBX source"));
+                        }
+                        if background&&(axis.source_format!=1||axis.direct_alpha
+                            ||match axis.kind {
+                                NativeFixed16Kind::BackgroundCopy=>blend_mode!=0x80||native_rgbx_parameter!=Some(0)||opacity!=1.0,
+                                NativeFixed16Kind::BackgroundLayer=>!matches!(blend_mode,2|4|5|6|0x21|0x41|0x80|0xc0|0xc1|0xf0),
+                                NativeFixed16Kind::BackgroundDirectLayer=>blend_mode!=1,
+                                NativeFixed16Kind::Sprite=>true,
+                            }||axis.row_deform.is_some()||axis.source_mix.is_some()
+                            ||native_rgbx_displacement.is_some()||native_rgbx_horizontal_filter.is_some()||native_rgbx_mosaic.is_some()){
+                            return Err(error("invalid native direct background affine source"));
                         }
                         if let Some(row)=axis.row_deform{
                             let table=self.sink.texture_info(row.coefficient_texture).ok_or_else(||error("native row coefficient table absent"))?;

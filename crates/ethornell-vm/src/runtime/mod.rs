@@ -2494,6 +2494,13 @@ impl RuntimeTraceApi {
             return;
         }
         let mut needed = Vec::new();
+        if self.native_host_plan_enabled&&self.graph91_multilayer_background.active {
+            for record in &self.graph91_multilayer_background.layers {
+                if record.configured&&record.enabled&&self.graph_resources.get(&record.bitmap).is_some_and(|r|r.generation==record.bitmap_generation){
+                    if let Some((key,_))=self.resource_image_region(record.bitmap){needed.push(key.to_owned());}
+                }
+            }
+        }
         for layer in self.graph_layers.values() {
             if self.lazy_graph_images.contains_key(&layer.key) {
                 needed.push(layer.key.clone());
@@ -9554,9 +9561,37 @@ impl RuntimeTraceApi {
     /// bitmap generation and invoke the clipped native router with literal
     /// raw128/p0, independent of their stored selector/alpha. BackD's
     /// table configuration already requires the exact display format.
+    fn native_backs_source_format(&self,item:&RuntimeGraphDrawItem)->Option<i32>{
+        let owner=item.owner_object?;
+        let bg=self.graph_object_properties.get(&owner)?.background?;
+        if !self.native_host_plan_enabled||bg.class!=NativeBackgroundClass::BackS||bg.active==0
+            ||self.display_tree.kind(owner)!=Some(NativeDisplayKind::BackS)||!self.object_enabled_for_layer(Some(owner))
+            ||!bg.resources_are_current(|id|self.graph_resources.get(&id).map(|r|r.generation))
+            ||item.blend_mode!=0x80||item.opacity!=1.0||!item.ignore_source_alpha||item.rotation_degrees!=0.0||item.destination_quad.is_some()
+            ||item.clip.is_some(){return None;}
+        let (x,y)=bg.integer_position()?;let (w,h)=(self.screen_width,self.screen_height);
+        let bindings=bg.quad_resource_bindings?;
+        let layer_ids=[owner,native_background::BACK_S_ADDITIONAL_LAYER_IDS[0],native_background::BACK_S_ADDITIONAL_LAYER_IDS[1],native_background::BACK_S_ADDITIONAL_LAYER_IDS[2]];
+        // Unique native quadrant geometry establishes the source role,
+        // even when the same bitmap/texture is bound to multiple roles.
+        for (i,((id,_),layer_id)) in bindings.into_iter().zip(layer_ids).enumerate(){
+            let dx=(i%2) as i32*w-x;let dy=(i/2) as i32*h-y;
+            if item.x!=dx as f32||item.y!=dy as f32{continue;}
+            let layer=self.graph_layers.get(&layer_id)?;
+            let (key,source)=self.resource_image_region(id)?;
+            if self.bitmap_formats.get(&id)!=Some(&1)||key!=item.key.as_str()||layer.key!=key||layer.owner_object!=Some(owner)
+                ||layer.target_surface.is_some()||layer.scale_x!=1.0||layer.scale_y!=1.0||layer.opacity!=1.0
+                ||item.src_x!=source.x||item.src_y!=source.y||item.src_width!=source.width||item.src_height!=source.height
+                ||item.width!=w as f32||item.height!=h as f32||item.src_width!=item.width||item.src_height!=item.height{return None;}
+            return Some(1);
+        }
+        None
+    }
+
     fn direct_background_copy_source_format(&self,item:&RuntimeGraphDrawItem)->Option<i32> {
         let owner=item.owner_object?;
         let kind=self.display_tree.kind(owner)?;
+        if kind==NativeDisplayKind::BackS{return self.native_backs_source_format(item);}
         if !self.native_host_plan_enabled||!matches!(kind,NativeDisplayKind::BackN|NativeDisplayKind::BackD|NativeDisplayKind::BackDst|NativeDisplayKind::BackGrd|NativeDisplayKind::BackMsc)
             ||item.blend_mode!=0x80||item.opacity!=1.0||item.x!=0.0||item.y!=0.0
             ||item.rotation_degrees!=0.0||item.destination_quad.is_some()||item.width!=item.src_width||item.height!=item.src_height
@@ -9583,6 +9618,19 @@ impl RuntimeTraceApi {
             ||item.src_x!=source.x||item.src_y!=source.y||item.src_width!=source.width||item.src_height!=source.height
         {return None;}
         Some(format)
+    }
+
+    fn native_affine_background_draw(&self,item:&RuntimeGraphDrawItem,size:[u32;2])->Option<native_background_effect::NativeAffineBackground>{
+        let owner=item.owner_object?;
+        if !self.native_host_plan_enabled||!matches!(self.display_tree.kind(owner),Some(NativeDisplayKind::BackStr|NativeDisplayKind::BackRtt))
+            ||item.blend_mode!=0x80||item.opacity!=1.0||item.x!=0.0||item.y!=0.0||item.rotation_degrees!=0.0||item.destination_quad.is_some()
+            ||!item.ignore_source_alpha||item.clip.is_some_and(|clip|clip.x>0.0||clip.y>0.0||clip.x+clip.width<item.width||clip.y+clip.height<item.height){return None;}
+        let id=self.native_background_effect_source(owner)?;
+        let (key,region)=self.resource_image_region(id)?;
+        let layer=self.graph_layers.get(&owner)?;
+        if key!=item.key||layer.key!=item.key||layer.target_surface.is_some()||layer.scale_x!=1.0||layer.scale_y!=1.0||layer.opacity!=1.0
+            ||item.src_x!=region.x||item.src_y!=region.y||item.src_width!=region.width||item.src_height!=region.height{return None;}
+        self.native_affine_background(owner,size)
     }
 
     fn native_backdst_draw(&self,item:&RuntimeGraphDrawItem)->Option<native_background_effect::NativeDisplacementSources>{
@@ -10055,12 +10103,27 @@ impl RuntimeTraceApi {
         if self.native_host_plan_enabled {
             for (&owner,properties) in &self.graph_object_properties {
                 let Some(bg)=properties.background else{continue;};
+                if bg.class==NativeBackgroundClass::BackMl&&self.display_tree.kind(owner)==Some(NativeDisplayKind::BackMl){
+                    if self.object_enabled_for_layer(Some(owner))&&self.graph_layers.get(&owner).is_some_and(|l|l.enabled&&l.draw_enabled){
+                        let (width,height)=snapshot::runtime_frame_size(self);
+                        items.push(RuntimeGraphDrawItem{owner_object:Some(owner),key:native_background::BACK_INACTIVE_FILL_KEY.to_owned(),
+                            x:0.0,y:0.0,width:width as f32,height:height as f32,src_x:0.0,src_y:0.0,src_width:1.0,src_height:1.0,
+                            opacity:1.0,ignore_source_alpha:true,rotation_degrees:0.0,destination_quad:None,linear_sampling:false,clip:None,
+                            z:self.display_tree.effective_depth(owner,properties.native.priority as i32),blend_mode:0x80,
+                            order_serial:self.display_order_serial(owner,None),hit_id:owner});
+                    }
+                    continue;
+                }
                 let backn=bg.class==NativeBackgroundClass::BackN&&self.display_tree.kind(owner)==Some(NativeDisplayKind::BackN);
+                let backs=bg.class==NativeBackgroundClass::BackS&&self.display_tree.kind(owner)==Some(NativeDisplayKind::BackS);
                 let backrpl=bg.class==NativeBackgroundClass::BackRpl&&self.display_tree.kind(owner)==Some(NativeDisplayKind::BackRpl);
-                let direct_effect=matches!(bg.class,NativeBackgroundClass::BackD|NativeBackgroundClass::BackDst|NativeBackgroundClass::BackGrd|NativeBackgroundClass::BackMsc)
-                    &&matches!(self.display_tree.kind(owner),Some(NativeDisplayKind::BackD|NativeDisplayKind::BackDst|NativeDisplayKind::BackGrd|NativeDisplayKind::BackMsc));
-                if !(backn||backrpl||direct_effect)||!self.object_enabled_for_layer(Some(owner)){continue;}
-                let valid=if direct_effect {self.native_background_effect_source(owner).is_some()}else if backrpl {
+                let direct_effect=matches!(bg.class,NativeBackgroundClass::BackD|NativeBackgroundClass::BackDst|NativeBackgroundClass::BackGrd|NativeBackgroundClass::BackStr|NativeBackgroundClass::BackRtt|NativeBackgroundClass::BackMsc)
+                    &&matches!(self.display_tree.kind(owner),Some(NativeDisplayKind::BackD|NativeDisplayKind::BackDst|NativeDisplayKind::BackGrd|NativeDisplayKind::BackStr|NativeDisplayKind::BackRtt|NativeDisplayKind::BackMsc));
+                if !(backn||backs||backrpl||direct_effect)||!self.object_enabled_for_layer(Some(owner)){continue;}
+                let valid=if direct_effect {self.native_background_effect_source(owner).is_some()}else if backs {
+                    bg.resources_are_current(|id|self.graph_resources.get(&id).map(|r|r.generation))
+                        &&bg.quad_resource_bindings.is_some_and(|roles|roles.into_iter().all(|(id,_)|self.resource_image_region(id).is_some()))
+                }else if backrpl {
                     self.native_vm_effect_bindings_current(owner)
                         &&properties.format_resource.is_some_and(|id|self.resource_image_region(id).is_some())
                 }else{bg.resource_binding.is_some_and(|(id,generation)|self.graph_resources.get(&id).is_some_and(|r|r.generation==generation)
@@ -10078,6 +10141,7 @@ impl RuntimeTraceApi {
         let mut background_secondaries = Vec::new();
         for (layer_id, layer) in &self.graph_layers {
             let owner=layer.owner_object.unwrap_or(*layer_id);
+            if self.native_host_plan_enabled&&self.display_tree.kind(owner)==Some(NativeDisplayKind::BackMl){continue;}
             let is_link_mask = mask_owners.contains(&owner);
             if self.native_host_plan_enabled&&self.graph90_sprite_mode(owner)==Some(2)
                 &&self.graph_object_properties.get(&owner).is_some_and(|p|p.mode2_primary_generation.is_some_and(|generation|
@@ -10091,7 +10155,7 @@ impl RuntimeTraceApi {
                 .owner_object
                 .and_then(|object| self.graph_object_properties.get(&object))
                 .and_then(|properties| properties.background);
-            if self.native_host_plan_enabled && owner_background.is_some_and(|b|matches!(b.class,NativeBackgroundClass::BackN|NativeBackgroundClass::BackRpl|NativeBackgroundClass::BackD|NativeBackgroundClass::BackDst|NativeBackgroundClass::BackGrd|NativeBackgroundClass::BackMsc))
+            if self.native_host_plan_enabled && owner_background.is_some_and(|b|matches!(b.class,NativeBackgroundClass::BackN|NativeBackgroundClass::BackS|NativeBackgroundClass::BackRpl|NativeBackgroundClass::BackD|NativeBackgroundClass::BackDst|NativeBackgroundClass::BackGrd|NativeBackgroundClass::BackStr|NativeBackgroundClass::BackRtt|NativeBackgroundClass::BackMsc))
                 &&layer.owner_object.is_some_and(|owner|inactive_backgrounds.contains(&owner)){continue;}
             // CDspObjBack draw (sub_41C340) with +0x138 == 0 clears the
             // target to black instead of drawing any content layer.
@@ -10153,12 +10217,12 @@ impl RuntimeTraceApi {
                 .owner_object
                 .and_then(|object| self.graph_object_properties.get(&object));
             let raw_backrpl=self.native_host_plan_enabled&&owner_background.is_some_and(|b|b.class==NativeBackgroundClass::BackRpl);
-            let raw_direct_effect=self.native_host_plan_enabled&&owner_background.is_some_and(|b|matches!(b.class,NativeBackgroundClass::BackD|NativeBackgroundClass::BackDst|NativeBackgroundClass::BackGrd|NativeBackgroundClass::BackMsc));
+            let raw_direct_effect=self.native_host_plan_enabled&&owner_background.is_some_and(|b|matches!(b.class,NativeBackgroundClass::BackD|NativeBackgroundClass::BackDst|NativeBackgroundClass::BackGrd|NativeBackgroundClass::BackStr|NativeBackgroundClass::BackRtt|NativeBackgroundClass::BackMsc));
             let node_opacity = node_properties
                 .map(RuntimeGraphObjectProperties::opacity)
                 .unwrap_or(1.0);
             let (blend_mode, node_opacity) = match owner_background {
-                Some(background) if matches!(background.class,NativeBackgroundClass::BackN|NativeBackgroundClass::BackRpl|NativeBackgroundClass::BackD|NativeBackgroundClass::BackDst|NativeBackgroundClass::BackGrd|NativeBackgroundClass::BackMsc)&&self.native_host_plan_enabled => (0x80,1.0),
+                Some(background) if matches!(background.class,NativeBackgroundClass::BackN|NativeBackgroundClass::BackS|NativeBackgroundClass::BackRpl|NativeBackgroundClass::BackD|NativeBackgroundClass::BackDst|NativeBackgroundClass::BackGrd|NativeBackgroundClass::BackStr|NativeBackgroundClass::BackRtt|NativeBackgroundClass::BackMsc)&&self.native_host_plan_enabled => (0x80,1.0),
                 Some(background) if background.class == NativeBackgroundClass::BackB => {
                     if backb_secondary {
                         (0x80, 1.0)
@@ -10294,7 +10358,8 @@ impl RuntimeTraceApi {
             if src_width <= 0.0 || src_height <= 0.0 {
                 continue;
             }
-            let (width,height)=if backf_sentinel_solid||raw_backrpl {
+            let raw_affine_background=raw_direct_effect&&owner_background.is_some_and(|b|matches!(b.class,NativeBackgroundClass::BackStr|NativeBackgroundClass::BackRtt));
+            let (width,height)=if backf_sentinel_solid||raw_backrpl||raw_affine_background {
                 (self.screen_width.max(1) as f32,self.screen_height.max(1) as f32)
             } else if let Some(raster)=mode5_render_state.and_then(|state|state.native_fixed_raster){
                 (raster.extent[0] as f32,raster.extent[1] as f32)
@@ -10385,7 +10450,7 @@ impl RuntimeTraceApi {
                 order_serial,
                 hit_id: layer.hit_id,
             };
-            if raw_direct_effect{
+            if raw_direct_effect||self.native_host_plan_enabled&&owner_background.is_some_and(|b|b.class==NativeBackgroundClass::BackS){
                 item.ignore_source_alpha=true;item.opacity=1.0;item.linear_sampling=false;
             }
             if raw_backrpl {
@@ -10566,7 +10631,7 @@ impl RuntimeTraceApi {
                 ) {
                     return true;
                 }
-                if self.native_host_plan_enabled&&background.class==NativeBackgroundClass::BackN
+                if self.native_host_plan_enabled&&matches!(background.class,NativeBackgroundClass::BackN|NativeBackgroundClass::BackS)
                     &&item.key==native_background::BACK_INACTIVE_FILL_KEY {return true;}
                 background.resources_are_current(|handle| {
                     self.graph_resources
@@ -17946,6 +18011,133 @@ mod input_tests {
         call(&mut api,0x90,0x11,&[1403,3,2,2]);
         api.sync_display_tree_from_runtime();
         assert!(api.graph_output_draw_items().iter().all(|i|i.owner_object!=Some(sprite)));
+    }
+
+    #[test]
+    fn actual_native_backs_full_quadrants_and_all_required_generations(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.screen_width=8;api.screen_height=6;
+        api.bitmap_formats.insert(NATIVE_SCREEN_BITMAP,1);
+        let call=|api:&mut super::RuntimeTraceApi,group,id,args:&[i32]|call_graph(api,group,id,&mut args.iter().copied().map(Value::Int).collect()).unwrap();
+        let pattern=|role:usize|(0..48).flat_map(|i|[role*61+3*i,role*47+7*i,role*29+11*i,20+13*i].map(|v|v as u8)).collect::<Vec<_>>();
+        let mut images=[pattern(0),pattern(1),pattern(2),pattern(3)];
+        let ids=[1570,1571,1572,1573];
+        for (id,pixels) in ids.into_iter().zip(&images){api.store_runtime_bitmap(id,DecodedImage{width:8,height:6,rgba:pixels.clone()},1);}
+        for [sx,sy] in [[0,0],[3,2],[8,6],[0,6],[8,0]]{
+            call(&mut api,0x90,0x42,&[1570,1571,1572,1573,sx,sy]);call(&mut api,0x90,0x4c,&[1,1]);
+            api.sync_display_tree_from_runtime();let items=api.graph_output_draw_items();
+            assert_eq!(items.len(),4);
+            assert!(items.iter().all(|i|api.native_backs_source_format(i)==Some(1)));
+            for [ox,oy,w,h] in [[0,0,8,6],[-3,-2,13,11],[5,3,10,9],[-10,-7,8,6]]{
+                call(&mut api,0x90,0x11,&[1574,w,h,1]);
+                assert_eq!(call(&mut api,0x91,0x05,&[1574,ox,oy,32767]),Value::Int(0));
+                let mut expected=Vec::new();
+                for y in 0..h{for x in 0..w{
+                    let (a,b)=(x+sx+ox,y+sy+oy);
+                    if (0..16).contains(&a)&&(0..12).contains(&b){
+                        let role=(b/6*2+a/8) as usize;let at=(b%6*8+a%8) as usize*4;
+                        expected.extend_from_slice(&images[role][at..at+3]);expected.push(255);
+                    }else{expected.extend_from_slice(&[0,0,0,255]);}
+                }}
+                assert_eq!(api.graph_bitmap_pixels(1574).unwrap().rgba,expected,"seam{sx},{sy} capture{ox},{oy} {w}x{h}");
+            }
+        }
+        // Same texture belongs to two distinct source roles, never choose
+        // a role by key equality. Actual bitmap changes retain allocation.
+        call(&mut api,0x90,0x42,&[1570,1570,1572,1573,3,2]);
+        let generation=api.graph_resources[&1570].generation;
+        call(&mut api,0x90,0x13,&[1570,0x00123456]);
+        assert_eq!(api.graph_resources[&1570].generation,generation);
+        api.refresh_native_selected_backgrounds();api.sync_display_tree_from_runtime();
+        images[0]=vec![18,52,86,255].repeat(48);
+        call(&mut api,0x90,0x11,&[1574,8,6,1]);
+        assert_eq!(call(&mut api,0x91,0x05,&[1574,0,0,32767]),Value::Int(0));
+        let capture=api.graph_bitmap_pixels(1574).unwrap();let cap=&capture.rgba;
+        for y in 0..4{for x in 0..8{assert_eq!(&cap[(y*8+x)*4..(y*8+x)*4+4],&[18,52,86,255]);}}
+        // Every required generation is checked even if its quadrant is
+        // offscreen at seam zero. Inactive black is not a missing item.
+        for id in ids{
+            call(&mut api,0x90,0x42,&[1570,1571,1572,1573,0,0]);
+            call(&mut api,0x90,0x11,&[id,8,6,1]);
+            api.refresh_native_selected_backgrounds();api.sync_display_tree_from_runtime();
+            let items=api.graph_output_draw_items();assert_eq!(items.len(),1);
+            assert_eq!(items[0].key,super::native_background::BACK_INACTIVE_FILL_KEY);
+        }
+    }
+
+    #[test]
+    fn actual_native_background_affine_uses_capture_extent_and_ignores_translation(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.screen_width=11;api.screen_height=9;
+        let call=|api:&mut super::RuntimeTraceApi,group,id,args:&[i32]|call_graph(api,group,id,&mut args.iter().copied().map(Value::Int).collect()).unwrap();
+        let pixels:Vec<u8>=(0..15).flat_map(|i|[17*i+1,200-7*i,3+11*i,20+13*i].map(|v|v as u8)).collect();
+        api.store_runtime_bitmap(1560,DecodedImage{width:5,height:3,rgba:pixels.clone()},1);
+        api.store_runtime_bitmap(1561,DecodedImage{width:5,height:3,rgba:pixels.clone()},2);
+        let get=|x:i32,y:i32,c:usize|if (0..5).contains(&x)&&(0..3).contains(&y){i32::from(pixels[(y*5+x) as usize*4+c])}else{0};
+        for test in 0..8{
+            let linear=test<4;
+            let (p,base,angle,delta,d_angle)=match test{0=>(0,0,0,0,0),1=>(27,0,0,0,0),2=>(128,0,0,0,0),3=>(256,0,0,0,0),
+                4=>(0,65536,0,0,0),5=>(0,131072,45*65536,0,0),6=>(128,131072,30*65536,-32768,-60*65536),_ =>(256,196608,-90*65536,32768,45*65536)};
+            if linear{
+                call(&mut api,0x90,0x48,&[1560,-1,1,5,3]);
+                call(&mut api,0x90,0x38,&[0,0x102,(-1i32<<16)|1,(5<<16)|7]);
+            }else{
+                call(&mut api,0x90,0x49,&[1560,base,angle]);
+                if delta!=0{call(&mut api,0x90,0x38,&[0,0x80,delta,d_angle]);}
+            }
+            call(&mut api,0x90,0x32,&[0,p]);call(&mut api,0x90,0x4c,&[1,1]);
+            for [w,h] in [[11,9],[7,5],[3,2]]{
+                let (cx,cy,sx,sy,angle)=if linear{
+                    let extent=[5.0+2.0*f64::from(p)/256.0,3.0+2.0*f64::from(p)/256.0];
+                    let sx=(f64::from(w)*65540.0/extent[0]) as u32;let sy=(f64::from(h)*65540.0/extent[1]) as u32;
+                    let center=|c:usize,scale:u32,position:f64|{
+                        (position*65536.0).trunc()+((extent[c]*65536.0) as u32>>1) as f64
+                            +if scale<65536{((65536.0/f64::from(scale)-1.0)*32768.0).trunc()}else{0.0}
+                    };
+                    (center(0,sx,-1.0+2.0*f64::from(p)/256.0)/65536.0,center(1,sy,1.0-2.0*f64::from(p)/256.0)/65536.0,sx,sy,0)
+                }else{
+                    let wave=libm::sin(f64::from(p)*std::f64::consts::PI/512.0)*256.0;
+                    let scale=if delta==0||p==0{base as u32}else{
+                        let mag=f64::from(delta.unsigned_abs());let sign=if delta<0{1.0}else{-1.0};
+                        let ratio=sign*(256.0-wave)/256.0+f64::from(delta)/(mag-(mag-65536.0)*wave/256.0);
+                        (f64::from(base)+ratio*65536.0).trunc() as u32
+                    };
+                    (2.5,1.5,scale,scale,angle+((i64::from(d_angle)*i64::from(p))>>8) as i32)
+                };
+                let theta=-f64::from(angle)*std::f64::consts::PI/11_796_480.0;
+                let (co,si)=(libm::cos(theta),libm::sin(theta));let (ix,iy)=(65536.0/f64::from(sx),65536.0/f64::from(sy));
+                let start=[((cx+(-f64::from(w)*0.5*co-f64::from(h)*0.5*si)*ix)*65536.0) as i32,
+                    ((cy-(-f64::from(w)*0.5*si+f64::from(h)*0.5*co)*iy)*65536.0) as i32];
+                let stepx=[(ix*co*65536.0) as i32,(-iy*si*65536.0) as i32];
+                let stepy=[(-ix*libm::cos(theta+std::f64::consts::FRAC_PI_2)*65536.0) as i32,(iy*libm::sin(theta+std::f64::consts::FRAC_PI_2)*65536.0) as i32];
+                let mut expected=Vec::new();
+                for y in 0..h{for x in 0..w{
+                    let q:[i32;2]=std::array::from_fn(|c|start[c]+x*stepx[c]+y*stepy[c]);
+                    for c in 0..3{
+                        let v=if linear{
+                            let (xx,yy)=(q[0].div_euclid(65536),q[1].div_euclid(65536));
+                            let (fx,fy)=((q[0].rem_euclid(65536))/4096,(q[1].rem_euclid(65536))/4096);
+                            let mix=|a:i32,b:i32,f:i32|a+((b-a)*f).div_euclid(16);
+                            mix(mix(get(xx,yy,c),get(xx+1,yy,c),fx),mix(get(xx,yy+1,c),get(xx+1,yy+1,c),fx),fy)
+                        }else{get((q[0]+32768).div_euclid(65536),(q[1]+32768).div_euclid(65536),c)};
+                        expected.push(v as u8);
+                    }expected.push(255);
+                }}
+                for (ox,oy) in [(0,0),(2,-3)]{
+                    call(&mut api,0x90,0x11,&[1562,w,h,1]);
+                    assert_eq!(call(&mut api,0x91,0x05,&[1562,ox,oy,32767]),Value::Int(0));
+                    assert_eq!(api.graph_bitmap_pixels(1562).unwrap().rgba,expected,"affine {test} size {w}x{h} offset{ox},{oy}");
+                }
+            }
+        }
+        call(&mut api,0x90,0x49,&[1561,65536,0]);
+        api.refresh_native_selected_backgrounds();api.sync_display_tree_from_runtime();
+        assert!(api.graph_output_draw_items().is_empty(),"valid mismatching source format is native no-op");
+        call(&mut api,0x90,0x49,&[1560,65536,0]);call(&mut api,0x90,0x11,&[1560,5,3,1]);
+        api.refresh_native_selected_backgrounds();api.sync_display_tree_from_runtime();
+        assert_eq!(api.graph_output_draw_items()[0].key,super::native_background::BACK_INACTIVE_FILL_KEY);
     }
 
     #[test]

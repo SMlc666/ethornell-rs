@@ -10,6 +10,12 @@ pub(super) struct NativeDisplacementSources{
     pub bilinear:bool,
 }
 
+#[derive(Debug,Clone,Copy,PartialEq)]
+pub(super) enum NativeAffineBackground{
+    NoDraw,
+    Copy(crate::render::shared::NativeRgbxFixed16Sample),
+}
+
 #[derive(Debug,Clone)]
 pub(super) enum MosaicSecondary{
     Solid(u8),
@@ -202,7 +208,8 @@ impl RuntimeTraceApi {
         let state=self.background_effects.get(&object)?;
         let index=match (p.background?.class,state.selector){
             (NativeBackgroundClass::BackD,0x44)=>p.alpha_parameter() as u32 as usize,
-            (NativeBackgroundClass::BackGrd,0x46)|(NativeBackgroundClass::BackMsc,0x4A)=>0,
+            (NativeBackgroundClass::BackGrd,0x46)|(NativeBackgroundClass::BackMsc,0x4A)
+            |(NativeBackgroundClass::BackStr,0x48)|(NativeBackgroundClass::BackRtt,0x49)=>0,
             (NativeBackgroundClass::BackDst,0x45)=>{
                 if !state.bindings.iter().skip(1).all(|&(map,generation)|
                     self.graph_resources.get(&map).is_some_and(|r|r.generation==generation)
@@ -214,8 +221,78 @@ impl RuntimeTraceApi {
             _=>return None,
         };
         let &(bitmap,generation)=state.bindings.get(index)?;
+        if matches!(state.selector,0x48|0x49){
+            let format=*self.bitmap_formats.get(&bitmap)?;
+            return (self.graph_resources.get(&bitmap)?.generation==generation
+                &&(format!=1||self.resource_image_region(bitmap).is_some())).then_some(bitmap);
+        }
         (self.graph_resources.get(&bitmap)?.generation==generation&&self.bitmap_formats.get(&bitmap)==Some(&1)
             &&self.resource_image_region(bitmap).is_some()).then_some(bitmap)
+    }
+
+    /// The native STR / RTT subclasses write the target bitmap directly.
+    /// Their original wrapper disregards capture X/Y translation and uses
+    /// the actual destination descriptor's extent, not the screen extent.
+    pub(super) fn native_affine_background(&self,object:i32,size:[u32;2])->Option<NativeAffineBackground>{
+        let p=self.graph_object_properties.get(&object)?;
+        let state=self.background_effects.get(&object)?;
+        let bitmap=self.native_background_effect_source(object)?;
+        if !matches!(state.selector,0x48|0x49){return None;}
+        // A valid nonmatching format makes the same-format native kernel
+        // return without touching the target; stale binding is different.
+        if self.bitmap_formats.get(&bitmap)!=Some(&1){return Some(NativeAffineBackground::NoDraw);}
+        if !size.iter().all(|n|(1..=8192).contains(n))||[p.alpha_parameter(),p.mask_alpha,p.alpha_multiplier]
+            .iter().any(|v|!(0..=256).contains(v)){return None;}
+        let level=p.transparency_parameter();let t=f64::from(level)/256.0;
+        let a=&state.args;
+        let (_,region)=self.resource_image_region(bitmap)?;
+        let source_extent=[region.width,region.height];
+        if !source_extent.iter().all(|v|v.is_finite()&&v.fract()==0.0&&(1.0..=8192.0).contains(v)){return None;}
+        let (pivot,scales,rotation,bilinear)=if state.selector==0x48{
+            let (x,y)=p.background?.integer_position()?;
+            // Target property is separately configured by the actual
+            // subclass. At p=0 its prior content is never used.
+            let target=p.properties.get(&0x102).copied();
+            if level!=0&&target.is_none(){return None;}
+            let (tx,ty,tw,th)=target.map(|(xy,wh)|((xy as i16) as i32,(xy>>16) as i16 as i32,
+                (wh as u16) as u32,(wh as u32)>>16)).unwrap_or((x>>16,y>>16,a[3] as u32,a[4] as u32));
+            let width=f64::from(a[3] as u32)+f64::from(tw.wrapping_sub(a[3] as u32) as i32)*t;
+            let height=f64::from(a[4] as u32)+f64::from(th.wrapping_sub(a[4] as u32) as i32)*t;
+            let extent=[width,height];
+            let dims=extent.map(|v|(v*65536.0).trunc());
+            if dims.iter().any(|v|*v<131072.0){return Some(NativeAffineBackground::NoDraw);}
+            if dims.iter().any(|v|*v>f64::from(u32::MAX)){return None;}
+            let scale=|c:usize|((f64::from(size[c].wrapping_mul(0x10004))/extent[c]).trunc()) as u32;
+            let scales=[scale(0),scale(1)];
+            if scales.contains(&0){return Some(NativeAffineBackground::NoDraw);}
+            let pos=[f64::from(x)+f64::from(tx.wrapping_shl(16).wrapping_sub(x))*t,
+                f64::from(y)+f64::from(ty.wrapping_shl(16).wrapping_sub(y))*t];
+            if pos.iter().any(|v|*v<f64::from(i32::MIN)||*v>f64::from(i32::MAX)){return None;}
+            let center=|c:usize|{
+                let correction=if scales[c]<65536{((65536.0/f64::from(scales[c])-1.0)*32768.0).trunc() as i32}else{0};
+                (pos[c] as i32).wrapping_add((dims[c] as u32>>1) as i32).wrapping_add(correction)
+            };
+            ([center(0),center(1)],scales,0,true)
+        }else{
+            let (base,angle)=p.properties.get(&0x101).copied().unwrap_or((a[1],a[2]));
+            let (delta,rotation_delta)=p.properties.get(&0x80).copied().unwrap_or_default();
+            let mut scale=base as u32;
+            if delta!=0&&level!=0{
+                if delta==i32::MIN{return None;}
+                let wave=libm::sin(f64::from(level)*std::f64::consts::PI/512.0)*256.0;
+                let sign=if delta<0{1.0}else{-1.0};let magnitude=f64::from(delta.unsigned_abs());
+                let ratio=sign*(256.0-wave)/256.0+f64::from(delta)/(magnitude-(magnitude-65536.0)*wave/256.0);
+                let v=ratio*65536.0+f64::from(scale);
+                if !v.is_finite()||v.abs()>f64::from(u32::MAX){return None;}
+                scale=v.trunc() as i64 as u32;
+            }
+            if scale==0{return Some(NativeAffineBackground::NoDraw);}
+            let rotation=angle.wrapping_add(((i64::from(rotation_delta)*i64::from(level))>>8) as i32);
+            (source_extent.map(|v|(v*32768.0) as i32),[scale,scale],rotation,false)
+        };
+        let dest=[0,0,size[0] as i32,size[1] as i32];
+        let offset=[-f64::from(size[0])*0.5,-f64::from(size[1])*0.5];
+        graph::native_fixed16_inverse(dest,pivot,offset,rotation,scales,bilinear,1,false,true).map(NativeAffineBackground::Copy)
     }
 
     /// Effective native BackDST wrapper dispatch. At either dual-map
@@ -296,7 +373,7 @@ impl RuntimeTraceApi {
     }
 
     pub(super) fn background_effect_bindings_current(&self, object: i32) -> bool {
-        if self.native_host_plan_enabled&&matches!(self.graph90_background_class(object),Some(NativeBackgroundClass::BackD|NativeBackgroundClass::BackDst|NativeBackgroundClass::BackGrd|NativeBackgroundClass::BackMsc)){
+        if self.native_host_plan_enabled&&matches!(self.graph90_background_class(object),Some(NativeBackgroundClass::BackD|NativeBackgroundClass::BackDst|NativeBackgroundClass::BackGrd|NativeBackgroundClass::BackStr|NativeBackgroundClass::BackRtt|NativeBackgroundClass::BackMsc)){
             return self.native_background_effect_source(object).is_some();
         }
         self.background_effects.get(&object).is_none_or(|state| {
@@ -313,8 +390,9 @@ impl RuntimeTraceApi {
     /// boundary so no extra idle frame is submitted one callback later.
     pub(super) fn refresh_native_selected_backgrounds(&mut self){
         if !self.native_host_plan_enabled{return;}
+        self.refresh_native_backs_sources();
         let owners=self.background_effects.iter().filter_map(|(&owner,state)|
-            matches!(state.selector,0x44|0x45|0x46|0x4A).then_some(owner)).collect::<Vec<_>>();
+            matches!(state.selector,0x44|0x45|0x46|0x48|0x49|0x4A).then_some(owner)).collect::<Vec<_>>();
         for owner in owners{self.refresh_background_effect(owner);}
     }
 
@@ -331,22 +409,38 @@ impl RuntimeTraceApi {
             return false;
         };
         let alpha = properties.alpha_parameter();
-        if self.native_host_plan_enabled&&matches!(state.selector,0x44|0x45|0x46|0x4A){
+        if self.native_host_plan_enabled&&matches!(state.selector,0x44|0x45|0x46|0x48|0x49|0x4A){
             let Some(bitmap)=self.native_background_effect_source(object) else{
                 if self.graph_layers.remove(&object).is_some(){self.graph_redraw_requested.get_or_insert(false);}
                 return false;
             };
+            if matches!(state.selector,0x48|0x49)&&self.bitmap_formats.get(&bitmap)!=Some(&1){
+                if self.graph_layers.remove(&object).is_some(){self.graph_redraw_requested.get_or_insert(false);}
+                return true;
+            }
             let displacement=if state.selector==0x45{
                 self.prepare_native_displacement_inputs(object).unwrap_or_else(||vec![u64::MAX])
             }else{Vec::new()};
             let receipt=|layer:&RuntimeGraphLayer|(layer.key.clone(),layer.src_x,layer.src_y,layer.width,layer.height);
             let prior=self.graph_layers.get(&object).map(receipt);
+            let retained_position=(state.selector==0x48).then(|| self.graph_object_properties.get(&object).and_then(|p|p.background).map(|b|b.position)).flatten();
             if !self.graph90_sync_primary_layer(object,bitmap,0,0){return false;}
+            if let Some(position)=retained_position{if let Some(background)=self.graph_object_properties.get_mut(&object).and_then(|p|p.background.as_mut()){background.position=position;}}
             if self.graph_layers.get(&object).map(receipt)!=prior{self.graph_redraw_requested.get_or_insert(false);}
             // Only selected native texture bytes and actual filter/input
             // parameters dirty a frame. Unselected table edits are quiet.
             let mut signature=vec![self.graph_layers.get(&object).and_then(|l|self.graph_image_revisions.get(&l.key)).copied().unwrap_or(0)];
             signature.extend(displacement);
+            if matches!(state.selector,0x48|0x49){
+                match self.native_affine_background(object,[self.screen_width as u32,self.screen_height as u32]){
+                    Some(NativeAffineBackground::Copy(axis))=>{
+                        signature.extend(axis.start_q16.into_iter().chain(axis.step_x_q16).chain(axis.step_y_q16).map(|v|v as u64));
+                        signature.push(u64::from(axis.bilinear_q4));
+                    },
+                    Some(NativeAffineBackground::NoDraw)=>signature.push(u64::MAX-1),
+                    None=>signature.push(u64::MAX),
+                }
+            }
             if state.selector==0x46{
                 signature.extend(self.native_backgrd_parameters(object).map_or([u64::MAX,0],|filter|
                     [u64::from(filter.level),u64::from(filter.clamp_edges)]));

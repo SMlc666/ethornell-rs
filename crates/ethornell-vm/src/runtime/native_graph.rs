@@ -1509,6 +1509,7 @@ impl RuntimeTraceApi {
         if source.width != width || source.height != height {
             return false;
         }
+        if self.native_host_plan_enabled&&self.bitmap_formats.get(&resource)!=Some(&1){return false;}
         match (
             self.bitmap_formats.get(&resource),
             self.bitmap_formats.get(&NATIVE_SCREEN_BITMAP),
@@ -1565,12 +1566,18 @@ impl RuntimeTraceApi {
         };
         let width = self.screen_width.max(1);
         let height = self.screen_height.max(1);
-        let quadrants = [
+        let quadrants = if self.native_host_plan_enabled{
+            // Original 424970 intersects each full translated source
+            // quadrant with the actual destination clip. Pre-cropping to
+            // the normal display loses valid offscreen Graph91 pixels.
+            [(-x,-y,0,0,width,height),(width-x,-y,0,0,width,height),
+             (-x,height-y,0,0,width,height),(width-x,height-y,0,0,width,height)]
+        }else{[
             (0, 0, x, y, width - x, height - y),
             (width - x, 0, 0, y, x, height - y),
             (0, height - y, x, 0, width - x, y),
             (width - x, height - y, 0, 0, x, y),
-        ];
+        ]};
         let z = self.graph_object_properties[&object].native.priority as i32;
         let layer_ids = [
             object,
@@ -1611,6 +1618,24 @@ impl RuntimeTraceApi {
                 },
             );
         }
+    }
+
+    /// Rebind an actual current mutation before the ordinary frame without
+    /// reviving a stale numeric slot or eagerly re-laying unchanged roles.
+    pub(super) fn refresh_native_backs_sources(&mut self){
+        if !self.native_host_plan_enabled{return;}
+        let refresh=self.graph_object_properties.iter().filter_map(|(&owner,p)|{
+            let bg=p.background?;
+            if bg.class!=NativeBackgroundClass::BackS||!bg.resources_are_current(|id|self.graph_resources.get(&id).map(|r|r.generation)){return None;}
+            let bindings=bg.quad_resource_bindings?;
+            let ids=[owner,BACK_S_ADDITIONAL_LAYER_IDS[0],BACK_S_ADDITIONAL_LAYER_IDS[1],BACK_S_ADDITIONAL_LAYER_IDS[2]];
+            let changed=bindings.into_iter().zip(ids).any(|((bitmap,_),layer)|{
+                self.resource_image_region(bitmap).is_none_or(|(key,source)|self.graph_layers.get(&layer).is_none_or(|l|
+                    l.key!=key||l.src_x!=source.x||l.src_y!=source.y||l.width!=source.width||l.height!=source.height))
+            });
+            changed.then(||bg.integer_position().map(|(x,y)|(owner,x,y))).flatten()
+        }).collect::<Vec<_>>();
+        for (owner,x,y) in refresh{self.graph90_layout_backs_layers(owner,x,y);self.graph_redraw_requested.get_or_insert(false);}
     }
 
     pub(super) fn graph90_refresh_background_screen_layout(&mut self) {
