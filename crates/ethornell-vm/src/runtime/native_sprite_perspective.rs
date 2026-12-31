@@ -64,8 +64,9 @@ impl RuntimeTraceApi {
             let image=self.graph_images.get(&host.key)?;
             RuntimeClipRect{x:0.0,y:0.0,width:image.width as f32,height:image.height as f32}
         };
+        let filters=self.native_sprite_color_filters(owner);
+        if !super::native_sprite_filters::NativeColorFilterPacket::valid(&filters){return None;}
         if properties.format_resource!=Some(state.args[4])||properties.aux_resource.is_some()
-            ||properties.properties.range(0x1100..=0x110f).any(|(_, &(v,_))|((v as u32>>8)&255)!=0)
             ||self.bitmap_formats.get(&state.args[4])!=Some(&host.source_format)
             ||state.bindings.len()!=1+usize::from(host.source_mix.is_some())
             ||state.bindings.iter().enumerate().any(|(i,(id,_))|self.graph_resources.get(id).is_none_or(|bitmap|
@@ -678,6 +679,65 @@ mod tests {
         api.store_runtime_bitmap(1302,secondary,1);api.tick_mode6_rasters();
         assert!(!api.graph_layers.contains_key(&sprite));assert!(!api.graph_images.contains_key(&rows));
         assert!(!api.graph_images.contains_key(&NativePerspectiveReceipt::deform_key(sprite)));
+    }
+
+    #[test]
+    fn strict_native_mode6_ordered_post_projection_color_filters_preserve_raw_source_and_actual_capture(){
+        let manager=ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.native_renderer_bgi_16562=true;api.screen_width=20;api.screen_height=20;
+        let call=|api:&mut RuntimeTraceApi,group,id,args:&[i32]|GraphApi::call_graph(api,&mut NativeCallFrame::new(
+            NativeOpcode{group,id},args.iter().copied().map(Value::Int).collect())).unwrap();
+        let raw=DecodedImage{width:6,height:5,rgba:(0..30).flat_map(|i|[(17*i+5) as u8,(201-5*i) as u8,(11*i+3) as u8,255]).collect()};
+        api.store_runtime_bitmap(1300,raw.clone(),1);
+        let sprite=call(&mut api,0x90,0x50,&[]).as_i32();
+        let args=[sprite,-6*65536,-5*65536,0,1300,-1,0,-1,0,0,0,0,0,0,256,0,0,1,0,0];
+        call(&mut api,0x90,0x5d,&args);call(&mut api,0x90,0x54,&[sprite,1]);api.sync_display_tree_from_runtime();
+        let rows=NativePerspectiveReceipt::row_key(sprite);let row_revision=api.graph_image_revision(&rows);
+        call(&mut api,0x90,0x11,&[1301,20,20,1]);
+        let updates=[(0,1,256,0xef3801),(1,2,128,0x13f1ce),(2,3,127,0x3070d2),(3,4,255,0x19c07f),
+            (4,5,129,0xf00419),(0,1,0,0x334488),(1,2,65535,0xc9138f),(5,1,32768,0xa153e7),(2,0,256,0),
+            (15,3,256,0x9799fb),(4,0,0,0)];
+        let mut slots=BTreeMap::new();
+        let wrap=|v:i64|(v+32768).rem_euclid(65536)-32768;
+        for (slot,kind,strength,color) in updates.into_iter().chain((0..16).map(|slot|(slot,0,0,0))){
+            let p=((strength as u32)<<16)|((kind as u32)<<8)|slot as u32;
+            call(&mut api,0x90,0x38,&[sprite,0x11,p as i32,color]);
+            slots.remove(&slot);if kind!=0{slots.insert(slot,(kind,strength,color));}
+            api.sync_display_tree_from_runtime();
+            let item=api.graph_draw_items().into_iter().find(|item|item.owner_object==Some(sprite)).unwrap();
+            let receipt=api.native_mode6_draw(&item).expect("strict filtered projection");
+            assert_eq!(receipt.row_revision,row_revision);
+            assert_eq!(api.graph_images[&receipt.key],raw);
+            assert!(!api.native_sprite_filtered_draws.contains_key(&sprite));
+            let mut expected=[0,0,0,255].repeat(400);
+            for y in 0..5{for x in 0..6{
+                let at=(y*6+x)*4;
+                let mut rgb=raw.rgba[at..at+3].iter().map(|v|i64::from(*v)).collect::<Vec<_>>();
+                for &(kind,strength,color) in slots.values(){
+                    let m=i64::from(strength);let grey=77*rgb[0]+150*rgb[1]+29*rgb[2];
+                    for (lane,d) in rgb.iter_mut().enumerate(){
+                        let a=*d;let c=i64::from((color>>(16-lane*8))&255);
+                        let next=match kind{
+                            1=>a+wrap(((a^c)-a)*wrap(m).div_euclid(2)).div_euclid(128),
+                            2=>a+wrap((grey*c/65536-a)*(m/2)).div_euclid(128),
+                            3=>((a*(256-m)).rem_euclid(65536)+(c*m).rem_euclid(65536)).min(65535)/256,
+                            4=>a+(c*m).rem_euclid(65536)/256,
+                            5=>a-(c*m).rem_euclid(65536)/256,
+                            _=>unreachable!()};
+                        *d=next.clamp(0,255);
+                    }
+                }
+                let off=((y+5)*20+x+4)*4;
+                for lane in 0..3{expected[off+lane]=rgb[lane] as u8;}
+            }}
+            assert_eq!(call(&mut api,0x91,0x05,&[1301,0,0,32767]),Value::Int(0));
+            assert_eq!(api.graph_bitmap_pixels(1301).unwrap().rgba,expected);
+        }
+        assert!(api.native_sprite_color_filters(sprite).is_empty());
+        assert!(!super::super::native_sprite_filters::NativeColorFilterPacket::valid(&[(256,0),(256,0)]));
+        assert!(!super::super::native_sprite_filters::NativeColorFilterPacket::valid(&[(6<<8,0)]));
+        assert!(!super::super::native_sprite_filters::NativeColorFilterPacket::valid(&[((1<<8)|16,0)]));
     }
 
     #[test]

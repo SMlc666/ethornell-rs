@@ -24,6 +24,7 @@ struct SceneStamp {
     // render receipts and immutable source revisions decide dirty/idle.
     backml: Vec<BackMlStamp>,
     perspective: Vec<PerspectiveStamp>,
+    fixed16_filters:Vec<(i32,Vec<(i32,i32)>)>,
     text: Vec<TextStamp>,
     masks: Vec<(i32, i32, Vec<(i32, i32)>)>,
 }
@@ -37,6 +38,7 @@ struct PerspectiveStamp{
     extent:[u32;2],
     deformation:Option<([u32;2],u64)>,
     source_mix:Option<(String,u64,u16)>,
+    color_filters:Vec<(i32,i32)>,
 }
 
 #[derive(PartialEq)]
@@ -87,7 +89,17 @@ impl SceneStamp {
             let owner=item.owner_object?;
             let receipt=api.native_mode6_draw(item)?;
             Some(PerspectiveStamp{owner,row_revision:receipt.row_revision,source_format:receipt.source_format,
-                level:receipt.level,extent:receipt.extent,deformation:receipt.deformation,source_mix:receipt.source_mix.clone()})
+                level:receipt.level,extent:receipt.extent,deformation:receipt.deformation,source_mix:receipt.source_mix.clone(),
+                color_filters:api.native_sprite_color_filters(owner)})
+        }).collect();
+        let fixed16_filters=items.iter().filter_map(|item|{
+            let owner=item.owner_object?;
+            // Even an unqualified active filter is a real changed native
+            // scene input. It must reach the strict plan refusal instead
+            // of being silently classified as a quiet frame.
+            if !api.native_host_plan_enabled||!matches!(api.graph90_sprite_mode(owner),Some(2|5)){return None;}
+            let filters=api.native_sprite_color_filters(owner);
+            (!filters.is_empty()).then_some((owner,filters))
         }).collect();
         let images = items
             .into_iter()
@@ -129,6 +141,7 @@ impl SceneStamp {
             images,
             backml,
             perspective,
+            fixed16_filters,
             text,
             masks,
         }

@@ -286,6 +286,13 @@ pub struct NativeRgbxPerspective{
     pub source_format:u8,
     pub row_deform:Option<NativeRgbxRowDeform>,
     pub source_mix:Option<NativeRgbxSourceMix>,
+    pub color_filters:Option<NativeColorFilters>,
+}
+/// Ordered post-raster integer filter records (one immutable RGBA8 plane).
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct NativeColorFilters {
+    pub coefficient_texture:TextureId,
+    pub count:u8,
 }
 /// Native intermediate sampling before the existing exact RGBX router.
 /// Source-qualified fixed16 inverse map at the actual clipped raster.
@@ -326,6 +333,7 @@ pub struct NativeRgbxFixed16Sample {
     pub kind:NativeFixed16Kind,
     pub row_deform:Option<NativeRgbxRowDeform>,
     pub source_mix:Option<NativeRgbxSourceMix>,
+    pub color_filters:Option<NativeColorFilters>,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub enum RenderCommand {

@@ -31,7 +31,55 @@ pub(super) fn item_quad(item: &RuntimeGraphDrawItem) -> Option<[[f32; 2]; 4]> {
         }),
     )
 }
+/// Immutable small coefficient plane. The existing frame-local texture cache
+/// owns these inputs; normal strict presentation never pre-rasterizes a Sprite.
+pub(super) struct NativeColorFilterPacket {
+    pub key:String,
+    pub image:DecodedImage,
+    pub count:u8,
+}
+impl NativeColorFilterPacket {
+    pub(super) fn new(filters:&[(i32,i32)])->Option<Self>{
+        if filters.is_empty()||!Self::valid(filters){return None;}
+        let mut rgba=Vec::with_capacity(filters.len()*8);
+        let mut key=String::from("runtime:native-sprite-color-filter:");
+        use std::fmt::Write as _;
+        for &(packed,color) in filters{
+            let value=packed as u32;
+            write!(&mut key,"{value:08x}{:08x}",color as u32).expect("String formatting");
+            rgba.extend_from_slice(&packed.to_le_bytes());
+            rgba.extend_from_slice(&color.to_le_bytes());
+        }
+        Some(Self{key,image:DecodedImage{width:2,height:filters.len() as u32,rgba},count:filters.len() as u8})
+    }
+    pub(super) fn valid(filters:&[(i32,i32)])->bool{
+        if filters.len()>16{return false;}
+        let mut previous=None;
+        filters.iter().all(|&(packed,_)|{
+            let value=packed as u32;
+            let slot=value&255;
+            let valid=slot<16&&previous.is_none_or(|prior|prior<slot)&&matches!((value>>8)&255,1..=5);
+            previous=Some(slot);
+            valid
+        })
+    }
+}
 impl RuntimeTraceApi {
+    pub(super) fn native_sprite_color_filters(&self,object:i32)->Vec<(i32,i32)>{
+        self.graph_object_properties.get(&object).into_iter().flat_map(|p|
+            p.properties.range(0x1100..=0x110f).map(|(_,v)|*v))
+            .filter(|(packed,_)|(*packed as u32>>8)&255!=0).collect()
+    }
+
+    /// Source1 transforms necessarily produce the native ARGB intermediate
+    /// before 419CF0. Source2's direct alpha-LUT and plain identity paths
+    /// require separate original dispatch proof, not this qualification.
+    pub(super) fn native_fixed16_filter_supported(&self,owner:i32,format:i32,mode:i32)->bool{
+        let filters=self.native_sprite_color_filters(owner);
+        filters.is_empty()||(self.native_renderer_bgi_16562&&format==1&&matches!(mode,0|1|0x20)
+            &&NativeColorFilterPacket::valid(&filters))
+    }
+
     pub(super) fn refresh_native_sprite_filters(&mut self) {
         let any_sprite_filter = self.graph_object_properties.iter().any(|(&object, properties)| {
             !properties.properties.is_empty()
@@ -55,11 +103,11 @@ impl RuntimeTraceApi {
                 if self.display_tree.kind(object) != Some(NativeDisplayKind::Sprite) {
                     return None;
                 }
-                let properties = self.graph_object_properties.get(&object)?;
-                let filters = (0..16u32)
-                    .filter_map(|i| properties.properties.get(&(0x1100 | i)).copied())
-                    .filter(|(packed, _)| (*packed as u32 >> 8) & 255 != 0)
-                    .collect::<Vec<_>>();
+                // Native projective intermediate is generated on the host GPU,
+                // before these ordered filters. A CPU affine approximation
+                // here would destroy the recovered geometry and raw identity.
+                if self.native_host_plan_enabled&&matches!(self.graph90_sprite_mode(object),Some(2|5|6)){return None;}
+                let filters=self.native_sprite_color_filters(object);
                 (!filters.is_empty()).then_some((object, item, filters))
             })
             .collect::<Vec<_>>();
@@ -216,7 +264,7 @@ pub(super) fn rasterize_source(
 }
 /// SSE2 integer channel equations from410D80/F80,4111E0/3B0,4116F0,
 /// 4118E0 and411A00. Preserve signed16 multiplication and quantization.
-fn apply_color_filter(image: &mut DecodedImage, kind: u8, color: i32, strength: u16) {
+pub(super) fn apply_color_filter(image: &mut DecodedImage, kind: u8, color: i32, strength: u16) {
     let color = [
         (color as u32 >> 16) as u8,
         (color as u32 >> 8) as u8,
@@ -251,10 +299,75 @@ fn apply_color_filter(image: &mut DecodedImage, kind: u8, color: i32, strength: 
     }
 }
 
+/// Actual BGI 1.656.2 ARGB temporary kernels, in place after native
+/// resampling. XOR and colorize test two alpha lanes at a time (an odd
+/// transparent tail is zeroed). The color-zero fade has its own
+/// destination composition; subtract consumes the full DWORD color.
+pub(super) fn apply_native_argb_color_filter(
+    image: &mut DecodedImage, kind:u8, color:i32, strength:u16,
+) {
+    let rgb=color as u32;
+    if kind==3 && rgb==0 {
+        if strength==0{return;}
+        for pixel in image.rgba.as_chunks_mut::<4>().0 {
+            let a=u32::from(pixel[3]);
+            if a==0{continue;}
+            let dw=(256-a)*a;
+            let total=a*256+dw;
+            let source=a.wrapping_mul(256u32.wrapping_sub(u32::from(strength))).wrapping_shl(16)/total;
+            let destination=dw.wrapping_shl(16)/total;
+            for v in &mut pixel[..3] {
+                *v=(u32::from(*v).wrapping_mul(source).wrapping_add(u32::from(*v).wrapping_mul(destination))>>16) as u8;
+            }
+            pixel[3]=(total>>8) as u8;
+        }
+        return;
+    }
+    if matches!(kind,1|2) {
+        // Alpha is invariant for these two kernels, so it is safe to
+        // clear fully transparent pairs after applying the scalar math.
+        apply_color_filter(image,kind,color,strength);
+        for row in image.rgba.chunks_exact_mut(image.width as usize*4) {
+            for pair in row.chunks_mut(8) {
+                if pair[3]==0 && (pair.len()==4 || pair[7]==0){pair.fill(0);}
+            }
+        }
+        return;
+    }
+    apply_color_filter(image,kind,color,strength);
+    if kind==5 {
+        let difference=((rgb>>24) as u16).wrapping_mul(strength)>>8;
+        for pixel in image.rgba.as_chunks_mut::<4>().0 {
+            pixel[3]=pixel[3].saturating_sub(difference as u8);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{GraphApi, NativeCallFrame, NativeOpcode, Value};
+    #[test]
+    fn actual_16562_argb_pairs_black_fade_and_full_color_subtract() {
+        // Authored BGRA 5-wide CPU control, converted to repository RGBA.
+        let bgra=[17,80,199,0,201,11,58,0,92,76,38,1,12,134,97,255,67,77,87,0];
+        let rgba=|bytes:&[u8]|bytes.chunks_exact(4).flat_map(|v|[v[2],v[1],v[0],v[3]]).collect::<Vec<_>>();
+        let cases=[
+            (1,0x123456,128,[0,0,0,0,0,0,0,0,51,98,45,1,51,156,106,255,0,0,0,0]),
+            (2,0xfedcba,256,[0,0,0,0,0,0,0,0,48,57,65,1,79,93,108,255,0,0,0,0]),
+            (3,0,127,[17,80,199,0,201,11,58,0,69,57,28,1,6,67,49,255,67,77,87,0]),
+            (3,0,65535,bgra),
+            (3,0x123456,128,[51,66,108,0,143,31,38,0,89,64,28,1,49,93,57,255,76,64,52,0]),
+            (4,0xff123456u32 as i32,256,[103,132,217,0,255,63,76,0,178,128,56,1,98,186,115,255,153,129,105,0]),
+            (5,0x80123456u32 as i32,256,[0,28,181,0,115,0,40,0,6,24,20,0,0,82,79,127,0,25,69,0]),
+        ];
+        for (kind,color,strength,expected) in cases {
+            let mut image=DecodedImage{width:5,height:1,rgba:rgba(&bgra)};
+            apply_native_argb_color_filter(&mut image,kind,color,strength);
+            assert_eq!(image.rgba,rgba(&expected),"original kind {kind} color {color:x}");
+        }
+    }
+
     #[test]
     fn property11_decodes_three_fields_and_runs_ordered_post_raster_filters() {
         let manager = ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();

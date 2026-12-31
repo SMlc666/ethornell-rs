@@ -95,7 +95,7 @@ impl NativeFixed16Raster {
         // inverse transform, not full-raster start + truncated increments.
         if self.scales.contains(&0){return None;}
         if dest[2]==0||dest[3]==0{
-            return Some(crate::render::shared::NativeRgbxFixed16Sample{destination:[0;4],start_q16:[0;2],step_x_q16:[0;2],step_y_q16:[0;2],bilinear_q4:self.bilinear_q4,source_format,direct_alpha,kind:crate::render::shared::NativeFixed16Kind::Sprite,row_deform:None,source_mix:None});
+            return Some(crate::render::shared::NativeRgbxFixed16Sample{destination:[0;4],start_q16:[0;2],step_x_q16:[0;2],step_y_q16:[0;2],bilinear_q4:self.bilinear_q4,source_format,direct_alpha,kind:crate::render::shared::NativeFixed16Kind::Sprite,row_deform:None,source_mix:None,color_filters:None});
         }
         let dx=f64::from(dest[0]-raster_xy[0]-self.origin[0])-f64::from(self.display_fraction_q16[0])/65536.0;
         let dy=f64::from(dest[1]-raster_xy[1]-self.origin[1])-f64::from(self.display_fraction_q16[1])/65536.0;
@@ -128,7 +128,7 @@ pub(crate) fn native_fixed16_inverse(dest:[i32;4],pivot_q16:[i32;2],offset:[f64;
         if [a,b,s,q,q+32768].iter().any(|v|i32::try_from(*v).is_err()){return None;}
     }}}
     Some(crate::render::shared::NativeRgbxFixed16Sample{destination:dest,start_q16:start,step_x_q16:step_x,step_y_q16:step_y,
-        bilinear_q4,source_format,direct_alpha,kind:if background_copy{crate::render::shared::NativeFixed16Kind::BackgroundCopy}else{crate::render::shared::NativeFixed16Kind::Sprite},row_deform:None,source_mix:None})
+        bilinear_q4,source_format,direct_alpha,kind:if background_copy{crate::render::shared::NativeFixed16Kind::BackgroundCopy}else{crate::render::shared::NativeFixed16Kind::Sprite},row_deform:None,source_mix:None,color_filters:None})
 }
 
 #[cfg(test)]

@@ -1648,7 +1648,11 @@ fn composite_native_mode6(api:&RuntimeTraceApi,out:&mut DecodedImage,src:&Decode
         let Some(secondary)=api.graph_images.get(key)else{record_raster_error("Native perspective secondary absent");return true;};
         Some((*mix,secondary))
     }else{None};
-    let image=super::perspective_blit::native_replace_capture(src,[r.x as u32,r.y as u32,r.width as u32,r.height as u32],receipt.source_format,receipt.extent,receipt.spans.as_ref(),deformation,source_mix);
+    let mut image=super::perspective_blit::native_replace_capture(src,[r.x as u32,r.y as u32,r.width as u32,r.height as u32],receipt.source_format,receipt.extent,receipt.spans.as_ref(),deformation,source_mix);
+    let owner=item.owner_object.expect("qualified perspective owner");
+    for (packed,color) in api.native_sprite_color_filters(owner){
+        super::native_sprite_filters::apply_native_argb_color_filter(&mut image,((packed as u32>>8)&255) as u8,color,(packed as u32>>16) as u16);
+    }
     let Some(mut clipped)=new_raster((x1-x0) as u32,(y1-y0) as u32)else{return true;};
     for y in y0..y1{
         let i=((y-item.y as i32) as usize*image.width as usize+(x0-item.x as i32) as usize)*4;
@@ -1669,7 +1673,12 @@ fn composite_native_fixed16_sprite(
     api:&RuntimeTraceApi,out:&mut DecodedImage,src:&DecodedImage,
     item:&RuntimeGraphDrawItem,origin:[i32;2],
 )->bool{
-    let Some(raster)=api.native_sprite_fixed16_raster(item,true) else{return false;};
+    let qualified_filters=item.owner_object.filter(|owner|api.native_host_plan_enabled&&matches!(api.graph90_sprite_mode(*owner),Some(2|5)))
+        .map(|owner|api.native_sprite_color_filters(owner)).unwrap_or_default();
+    let Some(raster)=api.native_sprite_fixed16_raster(item,true) else{
+        if !qualified_filters.is_empty(){record_raster_error("Unqualified native fixed16 color filter capture");return true;}
+        return false;
+    };
     let Some(parameter)=api.native_rgbx_parameter_draw(item) else{return false;};
     let item=translated_item(item.clone(),origin);
     let mut x0=item.x.max(0.0);
@@ -1731,6 +1740,9 @@ fn composite_native_fixed16_sprite(
         let to=((y-y0) as usize*intermediate.width as usize+(x-x0) as usize)*4;
         intermediate.rgba[to..to+4].copy_from_slice(&sample);
     }}
+    for (packed,color) in qualified_filters{
+        super::native_sprite_filters::apply_native_argb_color_filter(&mut intermediate,((packed as u32>>8)&255) as u8,color,(packed as u32>>16) as u16);
+    }
     if axis.direct_alpha{
         let coverage=256-i32::from(parameter);
         // Direct nearest 41AE80 / bilinear 41A790 are not the intermediate bitmap router:

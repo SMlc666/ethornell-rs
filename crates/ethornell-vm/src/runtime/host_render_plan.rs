@@ -444,6 +444,17 @@ impl PacketPresenter {
                             }
                             used.insert(mix.secondary_texture);
                         }
+                        if let Some(filters)=perspective.color_filters{
+                            let coefficients=self.sink.texture_info(filters.coefficient_texture)
+                                .ok_or_else(||error("native perspective color filters absent"))?;
+                            if !(1..=16).contains(&filters.count)||coefficients.width!=2||coefficients.height!=u32::from(filters.count)
+                                ||[texture,perspective.rows_texture,perspective.reciprocal_texture].contains(&filters.coefficient_texture)
+                                ||perspective.row_deform.is_some_and(|row|row.coefficient_texture==filters.coefficient_texture)
+                                ||perspective.source_mix.is_some_and(|mix|mix.secondary_texture==filters.coefficient_texture){
+                                return Err(error("invalid native perspective color filter ownership"));
+                            }
+                            used.insert(filters.coefficient_texture);
+                        }
                     }
                     if let Some(axis)=native_rgbx_fixed16_sample {
                         use crate::render::shared::NativeFixed16Kind;
@@ -487,6 +498,19 @@ impl PacketPresenter {
                                 return Err(error("invalid native RGB projected dual sources"));
                             }
                             used.insert(mix.secondary_texture);
+                        }
+                        if let Some(filters)=axis.color_filters{
+                            let coefficients=self.sink.texture_info(filters.coefficient_texture)
+                                .ok_or_else(||error("native fixed16 color filters absent"))?;
+                            if axis.kind!=NativeFixed16Kind::Sprite||axis.source_format!=1||axis.direct_alpha
+                                ||!matches!(blend_mode,0|1|0x20)||!(1..=16).contains(&filters.count)
+                                ||coefficients.width!=2||coefficients.height!=u32::from(filters.count)
+                                ||filters.coefficient_texture==texture
+                                ||axis.row_deform.is_some_and(|row|row.coefficient_texture==filters.coefficient_texture)
+                                ||axis.source_mix.is_some_and(|mix|mix.secondary_texture==filters.coefficient_texture){
+                                return Err(error("invalid native fixed16 color filter ownership or source"));
+                            }
+                            used.insert(filters.coefficient_texture);
                         }
                     }
                     if let Some(filter)=native_rgbx_horizontal_filter{

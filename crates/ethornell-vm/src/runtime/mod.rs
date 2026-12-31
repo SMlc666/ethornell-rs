@@ -9734,7 +9734,6 @@ impl RuntimeTraceApi {
             ||self.aux_masked_sprites.contains_key(&owner) {return None;}
         let properties=self.graph_object_properties.get(&owner)?;
         if properties.aux_resource.is_some()
-            ||properties.properties.keys().any(|key|(0x1100..0x1110).contains(key))
             ||!(0..=256).contains(&properties.alpha_parameter()) {return None;}
         let raster=properties.mode2_native_raster?;
         if raster.identity(){return None;}
@@ -9743,7 +9742,8 @@ impl RuntimeTraceApi {
         let bitmap=properties.format_resource?;
         let format=*self.bitmap_formats.get(&bitmap)?;
         if properties.mode2_primary_generation!=Some(self.graph_resources.get(&bitmap)?.generation)
-            ||!matches!(format,1|2)||item.ignore_source_alpha!=(format==1){return None;}
+            ||!matches!(format,1|2)||item.ignore_source_alpha!=(format==1)
+            ||!self.native_fixed16_filter_supported(owner,format,item.blend_mode){return None;}
         let (key,region)=self.resource_image_region(bitmap)?;
         let layer=self.graph_layers.get(&owner)?;
         let (scale_x,scale_y)=(sx as f32/65536.0,sy as f32/65536.0);
@@ -9775,14 +9775,15 @@ impl RuntimeTraceApi {
             ||self.native_filters.contains_key(&owner)||self.native_sprite_masks.contains_key(&owner)
             ||self.aux_masked_sprites.contains_key(&owner){return None;}
         let properties=self.graph_object_properties.get(&owner)?;
-        if properties.aux_resource.is_some()||properties.properties.keys().any(|key|(0x1100..0x1110).contains(key))
+        if properties.aux_resource.is_some()
             ||!(0..=256).contains(&properties.alpha_parameter()){return None;}
         let state=self.graph_mode5_render_states.get(&owner)?;
         let raster=state.native_fixed_raster?;
         let bitmap=state.display_resource;
         let format=*self.bitmap_formats.get(&bitmap)?;
         if Some(bitmap)!=properties.format_resource||state.native_source_generation!=Some(self.graph_resources.get(&bitmap)?.generation)
-            ||!matches!(format,1|2)||item.ignore_source_alpha!=(format==1){return None;}
+            ||!matches!(format,1|2)||item.ignore_source_alpha!=(format==1)
+            ||!self.native_fixed16_filter_supported(owner,format,item.blend_mode){return None;}
         let mip_key=format!("runtime:sprite-mode5-mip:{owner}");
         let dual_key=format!("runtime:sprite-mode5-dual:{owner}:primary");
         let (key,region)=if let Some((dual,secondary,generation))=state.native_dual{
@@ -17807,6 +17808,41 @@ mod input_tests {
             let sample=api.native_sprite_fixed16_sample(&item,true).expect("qualified positive native transform");
             assert_eq!(sample.bilinear_q4,raster!=0);
             assert_eq!(api.native_rgbx_parameter_draw(&item),Some(128));
+        }
+    }
+
+    #[test]
+    fn strict_native_fixed16_rgb1_color_filters_apply_after_sampling_and_preserve_raw_capture(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.native_renderer_bgi_16562=true;api.screen_width=5;api.screen_height=3;
+        let source=[200,6,11,7,0,200,22,8,33,0,200,9,121,43,181,10,37,201,119,11,5,12,238,12].to_vec();
+        api.store_runtime_bitmap(1210,DecodedImage{width:3,height:2,rgba:source.clone()},1);
+        let Value::Int(sprite)=call_graph(&mut api,0x90,0x50,&mut vec![]).unwrap() else{panic!("Sprite");};
+        let call=|api:&mut super::RuntimeTraceApi,g,id,args:&[i32]|call_graph(api,g,id,&mut args.iter().map(|v|Value::Int(*v)).collect()).unwrap();
+        call(&mut api,0x90,0x59,&[sprite,0,0,1210,0,0,0,131072,131072,0,1,0,100]);call(&mut api,0x90,0x54,&[sprite,1]);
+        call(&mut api,0x90,0x11,&[1211,5,3,1]);
+        let mut xor=false;let mut add=false;
+        for (packed,color) in [((256<<16)|(1<<8),0xff0f3c),((128<<16)|(4<<8)|1,0x8141f1),(0,0),(1,0)]{
+            call(&mut api,0x90,0x38,&[sprite,0x11,packed,color]);
+            if packed&255==0{xor=packed!=0;}else{add=packed!=1;}
+            api.sync_display_tree_from_runtime();
+            let item=api.graph_draw_items().into_iter().find(|i|i.owner_object==Some(sprite)).unwrap();
+            let axis=api.native_sprite_fixed16_sample(&item,true).expect("qualified filtered RGB1");
+            assert_eq!((axis.source_format,axis.direct_alpha,axis.destination),(1,false,[0,0,5,3]));
+            assert!(!api.native_sprite_filtered_draws.contains_key(&sprite));
+            let mut expected=Vec::new();
+            for y in [0,1,1]{for x in [0,1,1,2,2]{
+                let i=(y*3+x)*4;
+                for lane in 0..3{
+                    let mut c=source[i+lane];if xor{c^=[255,15,60][lane];}
+                    if add{c=c.saturating_add([64,32,120][lane]);}
+                    expected.push(c);
+                }expected.push(255);
+            }}
+            assert_eq!(call(&mut api,0x91,0x05,&[1211,0,0,32767]),Value::Int(0));
+            assert_eq!(api.graph_bitmap_pixels(1211).unwrap().rgba,expected);
+            assert_eq!(api.graph_images[&api.graph_resources[&1210].key].rgba,source);
         }
     }
 

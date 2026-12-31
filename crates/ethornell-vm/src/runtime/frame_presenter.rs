@@ -211,6 +211,10 @@ fn prepare_scene_frame(
             if item.owner_object.is_some_and(|owner|api.graph90_sprite_mode(owner)==Some(4))&&api.native_sprite_vector_draw(item).is_none(){
                 return Err(EthornellError::UnsupportedFormat("unqualified native Sprite mode4 source".into()));
             }
+            if item.owner_object.is_some_and(|owner|matches!(api.graph90_sprite_mode(owner),Some(2|5))
+                &&!api.native_sprite_color_filters(owner).is_empty())&&api.native_sprite_fixed16_sample(item,true).is_none(){
+                return Err(EthornellError::UnsupportedFormat("unqualified native fixed16 Sprite color filter source".into()));
+            }
             if item.owner_object.is_some_and(|owner|api.graph90_sprite_mode(owner)==Some(6))&&api.native_mode6_draw(item).is_none(){
                 return Err(EthornellError::UnsupportedFormat(format!("unqualified native Sprite mode6 selector {}",item.blend_mode)));
             }
@@ -329,6 +333,17 @@ fn prepare_scene_frame(
             backml.insert(owner,layers);
         }
     }
+    // Filter slots are immutable coefficients, not a pre-baked sprite.
+    let mut color_filters=BTreeMap::new();
+    for item in &items{
+        if api.native_mode6_draw(item).is_none()&&api.native_sprite_fixed16_sample(item,true).is_none(){continue;}
+        let owner=item.owner_object.expect("qualified transformed Sprite owner");
+        let filters=api.native_sprite_color_filters(owner);
+        if let Some(packet)=native_sprite_filters::NativeColorFilterPacket::new(&filters){
+            color_filters.insert(owner,(packet.key.clone(),packet.count));
+            planes.entry(packet.key).or_insert(packet.image);
+        }
+    }
     let image_for = |key: &str| planes.get(key).or_else(|| api.graph_images.get(key));
     let mut used = BTreeSet::new();
     for item in &items {
@@ -352,6 +367,7 @@ fn prepare_scene_frame(
             used.insert(sources.secondary_key.as_str());
         } else {
             used.insert(item.key.as_str());
+            if let Some((key,_))=item.owner_object.and_then(|owner|color_filters.get(&owner)){used.insert(key.as_str());}
             if let Some(receipt)=api.native_mode6_draw(item){
                 let owner=item.owner_object.expect("qualified perspective owner");
                 let rows=native_sprite_perspective::NativePerspectiveReceipt::row_key(owner);
@@ -453,7 +469,7 @@ fn prepare_scene_frame(
         let Some(image) = image_for(key) else {
             continue;
         };
-        let revision = if key.starts_with("runtime:native-backf-coeff:") {
+        let revision = if key.starts_with("runtime:native-backf-coeff:")||key.starts_with("runtime:native-sprite-color-filter:") {
             1 // all coefficient bytes are derived from this immutable key
         }else if planes.contains_key(*key) {
             frame_counter
@@ -700,11 +716,14 @@ fn compose_commands(
             let deform=receipt.deformation.map(|(virtual_extent,_)|
                 input(&native_sprite_perspective::NativePerspectiveReceipt::deform_key(owner))
                     .map(|coefficient_texture|crate::render::shared::NativeRgbxRowDeform{coefficient_texture,virtual_extent})).transpose()?;
+            let filters=native_sprite_filters::NativeColorFilterPacket::new(&api.native_sprite_color_filters(owner))
+                .map(|packet|input(&packet.key).map(|coefficient_texture|
+                    crate::render::shared::NativeColorFilters{coefficient_texture,count:packet.count})).transpose()?;
             let mut draw=texture_command(&item,texture,graph_render_z(flattened_z),api.native_rgbx_parameter(&item));
             let RenderCommand::DrawTexture{native_rgbx_perspective,linear_sampling,..}=&mut draw else{unreachable!()};
             *native_rgbx_perspective=Some(crate::render::shared::NativeRgbxPerspective{
                 rows_texture:input(&rows)?,reciprocal_texture:input(perspective_blit::NATIVE_RCP_TEXTURE)?,
-                extent:receipt.extent,source_format:receipt.source_format as u8,row_deform:deform,source_mix});
+                extent:receipt.extent,source_format:receipt.source_format as u8,row_deform:deform,source_mix,color_filters:filters});
             *linear_sampling=false;
             commands.push(draw);continue;
         }
@@ -726,6 +745,10 @@ fn compose_commands(
         }
         let mut draw=texture_command(&item,texture,graph_render_z(flattened_z),native_parameter);
         if let Some(mut sample)=affine_sample{
+            if let Some(packet)=item.owner_object.and_then(|owner|native_sprite_filters::NativeColorFilterPacket::new(&api.native_sprite_color_filters(owner))){
+                let coefficients=&textures.get(&packet.key).ok_or_else(||EthornellError::Other("native fixed16 color filter coefficients absent".into()))?.handle;
+                sample.color_filters=Some(crate::render::shared::NativeColorFilters{coefficient_texture:coefficients.id,count:packet.count});
+            }
             if let Some((owner,extent))=item.owner_object.and_then(|owner|api.graph_mode5_render_states.get(&owner)
                 .and_then(|s|s.native_deform_extent).map(|extent|(owner,extent))){
                 let coefficients=&textures.get(&format!("runtime:sprite-mode5-deform:{owner}"))
