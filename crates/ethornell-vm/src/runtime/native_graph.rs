@@ -237,6 +237,7 @@ impl RuntimeTraceApi {
             self.graph_images.remove(&key);self.graph_image_revisions.remove(&key);
         }
         self.native_mode6_rasters.remove(&object);
+        self.evict_graph_image_if_unreferenced(&native_sprite_perspective::NativePerspectiveReceipt::row_key(object));
         self.native_projection_mips.remove(&object);
         for role in ["primary","secondary"]{
             let key=format!("runtime:sprite-mode5-dual:{object}:{role}");

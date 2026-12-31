@@ -104,6 +104,7 @@ fn draws(texture: TextureId) -> Vec<RenderCommand> {
         native_rgbx_horizontal_filter: None,
         native_rgbx_mosaic: None,
         native_rgbx_displacement: None,
+        native_rgbx_perspective: None,
         rotation_degrees: angle,
         destination_quad: quad,
         linear_sampling: linear,

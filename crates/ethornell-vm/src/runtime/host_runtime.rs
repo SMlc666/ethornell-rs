@@ -1166,8 +1166,14 @@ impl HostRuntime {
             .vm
             .check_resource_budget(self.vm_budget)
             .map_err(|e| EthornellError::Other(e.to_string()))?;
-        if let Some(error) = snapshot::take_raster_error() {
-            return Err(EthornellError::Other(error));
+        // A BP bitmap mutation can occur after the timeline phase of
+        // this same interpreter step. Refresh Mode6's actual source
+        // generations/revisions before taking a scene stamp or frame.
+        if self.runtime.api.native_host_plan_enabled{
+            self.runtime.api.tick_mode6_rasters();
+        }
+        if let Some(error) = snapshot::take_raster_failure() {
+            return Err(error);
         }
         // Normal mobile playback can continue with a placeholder for one
         // missing glyph. Strict runs still detect missing coverage.

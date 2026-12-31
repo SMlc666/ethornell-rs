@@ -46,7 +46,7 @@ impl RuntimeTraceApi {
             let direct=index!=0&&matches!(record.blend_mode,0|1|0x20);
             // Direct alpha and the same-format virtual temporary reach
             // different kernels. The latter is source-version-qualified.
-            let bgi16562=self.native_backml_bgi_16562;
+            let bgi16562=self.native_renderer_bgi_16562;
             if index==0{
                 if source_format==2{
                     if !bgi16562{return None;}
@@ -682,7 +682,7 @@ mod tests {
         ];
         let manager=ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api=RuntimeTraceApi::new(manager);
-        api.native_host_plan_enabled=true;api.native_backml_bgi_16562=true;
+        api.native_host_plan_enabled=true;api.native_renderer_bgi_16562=true;
         api.screen_width=5;api.screen_height=3;
         let call=|api:&mut RuntimeTraceApi,g,id,args:&[i32]|GraphApi::call_graph(api,
             &mut NativeCallFrame::new(NativeOpcode{group:g,id},args.iter().copied().map(Value::Int).collect())).unwrap();
@@ -724,14 +724,14 @@ mod tests {
         api.sync_display_tree_from_runtime();
         let owner=api.graph91_multilayer_background.owner.unwrap();
         // This profile capability must never be inferred from a selector.
-        api.native_backml_bgi_16562=false;
+        api.native_renderer_bgi_16562=false;
         assert!(api.native_backml_layers(owner,[5,3],[0,0]).is_none());
     }
     #[test]
     fn bgi16562_mismatched_base_distinguishes_lower_owner_noop_and_clear(){
         let manager=ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api=RuntimeTraceApi::new(manager);
-        api.native_host_plan_enabled=true;api.native_backml_bgi_16562=true;
+        api.native_host_plan_enabled=true;api.native_renderer_bgi_16562=true;
         api.screen_width=5;api.screen_height=3;
         let call=|api:&mut RuntimeTraceApi,g,id,args:&[i32]|GraphApi::call_graph(api,
             &mut NativeCallFrame::new(NativeOpcode{group:g,id},args.iter().copied().map(Value::Int).collect())).unwrap();

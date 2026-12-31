@@ -16,24 +16,50 @@ thread_local! {
     static SESSION_FONT: std::cell::RefCell<Option<FontArc>> = const { std::cell::RefCell::new(None) };
     static SESSION_FONT_FALLBACK: std::cell::RefCell<Option<FontFallback>> = const { std::cell::RefCell::new(None) };
     static MISSING_GLYPHS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static RASTER_ERROR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    static RASTER_ERROR: std::cell::RefCell<Option<RasterFailure>> = const { std::cell::RefCell::new(None) };
 }
 
 pub(crate) fn take_missing_glyphs() -> bool {
     MISSING_GLYPHS.with(|m| m.replace(false))
 }
 
-pub(crate) fn take_raster_error() -> Option<String> {
-    RASTER_ERROR.with(|error| error.borrow_mut().take())
+// Preserve typed renderer admission refusal through the existing scoped
+// first raster error. Ordinary allocation/text failures remain Other;
+// the embedded host may distinguish genuinely unsupported semantics.
+struct RasterFailure {
+    message: String,
+    unsupported: bool,
 }
 
-pub(super) fn record_raster_error(message: impl Into<String>) {
+pub(crate) fn take_raster_error() -> Option<String> {
+    RASTER_ERROR.with(|error| error.borrow_mut().take().map(|failure| failure.message))
+}
+
+pub(crate) fn take_raster_failure() -> Option<EthornellError> {
+    RASTER_ERROR.with(|error| error.borrow_mut().take().map(|failure| {
+        if failure.unsupported {
+            EthornellError::UnsupportedFormat(failure.message)
+        } else {
+            EthornellError::Other(failure.message)
+        }
+    }))
+}
+
+fn record_raster_failure(message: impl Into<String>, unsupported: bool) {
     RASTER_ERROR.with(|error| {
         let mut error = error.borrow_mut();
         if error.is_none() {
-            *error = Some(message.into());
+            *error = Some(RasterFailure { message: message.into(), unsupported });
         }
     });
+}
+
+pub(super) fn record_raster_error(message: impl Into<String>) {
+    record_raster_failure(message, false);
+}
+
+pub(super) fn record_unsupported_raster(message: impl Into<String>) {
+    record_raster_failure(message, true);
 }
 
 fn resolve_glyph(font: &FontArc, ch: char) -> ResolvedGlyph<'_> {
@@ -107,7 +133,7 @@ pub(crate) struct FontSessionGuard {
     previous: Option<FontArc>,
     previous_fallback: Option<FontFallback>,
     previous_missing: bool,
-    previous_error: Option<String>,
+    previous_error: Option<RasterFailure>,
     // TLS scopes must be exited on the thread which entered them.
     _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
 }
@@ -132,7 +158,7 @@ pub(super) fn enter_font_session_with_fallback(font: &FontArc, fallback: Option<
         previous: SESSION_FONT.with(|s| s.replace(Some(font.clone()))),
         previous_fallback: SESSION_FONT_FALLBACK.with(|s| s.replace(fallback)),
         previous_missing: MISSING_GLYPHS.with(|missing| missing.replace(false)),
-        previous_error: take_raster_error(),
+        previous_error: RASTER_ERROR.with(|error| error.borrow_mut().take()),
         _not_send: std::marker::PhantomData,
     }
 }
@@ -666,7 +692,7 @@ pub(super) fn capture_runtime_region(
 ) -> crate::VmResult<()> {
     let missing = || crate::VmError::Runtime("native scene capture destination disappeared".into());
     // Keep errors available to the frontend even when the VM stops here.
-    let raster_error = || RASTER_ERROR.with(|error| error.borrow().clone());
+    let raster_error = || RASTER_ERROR.with(|error| error.borrow().as_ref().map(|failure| failure.message.clone()));
     let scratch = || -> crate::VmResult<DecodedImage> {
         let mut image = new_raster(size.0, size.1).ok_or_else(|| {
             crate::VmError::Runtime(raster_error().unwrap_or_else(|| "scene capture failed".into()))
@@ -700,6 +726,7 @@ pub(super) fn capture_runtime_region(
     }
     api.clear_bitmap_text(bitmap);
     if api.native_host_plan_enabled{
+        api.tick_mode6_rasters();
         api.refresh_pending_vm_effect_sources();
         api.refresh_native_transition_sources();
         api.refresh_native_selected_backgrounds();
@@ -772,7 +799,7 @@ fn draw_runtime_region(
         if composite_native_backml(api,out,&item,origin)||composite_direct_backf_mask(api,out,src,&item,origin)||composite_direct_backf_sentinel(api,out,src,&item,origin)
             ||composite_native_horizontal_filter(api,out,src,&item,origin)||composite_native_mosaic(api,out,src,&item,origin)||composite_native_displacement(api,out,src,&item,origin)
             ||composite_native_affine_background(api,out,src,&item)
-            ||composite_native_mode1(api,out,src,&item,origin)||composite_native_sprite_mask(api,out,src,&item,origin)||composite_native_sprite_vector(api,out,src,&item,origin)||composite_native_fixed16_sprite(api,out,src,&item,origin) {continue;}
+            ||composite_native_mode1(api,out,src,&item,origin)||composite_native_sprite_mask(api,out,src,&item,origin)||composite_native_sprite_vector(api,out,src,&item,origin)||composite_native_mode6(api,out,src,&item,origin)||composite_native_fixed16_sprite(api,out,src,&item,origin) {continue;}
         let item = translated_item(item, origin);
         composite_runtime_item(out, src, &item);
     }
@@ -1594,6 +1621,34 @@ fn composite_native_sprite_mask(api:&RuntimeTraceApi,out:&mut DecodedImage,src:&
         if !ok{record_raster_error("Unsupported native Sprite intermediate mask snapshot");return true;}
         for y in y0..y1{for x in x0..x1{out.rgba[(y as usize*out.width as usize+x as usize)*4+3]=255;}}
     }
+    true
+}
+
+/// Only actual script capture materializes this projective intermediate
+/// locally; strict ordinary presentation submits only raw source and
+/// scanline coefficients. Clip the resulting ARGB2 before the RGBX router.
+fn composite_native_mode6(api:&RuntimeTraceApi,out:&mut DecodedImage,src:&DecodedImage,item:&RuntimeGraphDrawItem,origin:[i32;2])->bool{
+    if !api.native_host_plan_enabled||item.owner_object.is_none_or(|owner|api.graph90_sprite_mode(owner)!=Some(6)){return false;}
+    let Some(receipt)=api.native_mode6_draw(item)else{record_raster_error("Unqualified native Sprite mode6 capture");return true;};
+    let Some(parameter)=api.native_rgbx_parameter(item)else{return true;};
+    let item=translated_item(item.clone(),origin);
+    let (mut x0,mut y0)=(item.x.max(0.0),item.y.max(0.0));
+    let (mut x1,mut y1)=((item.x+item.width).min(out.width as f32),(item.y+item.height).min(out.height as f32));
+    if let Some(clip)=item.clip{x0=x0.max(clip.x);y0=y0.max(clip.y);x1=x1.min(clip.x+clip.width);y1=y1.min(clip.y+clip.height);}
+    if x0>=x1||y0>=y1{return true;}
+    let (x0,y0,x1,y1)=(x0 as i32,y0 as i32,x1 as i32,y1 as i32);
+    let r=receipt.region;
+    let image=super::perspective_blit::native_replace_capture(src,[r.x as u32,r.y as u32,r.width as u32,r.height as u32],receipt.source_format,receipt.extent,receipt.spans.as_ref());
+    let Some(mut clipped)=new_raster((x1-x0) as u32,(y1-y0) as u32)else{return true;};
+    for y in y0..y1{
+        let i=((y-item.y as i32) as usize*image.width as usize+(x0-item.x as i32) as usize)*4;
+        let at=(y-y0) as usize*clipped.width as usize*4;
+        clipped.rgba[at..at+clipped.width as usize*4].copy_from_slice(&image.rgba[i..i+clipped.width as usize*4]);
+    }
+    if !super::bitmap_blend::blit_mode(out,1,&clipped,2,x0,y0,item.blend_mode,i32::from(parameter)){
+        record_raster_error("Unsupported native Sprite mode6 final capture selector");return true;
+    }
+    for y in y0..y1{for x in x0..x1{out.rgba[(y as usize*out.width as usize+x as usize)*4+3]=255;}}
     true
 }
 
@@ -3574,6 +3629,22 @@ mod font_session_tests {
         with_font(&font, || {
             assert!(!take_missing_glyphs());
             assert!(take_raster_error().is_none());
+        });
+    }
+
+    #[test]
+    fn typed_native_raster_refusal_survives_scoped_first_error() {
+        let font = crate::render::FontProvider::load_system_cjk_font().expect("system CJK font");
+        with_font(&font, || {
+            record_unsupported_raster("unqualified renderer");
+            record_raster_error("later ordinary error");
+            with_font(&font, || {
+                record_raster_error("ordinary failure");
+                record_unsupported_raster("later refusal");
+                assert!(matches!(take_raster_failure(), Some(EthornellError::Other(message)) if message == "ordinary failure"));
+            });
+            assert!(matches!(take_raster_failure(), Some(EthornellError::UnsupportedFormat(message)) if message == "unqualified renderer"));
+            assert!(take_raster_failure().is_none());
         });
     }
 

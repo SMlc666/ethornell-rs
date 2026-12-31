@@ -315,7 +315,7 @@ struct NativeRuntimeProfile {
     known_getchar_layout: Option<GetcharLayout>,
     archive_enumeration_success_status: Option<i32>,
     extended_icon_item_draw_disable: Option<bool>,
-    native_backml_bgi_16562: bool,
+    native_renderer_bgi_16562: bool,
     abi: NativeAbi,
     se_channels: usize,
     modern_gradient_blur: bool,
@@ -332,7 +332,7 @@ impl Default for NativeRuntimeProfile {
             known_getchar_layout: None,
             archive_enumeration_success_status: None,
             extended_icon_item_draw_disable: None,
-            native_backml_bgi_16562: false,
+            native_renderer_bgi_16562: false,
             abi: crate::NativeAbiProfile::Tayutama.into(),
             se_channels: 64,
             modern_gradient_blur: false,
@@ -374,7 +374,7 @@ impl NativeRuntimeProfile {
         api.configure_native_sound_channels(self.se_channels);
         api.modern_gradient_blur = self.modern_gradient_blur;
         api.extended_icon_item_draw_disable = self.extended_icon_item_draw_disable;
-        api.native_backml_bgi_16562 = self.native_backml_bgi_16562;
+        api.native_renderer_bgi_16562 = self.native_renderer_bgi_16562;
         use crate::NativeAbiProfile::{Modern, ModernFused};
         let modes = self.display_modes.or_else(|| {
             matches!(self.abi.system, Modern | ModernFused).then_some(MODERN_DISPLAY_MODES)
@@ -514,7 +514,7 @@ fn resolve_native_profile(
         selected.extended_icon_item_draw_disable =
             resolution.profile.extended_icon_item_draw_disable.or(selected.extended_icon_item_draw_disable);
         selected.known_getchar_layout = resolution.profile.known_getchar_layout.or(selected.known_getchar_layout);
-        selected.native_backml_bgi_16562 = resolution.profile.native_backml_bgi_16562;
+        selected.native_renderer_bgi_16562 = resolution.profile.native_renderer_bgi_16562;
         selected.display_modes = resolution.profile.display_modes;
         selected.raster_wait = resolution.profile.raster_wait;
         if let Some(legacy) = legacy {
@@ -1729,7 +1729,7 @@ struct RuntimeTraceApi {
     /// Verified DCIPIconEx item+0xC0 bit 0x40 disables child-Sprite drawing.
     /// None uses the default (draw enabled); compact DCIPIcon never consults it.
     extended_icon_item_draw_disable: Option<bool>,
-    native_backml_bgi_16562: bool,
+    native_renderer_bgi_16562: bool,
     native_additive_coverage: bool,
     pending_transition_destination: Option<i32>,
     portable_window_identity: u64,
@@ -2166,7 +2166,7 @@ impl RuntimeTraceApi {
             native_dialog_presentation: false,
             modern_gradient_blur: false,
             extended_icon_item_draw_disable: None,
-            native_backml_bgi_16562: false,
+            native_renderer_bgi_16562: false,
             native_additive_coverage: false,
             pending_transition_destination: None,
             portable_window_identity: 0,
@@ -5074,6 +5074,7 @@ impl RuntimeTraceApi {
             format!("runtime:sprite-mask:{object}"),
             format!("runtime:sprite-mask-source:{object}"),
             format!("runtime:sprite-mode6:{object}"),
+            native_sprite_perspective::NativePerspectiveReceipt::row_key(object),
             format!("runtime:sprite-mode5:{object}:cache"),
             format!("runtime:sprite-mode5-raster:{object}"),
             format!("runtime:sprite-mode5-mip:{object}"),
@@ -9487,7 +9488,8 @@ impl RuntimeTraceApi {
     /// one exception here is a renderer-local BackF texture whose alpha was
     /// synthesized explicitly from the recovered native mask operation.
     fn graph_layer_ignores_source_alpha(&self, layer_id: i32, layer: &RuntimeGraphLayer) -> bool {
-        if layer.key.starts_with("runtime:backf:")
+        if layer.owner_object.is_some_and(|owner|self.native_mode6_rasters.get(&owner).is_some_and(|s|s.host.is_some()))
+            ||layer.key.starts_with("runtime:backf:")
             || layer.key.starts_with("runtime:sprite-mask:")
             || layer.key.starts_with("runtime:sprite-mode6:")
             || layer.key.starts_with("runtime:sprite-mode5-raster:")
@@ -9676,6 +9678,7 @@ impl RuntimeTraceApi {
     fn native_rgbx_parameter_draw(&self, item: &RuntimeGraphDrawItem) -> Option<u16> {
         // Source1/p0 is precisely the existing fast opaque replace draw;
         // only ARGB→RGBX raw80 needs destination-independent integer Q7.
+        if self.native_mode6_draw(item).is_some(){return self.native_rgbx_parameter(item);}
         if self.direct_background_copy_source_format(item)==Some(2){return Some(0);}
         if !self.is_legacy_rgbx_draw(item) {return None;}
         if matches!(self.display_tree.kind(item.owner_object?),Some(NativeDisplayKind::BackB|NativeDisplayKind::BackF)) && item.blend_mode==0x80 {
@@ -10321,7 +10324,8 @@ impl RuntimeTraceApi {
             // image without reconfiguring its sprites (e.g. Graph90:13).
             // Resolve raw bitmap bindings live, using mode 5's selected
             // source at a transition endpoint. Retain generated mode rasters.
-            let raw_sprite = self.display_tree.kind(layer.owner_object.unwrap_or(*layer_id))
+            let mode6_host=self.native_mode6_rasters.get(layer_id).and_then(|state|state.host.as_ref());
+            let raw_sprite = mode6_host.is_none()&&self.display_tree.kind(layer.owner_object.unwrap_or(*layer_id))
                 == Some(NativeDisplayKind::Sprite)
                 && (!layer.key.starts_with("runtime:") || layer.key.starts_with("runtime:bitmap:"));
             // A raw projected descriptor is not revived by replacement of
@@ -10351,16 +10355,14 @@ impl RuntimeTraceApi {
             if layer.width <= 0.0 || layer.height <= 0.0 {
                 continue;
             }
-            let src_x = layer.src_x.clamp(0.0, image.width.saturating_sub(1) as f32);
-            let src_y = layer
-                .src_y
-                .clamp(0.0, image.height.saturating_sub(1) as f32);
+            let src_x = mode6_host.map_or_else(||layer.src_x.clamp(0.0,image.width.saturating_sub(1) as f32),|h|h.region.x);
+            let src_y = mode6_host.map_or_else(||layer.src_y.clamp(0.0,image.height.saturating_sub(1) as f32),|h|h.region.y);
             // Source crop and destination scale are independent in the
             // target blitters.  `layer.width/height` are the unscaled source
             // extent; applying scale before deriving src_width/src_height
             // cropped sprites for scale < 1 instead of shrinking them.
-            let src_width = layer.width.min(image.width as f32 - src_x).max(0.0);
-            let src_height = layer.height.min(image.height as f32 - src_y).max(0.0);
+            let src_width=mode6_host.map_or_else(||layer.width.min(image.width as f32-src_x).max(0.0),|h|h.region.width);
+            let src_height=mode6_host.map_or_else(||layer.height.min(image.height as f32-src_y).max(0.0),|h|h.region.height);
             if src_width <= 0.0 || src_height <= 0.0 {
                 continue;
             }
@@ -10369,6 +10371,8 @@ impl RuntimeTraceApi {
                 (self.screen_width.max(1) as f32,self.screen_height.max(1) as f32)
             } else if let Some(raster)=mode5_render_state.and_then(|state|state.native_fixed_raster){
                 (raster.extent[0] as f32,raster.extent[1] as f32)
+            } else if let Some(host)=mode6_host{
+                (host.extent[0] as f32,host.extent[1] as f32)
             } else {((src_width*layer.scale_x).abs(),(src_height*layer.scale_y).abs())};
             if width <= 0.0 || height <= 0.0 {
                 continue;
@@ -10945,7 +10949,7 @@ impl RuntimeTraceApi {
             if !self.projected_bindings_current(object) {
                 return false;
             }
-            if layer.key.starts_with("runtime:sprite-mode6:")
+            if self.graph90_sprite_mode(object)==Some(6)
                 && !self.mode6_bindings_current(object)
             {
                 return false;
@@ -36753,6 +36757,7 @@ fn push_fit_texture_command(
         native_rgbx_horizontal_filter: None,
         native_rgbx_mosaic: None,
         native_rgbx_displacement: None,
+        native_rgbx_perspective: None,
         rotation_degrees: 0.0,
         destination_quad: None,
         linear_sampling: true,

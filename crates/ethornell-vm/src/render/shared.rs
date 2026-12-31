@@ -275,6 +275,16 @@ pub struct NativeRgbxDisplacement{
     pub level:u16,
     pub bilinear:bool,
 }
+/// Source-qualified projective replace into a private ARGB2 intermediate.
+/// Coefficients and reference are immutable inputs; the intermediate
+/// belongs to the host's current GPU batch, not a CPU texture upload.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct NativeRgbxPerspective{
+    pub rows_texture:TextureId,
+    pub reciprocal_texture:TextureId,
+    pub extent:[u32;2],
+    pub source_format:u8,
+}
 /// Native intermediate sampling before the existing exact RGBX router.
 /// Source-qualified fixed16 inverse map at the actual clipped raster.
 /// Original nearest and signed two-stage Q4 bilinear are explicit, never
@@ -351,6 +361,7 @@ pub enum RenderCommand {
         native_rgbx_horizontal_filter: Option<NativeRgbxHorizontalFilter>,
         native_rgbx_mosaic: Option<NativeRgbxMosaic>,
         native_rgbx_displacement: Option<NativeRgbxDisplacement>,
+        native_rgbx_perspective: Option<NativeRgbxPerspective>,
         rotation_degrees: f32,
         /// Optional affine destination footprint in virtual/game coordinates,
         /// ordered TL, BL, BR, TR. Native mode 5 supplies this directly from

@@ -401,12 +401,31 @@ impl PacketPresenter {
                     native_rgbx_horizontal_filter,
                     native_rgbx_mosaic,
                     native_rgbx_displacement,
+                    native_rgbx_perspective,
+                    width,height,rotation_degrees,destination_quad,linear_sampling,
                     ..
                 } => {
                     let image = self
                         .sink
                         .texture_info(texture)
                         .ok_or_else(|| error("host render texture absent"))?;
+                    if let Some(perspective)=native_rgbx_perspective{
+                        let rows=self.sink.texture_info(perspective.rows_texture).ok_or_else(||error("native perspective row table absent"))?;
+                        let reciprocal=self.sink.texture_info(perspective.reciprocal_texture).ok_or_else(||error("native perspective reference absent"))?;
+                        let [w,h]=perspective.extent;
+                        if !(1..=8192).contains(&w)||!(1..=8191).contains(&h)||u64::from(w)*u64::from(h)>16*1024*1024
+                            ||[width,height]!=[w as f32,h as f32]||rotation_degrees!=0.0||destination_quad.is_some()||linear_sampling
+                            ||!matches!(perspective.source_format,1|2)||!matches!(blend_mode,0|1|0x20)||ignore_source_alpha
+                            ||native_rgbx_parameter.is_none()||native_rgbx_transition.is_some()||native_rgbx_mask.is_some()
+                            ||native_rgbx_fixed16_sample.is_some()||native_rgbx_vector_sample.is_some()
+                            ||native_rgbx_horizontal_filter.is_some()||native_rgbx_mosaic.is_some()||native_rgbx_displacement.is_some()
+                            ||rows.width!=8||rows.height!=h+1||reciprocal.width!=4096||reciprocal.height!=1
+                            ||perspective.rows_texture==texture||perspective.reciprocal_texture==texture
+                            ||perspective.rows_texture==perspective.reciprocal_texture{
+                            return Err(error("invalid native projector coefficient ownership or geometry"));
+                        }
+                        used.insert(perspective.rows_texture);used.insert(perspective.reciprocal_texture);
+                    }
                     if let Some(axis)=native_rgbx_fixed16_sample {
                         use crate::render::shared::NativeFixed16Kind;
                         let background=axis.kind!=NativeFixed16Kind::Sprite;
@@ -657,6 +676,7 @@ impl PacketPresenter {
                             native_rgbx_horizontal_filter: None,
                             native_rgbx_mosaic: None,
                             native_rgbx_displacement: None,
+                            native_rgbx_perspective: None,
                             rotation_degrees: 0.0,
                             destination_quad: None,
                             linear_sampling: true,

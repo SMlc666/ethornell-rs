@@ -5,9 +5,10 @@
 //!
 //! The target samples with SSE: `rcpps` plus one Newton step for 1/w and
 //! 15-bit fractions for the bilinear weights. `rcpps` differs between CPU
-//! vendors, so an exact f32 reciprocal stands in for it. Coordinates that land
-//! left of or above the source make the target read before the pixel buffer;
-//! those samples count as transparent here.
+//! vendors. The older portable path still uses f32 division; the strict
+//! BGI 1.656.2 display path has an explicitly identified AMD Q12
+//! reciprocal reference (not a claim of identical Intel/AMD output).
+//! Its scanline receipt is coefficients only, never a prerendered frame.
 
 use crate::image::DecodedImage;
 
@@ -44,6 +45,17 @@ type Corner = [f32; 5];
 /// sub_40F700: the source corners (0,0), (0,h-1), (w-1,h-1), (w-1,0) around
 /// the scaled anchor, rotated in the selected axis order and projected.
 pub(crate) fn project_corners(width: u32, height: u32, blit: &PerspectiveBlit) -> [Corner; 4] {
+    project_corners_impl(width,height,blit,false)
+}
+
+/// BGI 1.656.2's source-qualified projection callback retains its
+/// f64 projection factor through both weighted texture-coordinate
+/// products. The older portable route is intentionally unchanged.
+pub(crate) fn project_corners_bgi16562(width:u32,height:u32,blit:&PerspectiveBlit)->[Corner;4]{
+    project_corners_impl(width,height,blit,true)
+}
+
+fn project_corners_impl(width:u32,height:u32,blit:&PerspectiveBlit,bgi16562:bool)->[Corner;4]{
     let scale_x = blit.scale_x as u32 as f64 * FIXED;
     let scale_y = blit.scale_y as u32 as f64 * FIXED;
     let left = blit.anchor_x as f64 * FIXED * scale_x;
@@ -58,9 +70,11 @@ pub(crate) fn project_corners(width: u32, height: u32, blit: &PerspectiveBlit) -
         [right as f32, -top as f32, 0.0, last_u, 0.0],
     ];
     let order = ["phb", "pbh", "hpb", "hbp", "bph", "bhp"][(blit.order as u32 % 6) as usize];
-    let pitch = blit.pitch.wrapping_neg() as f64 * ANGLE;
-    let heading = blit.heading as f64 * ANGLE;
-    let bank = blit.bank.wrapping_neg() as f64 * ANGLE;
+    let angle=|v:i32|if bgi16562{f64::from(v)*std::f64::consts::PI/11_796_480.0}else{f64::from(v)*ANGLE};
+    let pitch=angle(blit.pitch.wrapping_neg());
+    let heading=angle(blit.heading);
+    let bank=angle(blit.bank.wrapping_neg());
+    let trig=|v:f64|if bgi16562{(libm::sin(v),libm::cos(v))}else{v.sin_cos()};
     let (translate_x, translate_y, translate_z) = (
         blit.translate_x as f64 * FIXED,
         blit.translate_y as f64 * FIXED,
@@ -72,15 +86,15 @@ pub(crate) fn project_corners(width: u32, height: u32, blit: &PerspectiveBlit) -
         for axis in order.bytes() {
             match axis {
                 b'b' => {
-                    let (sin, cos) = bank.sin_cos();
+                    let (sin, cos) = trig(bank);
                     (x, y) = (cos * x - sin * y, x * sin + y * cos);
                 }
                 b'h' => {
-                    let (sin, cos) = heading.sin_cos();
+                    let (sin, cos) = trig(heading);
                     (z, x) = (cos * z - sin * x, z * sin + x * cos);
                 }
                 _ => {
-                    let (sin, cos) = pitch.sin_cos();
+                    let (sin, cos) = trig(pitch);
                     (y, z) = (cos * y - sin * z, y * sin + z * cos);
                 }
             }
@@ -99,8 +113,13 @@ pub(crate) fn project_corners(width: u32, height: u32, blit: &PerspectiveBlit) -
         corner[0] = ((translate_x + x) * w + dest_x) as f32;
         corner[1] = ((translate_y + y) * w + dest_y) as f32;
         corner[2] = w as f32;
-        corner[3] *= w as f32;
-        corner[4] *= w as f32;
+        if bgi16562{
+            corner[3]=(f64::from(corner[3])*w) as f32;
+            corner[4]=(f64::from(corner[4])*w) as f32;
+        }else{
+            corner[3]*=w as f32;
+            corner[4]*=w as f32;
+        }
     }
     corners
 }
@@ -162,10 +181,10 @@ struct EdgeWalk {
 }
 
 impl EdgeWalk {
-    fn advance(&mut self, corners: &[Corner; 4], row: i32, first_row: bool, last_row: i32) {
+    fn advance(&mut self,corners:&[Corner;4],row:i32,first_row:bool,last_row:i32,bgi16562:bool)->bool {
         let row_bottom = (row + 1) as f64;
         if corners[self.end][1] as f64 >= row_bottom || row >= last_row {
-            return;
+            return true;
         }
         let end_y = corners[self.end][1] as f64;
         if !first_row {
@@ -174,9 +193,12 @@ impl EdgeWalk {
                 *value += dy * slope;
             }
         }
-        let mut start = self.end;
+        let mut start;
         let mut taken = false;
+        let mut turns=0;
         loop {
+            turns+=1;
+            if bgi16562&&turns>4{return false;}
             if taken {
                 self.values = vertex_values(&corners[self.end]);
             }
@@ -189,16 +211,18 @@ impl EdgeWalk {
             taken = true;
         }
         let (from, to) = (&corners[start], &corners[self.end]);
-        let dy = to[1] as f64 - from[1] as f64;
+        let dy=if bgi16562{f64::from(to[1]-from[1])}else{f64::from(to[1])-f64::from(from[1])};
         let from_values = vertex_values(from);
         let to_values = vertex_values(to);
         for index in 0..4 {
-            self.slopes[index] = (to_values[index] - from_values[index]) / dy;
+            let delta=if bgi16562{f64::from(to_values[index] as f32-from_values[index] as f32)}else{to_values[index]-from_values[index]};
+            self.slopes[index]=delta/dy;
         }
         let offset = row_bottom - from[1] as f64 - 1.0;
         for (value, slope) in self.values.iter_mut().zip(self.slopes) {
             *value += offset * slope;
         }
+        true
     }
 
     fn next_row(&mut self) {
@@ -220,6 +244,20 @@ fn vertex_values(corner: &Corner) -> [f64; 4] {
 /// sub_40EB10: scanline spans of the projected quad for rows below `height`.
 /// None when the quad has no height or width.
 pub(crate) fn rasterize(corners: &[Corner; 4], height: i32) -> Option<Spans> {
+    rasterize_impl(corners,height,false).expect("portable rasterizer has no new native qualification")
+}
+
+/// Native 1.656.2 scan conversion uses f32 edge differences before f64
+/// slope division. A nondegenerate quad wholly within one raster row
+/// does not reach a bounded native edge-walk return; reject that case.
+pub(crate) fn rasterize_bgi16562(corners:&[Corner;4],height:i32)->Result<Option<Spans>,&'static str>{
+    if !(1..=8192).contains(&height)||corners.iter().flatten().any(|v|!v.is_finite()){
+        return Err("unqualified perspective span bounds");
+    }
+    rasterize_impl(corners,height,true)
+}
+
+fn rasterize_impl(corners:&[Corner;4],height:i32,bgi16562:bool)->Result<Option<Spans>,&'static str>{
     let snapped = |index: usize, axis: usize| snap(corners[index][axis] as f64);
     let (mut top, mut min_y, mut max_y) = (0, snapped(0, 1), snapped(0, 1));
     let (mut min_x, mut max_x) = (snapped(0, 0), snapped(0, 0));
@@ -234,12 +272,13 @@ pub(crate) fn rasterize(corners: &[Corner; 4], height: i32) -> Option<Spans> {
         max_x = max_x.max(x);
     }
     if max_y == min_y || min_x == max_x {
-        return None;
+        return Ok(None);
     }
     let top_row = min_y.floor() as i32;
+    if bgi16562&&max_y<f64::from(top_row)+1.0{return Err("unqualified native single-row perspective edge walk");}
     let last_row = max_y.ceil() as i32;
     if last_row < 0 {
-        return None;
+        return Ok(None);
     }
     let (min_column, max_column) = (min_x.floor() as i32, max_x.ceil() as i32);
     let start = top_row.max(0);
@@ -263,8 +302,9 @@ pub(crate) fn rasterize(corners: &[Corner; 4], height: i32) -> Option<Spans> {
     let mut row = start;
     while row <= last_row && row < height {
         let first_row = row == top_row;
-        first.advance(corners, row, first_row, last_row);
-        second.advance(corners, row, first_row, last_row);
+        if !first.advance(corners,row,first_row,last_row,bgi16562)||!second.advance(corners,row,first_row,last_row,bgi16562){
+            return Err("unqualified native perspective edge cycle");
+        }
 
         let (mut left_x, mut left_values) = (
             first.values[0],
@@ -301,7 +341,7 @@ pub(crate) fn rasterize(corners: &[Corner; 4], height: i32) -> Option<Spans> {
         }
         let width = right_x - left_x;
         if width <= 0.0 {
-            rows.push(Span::EMPTY);
+            rows.push(if bgi16562{Span{left:i32::MAX,..Span::EMPTY}}else{Span::EMPTY});
         } else {
             if first_row || width >= 2.0 {
                 for index in 0..3 {
@@ -351,7 +391,116 @@ pub(crate) fn rasterize(corners: &[Corner; 4], height: i32) -> Option<Spans> {
         second.next_row();
         row += 1;
     }
-    Some(Spans { start, rows })
+    Ok(Some(Spans { start, rows }))
+}
+
+/// Hardware-reference table. All 8,388,608 normalized input mantissas
+/// were measured with RCPPS on AMD EPYC 9V45. The estimate is constant
+/// over each top-12-mantissa-bit bucket. This is numeric calibration,
+/// not engine-binary data. Other CPU profiles remain unqualified.
+const AMD_RCP_Q12: &[u8;8192] = include_bytes!("perspective_rcp_amd_q12.bin");
+pub(crate) const NATIVE_RCP_TEXTURE: &str = "runtime:perspective-rcp-amd-q12";
+fn reciprocal_word(i:usize)->u32{
+    0x3f00_0000|(u32::from(u16::from_le_bytes([AMD_RCP_Q12[2*i],AMD_RCP_Q12[2*i+1]]))<<11)
+}
+pub(crate) fn native_reciprocal_texture()->DecodedImage{
+    DecodedImage{width:4096,height:1,rgba:(0..4096).flat_map(|i|reciprocal_word(i).to_le_bytes()).collect()}
+}
+fn native_inverse(value:f32)->f32{
+    let bits=value.to_bits();
+    let exponent=(bits>>23)&255;
+    debug_assert!((1..=252).contains(&exponent)&&bits>>31==0);
+    let mantissa=reciprocal_word(((bits&0x7f_ffff)>>11) as usize)&0x7f_ffff;
+    let r=f32::from_bits(((253-exponent)<<23)|mantissa);
+    let squared=r*r;
+    let correction=squared*value;
+    (r+r)-correction
+}
+pub(crate) fn native_fixed_coordinates(values:[f32;3])->[i32;2]{
+    let inv=native_inverse(values[0]);
+    [to_fixed((inv*values[1])*65536.0),to_fixed((inv*values[2])*65536.0)]
+}
+
+/// One immutable, bounded scanline coefficient packet. Row zero carries
+/// the first raw span's increments; subsequent rows contain inclusive
+/// left/right, three values and three row-local increments. Each u32 is
+/// transported losslessly as little-endian RGBA8 bytes.
+pub(crate) fn native_row_texture(spans:Option<&Spans>,extent:[u32;2])->Result<DecodedImage,&'static str>{
+    let [width,height]=extent;
+    if !(1..=8192).contains(&width)||!(1..=8191).contains(&height)||u64::from(width)*u64::from(height)>16*1024*1024{
+        return Err("unqualified native perspective extent");
+    }
+    let mut words=vec![0u32;8*(height as usize+1)];
+    for row in words[8..].chunks_exact_mut(8){row[0]=i32::MAX as u32;row[1]=i32::MIN as u32;}
+    if let Some(spans)=spans{
+        if spans.start<0||spans.start as usize+spans.rows.len()>height as usize{return Err("invalid native perspective row range");}
+        if let Some(first)=spans.rows.first(){
+            if first.steps.iter().any(|v|!v.is_finite()){return Err("nonfinite native perspective increments");}
+            for (word,step) in words.iter_mut().zip(first.steps){*word=step.to_bits();}
+            for (y,row) in spans.rows.iter().enumerate(){
+                let at=(1+spans.start as usize+y)*8;
+                if row.left>row.right||row.left>=width as i32||row.right<0{continue;}
+                if row.left < -8192||row.right>16384||row.steps.iter().chain(&row.values).any(|v|!v.is_finite()){
+                    return Err("invalid native perspective row coefficients");
+                }
+                let mut value=row.values;
+                if row.left<1{for (i,v) in value.iter_mut().enumerate(){*v-=row.steps[i]*row.left as f32;}}
+                let count=(row.right.min(width as i32-1)-row.left.max(0)+1) as f64;
+                let interval=|i:usize|{
+                    let start=f64::from(value[i]);let step=f64::from(first.steps[i]);
+                    let end=start+count*step;
+                    // Conservative bound on accumulated binary32
+                    // roundoff through every repeated addition.
+                    let scale=start.abs()+count*step.abs();
+                    let error=(scale+1.0)*(count+1.0)*f64::from(f32::EPSILON);
+                    (start.min(end)-error,start.max(end)+error)
+                };
+                let (wmin,wmax)=interval(0);
+                if !wmin.is_finite()||wmin<2f64.powi(-24)||wmax>2f64.powi(24)
+                    ||(1..=2).any(|i|{let (lo,hi)=interval(i);!lo.is_finite()||!hi.is_finite()||lo.abs().max(hi.abs())/wmin>32000.0}){
+                    return Err("native perspective coordinate range is unqualified");
+                }
+                words[at]=row.left as u32;words[at+1]=row.right as u32;
+                for (i,v) in row.values.iter().chain(&row.steps).enumerate(){words[at+2+i]=v.to_bits();}
+            }
+        }
+    }
+    Ok(DecodedImage{width:8,height:height+1,rgba:words.into_iter().flat_map(u32::to_le_bytes).collect()})
+}
+
+/// Only actual script bitmap capture materializes the exact intermediate
+/// on CPU; ordinary display receives the bounded coefficients instead.
+pub(crate) fn native_replace_capture(source:&DecodedImage,region:[u32;4],source_format:i32,extent:[u32;2],
+    spans:Option<&Spans>)->DecodedImage{
+    let [w,h]=extent;let [sx,sy,sw,sh]=region;
+    let mut result=DecodedImage{width:w,height:h,rgba:vec![0;w as usize*h as usize*4]};
+    let Some(spans)=spans else{return result;};
+    let Some(first)=spans.rows.first() else{return result;};
+    let fetch=|x:i32,y:i32|{
+        if x<0||y<0||x>=sw as i32||y>=sh as i32{return [0;4];}
+        let i=((sy as usize+y as usize)*source.width as usize+sx as usize+x as usize)*4;
+        let mut p:[i32;4]=std::array::from_fn(|c|i32::from(source.rgba[i+c]));
+        if source_format==1{p[3]=255;}
+        p
+    };
+    for (row,span) in spans.rows.iter().enumerate(){
+        let y=spans.start+row as i32;
+        if y<0||y>=h as i32||span.left>span.right||span.left>=w as i32||span.right<0{continue;}
+        let mut values=span.values;
+        if span.left<1{for (i,v) in values.iter_mut().enumerate(){*v-=span.steps[i]*span.left as f32;}}
+        for x in span.left.max(0)..=span.right.min(w as i32-1){
+            let [u,v]=native_fixed_coordinates(values);
+            let (ix,iy)=(u>>16,v>>16);let (fx,fy)=((u&65535)>>1,(v&65535)>>1);
+            let top=lerp(fetch(ix,iy),fetch(ix+1,iy),fx);
+            let bottom=lerp(fetch(ix,iy+1),fetch(ix+1,iy+1),fx);
+            let at=(y as usize*w as usize+x as usize)*4;
+            result.rgba[at..at+4].copy_from_slice(&pack(lerp(top,bottom,fy)));
+            // Original replace loads the first raw span's horizontal
+            // increments once, including an empty first row.
+            for (i,value) in values.iter_mut().enumerate(){*value+=first.steps[i];}
+        }
+    }
+    result
 }
 
 /// Bitmap in the target's 32-bit layout with its registry format (1 opaque,
@@ -555,6 +704,45 @@ enum Kernel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn original_bgi16562_projection_float_lanes_match_synthetic_native_digest(){
+        let mut state=16562u64;
+        let mut pick=|n:u32|{state=state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);((state>>32) as u32%n) as i32};
+        let mut hash=0xcbf29ce484222325u64;
+        let mut span_hash=0xcbf29ce484222325u64;let mut counts=[0,0,0];
+        let rot=[0,65536,45*65536,-90*65536,180*65536,270*65536,360*65536];
+        let scale=[32768,65536,98304,131072];
+        for _ in 0..800{
+            let (w,h)=(2+pick(48),2+pick(36));
+            let (dest_x,dest_y,anchor_x,anchor_y)=(pick(600000)-300000,pick(600000)-300000,pick(600000)-300000,pick(600000)-300000);
+            let (scale_x,scale_y)=(scale[pick(4) as usize],scale[pick(4) as usize]);
+            let (translate_x,translate_y,translate_z)=(pick(600000)-300000,pick(600000)-300000,pick(600000)-300000);
+            let (pitch,heading,bank)=(rot[pick(7) as usize],rot[pick(7) as usize],rot[pick(7) as usize]);
+            let order=pick(6);let distance=[0,100,300,1000][pick(4) as usize];
+            let blit=PerspectiveBlit{dest_x,dest_y,anchor_x,anchor_y,scale_x,scale_y,translate_x,translate_y,translate_z,
+                pitch,heading,bank,order,distance,mode:0,parameter:0};
+            let mut corners=project_corners_bgi16562(w as u32,h as u32,&blit);
+            for corner in corners{for v in corner{for byte in v.to_le_bytes(){hash=(hash^u64::from(byte)).wrapping_mul(0x100000001b3);}}}
+            let [left,top,_,bottom]=bounds(&corners);
+            for corner in &mut corners{corner[0]-=left as f32;corner[1]-=top as f32;}
+            let mut receipt=Vec::new();
+            match rasterize_bgi16562(&corners,bottom-top+1){
+                Ok(None)=>{counts[0]+=1;receipt.extend_from_slice(&0u32.to_le_bytes());}
+                Ok(Some(s))=>{counts[1]+=1;receipt.extend_from_slice(&1u32.to_le_bytes());receipt.extend_from_slice(&s.start.to_le_bytes());
+                    receipt.extend_from_slice(&(s.rows.len() as u32).to_le_bytes());
+                    for r in s.rows{receipt.extend_from_slice(&r.left.to_le_bytes());receipt.extend_from_slice(&r.right.to_le_bytes());
+                        for v in r.values.into_iter().chain(r.steps){receipt.extend_from_slice(&v.to_le_bytes());}}
+                }
+                Err(_)=>{counts[2]+=1;receipt.extend_from_slice(&2u32.to_le_bytes());}
+            }
+            for byte in receipt{span_hash=(span_hash^u64::from(byte)).wrapping_mul(0x100000001b3);}
+        }
+        // Independently observed native callback output on synthetic inputs.
+        assert_eq!(hash,0x4f2591d3eaa67e38);
+        assert_eq!(counts,[52,641,107]);
+        assert_eq!(span_hash,0xbb7f0b0fe4f5f14b);
+    }
 
     fn identity(_width: u32, _height: u32) -> PerspectiveBlit {
         PerspectiveBlit {

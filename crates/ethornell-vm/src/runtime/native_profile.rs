@@ -139,7 +139,7 @@ impl NativeVersion {
     // under Compatibility 1.72.
     // The checked BackML temporary bitmap router is version-specific,
     // not a consequence of Compatibility 1.72 or a script API profile.
-    fn backml_bgi_16562(self) -> bool {
+    fn renderer_bgi_16562(self) -> bool {
         self.engine == Some([1, 656, 2, 0]) && self.compatibility == Some([1, 72])
     }
 
@@ -1443,7 +1443,7 @@ pub(super) fn apply(
         ExecutableCapabilities::Confirmed(caps) => caps.version,
         ExecutableCapabilities::Unavailable { version, .. } => *version,
     };
-    profile.native_backml_bgi_16562 = version.backml_bgi_16562();
+    profile.native_renderer_bgi_16562 = version.renderer_bgi_16562();
     if let Some(layout) = version.getchar_layout() {
         profile.known_getchar_layout = Some(layout);
     }
@@ -1634,10 +1634,10 @@ mod tests {
             ("1.656.2","1.72",true),("1.656.3","1.72",false),("1.656.2","1.71",false),("1.656","1.72",false),
         ]{
             let text=format!("Version : {version} - Compatibility : {compatibility}");
-            assert_eq!(NativeVersion::read(None,Some(&text)).unwrap().backml_bgi_16562(),expected);
+            assert_eq!(NativeVersion::read(None,Some(&text)).unwrap().renderer_bgi_16562(),expected);
         }
-        assert!(!NativeVersion::read(Some([1,656,2,0]),None).unwrap().backml_bgi_16562());
-        assert!(!NativeVersion::default().backml_bgi_16562());
+        assert!(!NativeVersion::read(Some([1,656,2,0]),None).unwrap().renderer_bgi_16562());
+        assert!(!NativeVersion::default().renderer_bgi_16562());
         assert!(NativeVersion::read(Some([1,656,3,0]),Some("Version : 1.656.2 - Compatibility : 1.72")).is_err());
     }
     #[test]

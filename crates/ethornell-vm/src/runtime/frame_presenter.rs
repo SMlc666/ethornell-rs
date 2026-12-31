@@ -211,6 +211,9 @@ fn prepare_scene_frame(
             if item.owner_object.is_some_and(|owner|api.graph90_sprite_mode(owner)==Some(4))&&api.native_sprite_vector_draw(item).is_none(){
                 return Err(EthornellError::UnsupportedFormat("unqualified native Sprite mode4 source".into()));
             }
+            if item.owner_object.is_some_and(|owner|api.graph90_sprite_mode(owner)==Some(6))&&api.native_mode6_draw(item).is_none(){
+                return Err(EthornellError::UnsupportedFormat(format!("unqualified native Sprite mode6 selector {}",item.blend_mode)));
+            }
             if item.owner_object.is_some_and(|owner|api.graph90_sprite_mode(owner)==Some(3))&&
                 api.native_sprite_mask_draw(item).is_none()&&api.native_rgbx_parameter_draw(item).is_none(){
                 return Err(EthornellError::UnsupportedFormat(format!("unqualified native Sprite mode3 selector {}",item.blend_mode)));
@@ -349,6 +352,13 @@ fn prepare_scene_frame(
             used.insert(sources.secondary_key.as_str());
         } else {
             used.insert(item.key.as_str());
+            if api.native_mode6_draw(item).is_some(){
+                let owner=item.owner_object.expect("qualified perspective owner");
+                let rows=native_sprite_perspective::NativePerspectiveReceipt::row_key(owner);
+                let (key,_)=api.graph_images.get_key_value(&rows).ok_or_else(||EthornellError::Other("native perspective row table absent".into()))?;
+                used.insert(key.as_str());
+                used.insert(perspective_blit::NATIVE_RCP_TEXTURE);
+            }
             if let Some(displacement)=api.native_backdst_draw(item){
                 for bitmap in [displacement.map,displacement.other].into_iter().flatten(){
                     let (key,_)=api.graph_images.get_key_value(&RuntimeTraceApi::native_displacement_key(bitmap))
@@ -674,6 +684,19 @@ fn compose_commands(
             *linear_sampling=false;
             commands.push(draw);continue;
         }
+        if let Some(receipt)=api.native_mode6_draw(&item){
+            let owner=item.owner_object.expect("qualified perspective owner");
+            let rows=native_sprite_perspective::NativePerspectiveReceipt::row_key(owner);
+            let input=|key:&str|textures.get(key).map(|c|c.handle.id)
+                .ok_or_else(||EthornellError::Other("native perspective coefficient texture absent".into()));
+            let mut draw=texture_command(&item,texture,graph_render_z(flattened_z),api.native_rgbx_parameter(&item));
+            let RenderCommand::DrawTexture{native_rgbx_perspective,linear_sampling,..}=&mut draw else{unreachable!()};
+            *native_rgbx_perspective=Some(crate::render::shared::NativeRgbxPerspective{
+                rows_texture:input(&rows)?,reciprocal_texture:input(perspective_blit::NATIVE_RCP_TEXTURE)?,
+                extent:receipt.extent,source_format:receipt.source_format as u8});
+            *linear_sampling=false;
+            commands.push(draw);continue;
+        }
         let native_parameter=api.native_rgbx_parameter_draw(&item);
         let affine_sample=api.native_sprite_fixed16_sample(&item,true);
         if api.native_host_plan_enabled&&native_parameter.is_none()
@@ -928,6 +951,7 @@ fn texture_command(
         native_rgbx_horizontal_filter: None,
         native_rgbx_mosaic: None,
         native_rgbx_displacement: None,
+        native_rgbx_perspective: None,
         rotation_degrees: item.rotation_degrees,
         destination_quad: item.destination_quad,
         linear_sampling: item.linear_sampling,
