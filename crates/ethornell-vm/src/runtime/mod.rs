@@ -315,6 +315,7 @@ struct NativeRuntimeProfile {
     known_getchar_layout: Option<GetcharLayout>,
     archive_enumeration_success_status: Option<i32>,
     extended_icon_item_draw_disable: Option<bool>,
+    native_backml_bgi_16562: bool,
     abi: NativeAbi,
     se_channels: usize,
     modern_gradient_blur: bool,
@@ -331,6 +332,7 @@ impl Default for NativeRuntimeProfile {
             known_getchar_layout: None,
             archive_enumeration_success_status: None,
             extended_icon_item_draw_disable: None,
+            native_backml_bgi_16562: false,
             abi: crate::NativeAbiProfile::Tayutama.into(),
             se_channels: 64,
             modern_gradient_blur: false,
@@ -372,6 +374,7 @@ impl NativeRuntimeProfile {
         api.configure_native_sound_channels(self.se_channels);
         api.modern_gradient_blur = self.modern_gradient_blur;
         api.extended_icon_item_draw_disable = self.extended_icon_item_draw_disable;
+        api.native_backml_bgi_16562 = self.native_backml_bgi_16562;
         use crate::NativeAbiProfile::{Modern, ModernFused};
         let modes = self.display_modes.or_else(|| {
             matches!(self.abi.system, Modern | ModernFused).then_some(MODERN_DISPLAY_MODES)
@@ -511,6 +514,7 @@ fn resolve_native_profile(
         selected.extended_icon_item_draw_disable =
             resolution.profile.extended_icon_item_draw_disable.or(selected.extended_icon_item_draw_disable);
         selected.known_getchar_layout = resolution.profile.known_getchar_layout.or(selected.known_getchar_layout);
+        selected.native_backml_bgi_16562 = resolution.profile.native_backml_bgi_16562;
         selected.display_modes = resolution.profile.display_modes;
         selected.raster_wait = resolution.profile.raster_wait;
         if let Some(legacy) = legacy {
@@ -1725,6 +1729,7 @@ struct RuntimeTraceApi {
     /// Verified DCIPIconEx item+0xC0 bit 0x40 disables child-Sprite drawing.
     /// None uses the default (draw enabled); compact DCIPIcon never consults it.
     extended_icon_item_draw_disable: Option<bool>,
+    native_backml_bgi_16562: bool,
     native_additive_coverage: bool,
     pending_transition_destination: Option<i32>,
     portable_window_identity: u64,
@@ -2161,6 +2166,7 @@ impl RuntimeTraceApi {
             native_dialog_presentation: false,
             modern_gradient_blur: false,
             extended_icon_item_draw_disable: None,
+            native_backml_bgi_16562: false,
             native_additive_coverage: false,
             pending_transition_destination: None,
             portable_window_identity: 0,

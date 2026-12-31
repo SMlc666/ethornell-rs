@@ -30,7 +30,7 @@ struct SceneStamp {
 #[derive(PartialEq)]
 struct BackMlStamp {
     owner:i32,
-    layers:Option<Vec<(native_backml::NativeBackMlLayer,Option<u64>)>>,
+    layers:Option<(bool,Vec<(native_backml::NativeBackMlLayer,Option<u64>)>)>,
 }
 
 #[derive(PartialEq)]
@@ -64,10 +64,10 @@ impl SceneStamp {
                 let owner=item.owner_object?;
                 if api.display_tree.kind(owner)!=Some(NativeDisplayKind::BackMl){return None;}
                 let layers=api.native_backml_layers(owner,[api.screen_width as u32,api.screen_height as u32],[0,0]).map(|layers|
-                    layers.into_iter().map(|layer|{
+                    (layers.clear_base,layers.layers.into_iter().map(|layer|{
                         let revision=api.graph_images.contains_key(&layer.key).then(||api.graph_image_revision(&layer.key));
                         (layer,revision)
-                    }).collect());
+                    }).collect()));
                 Some(BackMlStamp{owner,layers})
             }).collect()
         }else{Vec::new()};

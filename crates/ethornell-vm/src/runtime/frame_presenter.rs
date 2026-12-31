@@ -321,8 +321,8 @@ fn prepare_scene_frame(
             if api.display_tree.kind(owner)!=Some(NativeDisplayKind::BackMl){continue;}
             let layers=api.native_backml_layers(owner,[api.screen_width as u32,api.screen_height as u32],[0,0])
                 .ok_or_else(||EthornellError::UnsupportedFormat("unqualified native BackML layer format or selector".into()))?;
-            command_count=command_count.saturating_add(layers.len());
-            for layer in &layers{api.ensure_graph_image_materialized(&layer.key);}
+            command_count=command_count.saturating_add(layers.layers.len());
+            for layer in &layers.layers{api.ensure_graph_image_materialized(&layer.key);}
             backml.insert(owner,layers);
         }
     }
@@ -330,8 +330,8 @@ fn prepare_scene_frame(
     let mut used = BTreeSet::new();
     for item in &items {
         if let Some(layers)=item.owner_object.and_then(|owner|backml.get(&owner)){
-            if layers.first().is_none_or(|layer|layer.index!=0){used.insert(item.key.as_str());}
-            for layer in layers{used.insert(layer.key.as_str());}
+            if layers.clear_base{used.insert(item.key.as_str());}
+            for layer in &layers.layers{used.insert(layer.key.as_str());}
             continue;
         }
         if let Some((primary,secondary))=item.owner_object.and_then(|owner|mosaics.get(&owner)){
@@ -510,7 +510,7 @@ fn compose_commands(
     masked_nodes: &BTreeSet<i32>,
     direct: &BTreeMap<i32, graph::NativeMode1Sources>,
     masks:&BTreeMap<i32,graph::DirectBackfMaskSources>,
-    backml:&BTreeMap<i32,Vec<native_backml::NativeBackMlLayer>>,
+    backml:&BTreeMap<i32,native_backml::NativeBackMlPlan>,
 ) -> Result<Vec<RenderCommand>> {
     let mut commands = vec![RenderCommand::Clear {
         color: [0.0, 0.0, 0.0, 1.0],
@@ -520,16 +520,17 @@ fn compose_commands(
         if let Some(layers)=item.owner_object.and_then(|owner|backml.get(&owner)){
             flattened_z=item.z.max(flattened_z);
             let z=graph_render_z(flattened_z);
-            if layers.first().is_none_or(|layer|layer.index!=0){
+            if layers.clear_base{
                 let texture=&textures.get(&item.key).ok_or_else(||EthornellError::Other("native BackML black source absent".into()))?.handle;
                 commands.push(texture_command(&item,texture,z,None));
             }
-            for layer in layers{
+            for layer in &layers.layers{
                 let texture=&textures.get(&layer.key).ok_or_else(||EthornellError::Other("native BackML layer source absent".into()))?.handle;
                 let mut draw_item=item.clone();
                 draw_item.key=layer.key.clone();draw_item.src_x=layer.region.x;draw_item.src_y=layer.region.y;
                 draw_item.src_width=layer.region.width;draw_item.src_height=layer.region.height;
                 draw_item.blend_mode=layer.mode;draw_item.opacity=f32::from(256-layer.parameter)/256.0;
+                draw_item.ignore_source_alpha=layer.axis.source_format==1;
                 let mut draw=texture_command(&draw_item,texture,z,Some(layer.parameter));
                 let RenderCommand::DrawTexture{native_rgbx_fixed16_sample,..}=&mut draw else{unreachable!()};
                 *native_rgbx_fixed16_sample=Some(layer.axis);commands.push(draw);

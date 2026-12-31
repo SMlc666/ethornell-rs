@@ -1255,8 +1255,8 @@ fn composite_native_backml(api:&RuntimeTraceApi,out:&mut DecodedImage,item:&Runt
     if !api.native_host_plan_enabled||api.display_tree.kind(owner)!=Some(super::display_tree::NativeDisplayKind::BackMl){return false;}
     let Some(layers)=api.native_backml_layers(owner,[out.width,out.height],origin)else{
         record_raster_error("Unqualified native BackML capture");return true;};
-    if layers.first().is_none_or(|layer|layer.index!=0){clear_region(out);}
-    for layer in layers{
+    if layers.clear_base{clear_region(out);}
+    for layer in layers.layers{
         let Some(src)=api.graph_images.get(&layer.key)else{record_raster_error("Native BackML source absent");return true;};
         let (sx,sy,sw,sh)=(layer.region.x as i32,layer.region.y as i32,layer.region.width as i32,layer.region.height as i32);
         if sx<0||sy<0||sx+sw>src.width as i32||sy+sh>src.height as i32{record_raster_error("Native BackML source extent escaped allocation");return true;}
@@ -1264,26 +1264,56 @@ fn composite_native_backml(api:&RuntimeTraceApi,out:&mut DecodedImage,item:&Runt
         let axis=layer.axis;
         let tap=|x:i32,y:i32,c:usize|if x>=0&&y>=0&&x<sw&&y<sh{i32::from(src.rgba[((sy+y) as usize*src.width as usize+(sx+x) as usize)*4+c])}else{0};
         let mix=|a:i32,b:i32,f:i32|a+(((b-a)*f)>>4);
-        let mut intermediate=super::native_map_filter::blank(w,h);
+        let argb_direct=matches!(axis.kind,NativeFixed16Kind::BackgroundDirectArgbScaled|NativeFixed16Kind::BackgroundDirectArgbFull);
+        let rgb_direct=axis.kind==NativeFixed16Kind::BackgroundDirectLayer;
+        let versioned=axis.kind==NativeFixed16Kind::BackgroundLayerBgi16562;
+        let mut intermediate=(!rgb_direct&&!argb_direct&&!versioned).then(||super::native_map_filter::blank(w,h));
         for y in 0..h as i32{for x in 0..w as i32{
             let q:[i32;2]=std::array::from_fn(|c|axis.start_q16[c]+x*axis.step_x_q16[c]+y*axis.step_y_q16[c]);
             let at=(y as usize*w as usize+x as usize)*4;
             let (nx,ny)=((q[0]+32768)>>16,(q[1]+32768)>>16);
+            let sample=|c|if axis.bilinear_q4{
+                let (xx,yy)=(q[0]>>16,q[1]>>16);let (fx,fy)=((q[0]>>12)&15,(q[1]>>12)&15);
+                mix(mix(tap(xx,yy,c),tap(xx+1,yy,c),fx),mix(tap(xx,yy+1,c),tap(xx+1,yy+1,c),fx),fy)
+            }else{tap(nx,ny,c)};
+            if versioned{
+                let value:[u8;4]=std::array::from_fn(|c|sample(c) as u8);
+                let peer=x^1;
+                let peer_alpha=(axis.source_format==2&&layer.mode==0xff&&layer.parameter>=4&&peer<w as i32).then(||{
+                    let q:[i32;2]=std::array::from_fn(|c|axis.start_q16[c]+peer*axis.step_x_q16[c]+y*axis.step_y_q16[c]);
+                    if axis.bilinear_q4{
+                        let (xx,yy)=(q[0]>>16,q[1]>>16);let(fx,fy)=((q[0]>>12)&15,(q[1]>>12)&15);
+                        mix(mix(tap(xx,yy,3),tap(xx+1,yy,3),fx),mix(tap(xx,yy+1,3),tap(xx+1,yy+1,3),fx),fy) as u8
+                    }else{tap((q[0]+32768)>>16,(q[1]+32768)>>16,3) as u8}
+                });
+                let d=out.rgba[at..at+4].try_into().expect("RGBX pixel");
+                let result=super::native_backml::bgi16562_rgbx_pixel(d,value,axis.source_format,layer.mode,layer.parameter,peer_alpha);
+                out.rgba[at..at+4].copy_from_slice(&result);continue;
+            }
+            let p=i32::from(layer.parameter);
+            let a=if argb_direct{sample(3)}else{0};
+            let full_copy=axis.kind==NativeFixed16Kind::BackgroundDirectArgbFull&&p==0&&a>=254
+                &&((x^1)>=w as i32||tap(nx+(x^1)-x,ny,3)>=254);
+            let weight=if axis.kind==NativeFixed16Kind::BackgroundDirectArgbScaled{
+                ((if a>=254{128}else{a>>1})*(256-p))>>8
+            }else if axis.kind==NativeFixed16Kind::BackgroundDirectArgbFull&&p!=0{((a>>1)*(256-p))>>8}else{0};
             for c in 0..3{
-                let s=if axis.bilinear_q4{
-                    let (xx,yy)=(q[0]>>16,q[1]>>16);let (fx,fy)=((q[0]>>12)&15,(q[1]>>12)&15);
-                    mix(mix(tap(xx,yy,c),tap(xx+1,yy,c),fx),mix(tap(xx,yy+1,c),tap(xx+1,yy+1,c),fx),fy)
-                }else{tap(nx,ny,c)};
-                if axis.kind==NativeFixed16Kind::BackgroundDirectLayer{
-                    let p=i32::from(layer.parameter);
+                let s=sample(c);
+                if rgb_direct{
                     let odd_outside=!axis.bilinear_q4&&w%2==1&&x==w as i32-1&&(nx<0||ny<0||nx>=sw||ny>=sh)&&p>0;
                     out.rgba[at+c]=if odd_outside{0}else{(s+(((i32::from(out.rgba[at+c])-s)*(p>>1))>>7)) as u8};
-                }else{intermediate.rgba[at+c]=s as u8;}
+                }else if argb_direct{
+                    let d=i32::from(out.rgba[at+c]);
+                    out.rgba[at+c]=if full_copy{s as u8}else{(d+(((s-d)*weight)>>7)) as u8};
+                }else if let Some(image)=intermediate.as_mut(){image.rgba[at+c]=s as u8;}
             }
-            if axis.kind==NativeFixed16Kind::BackgroundDirectLayer{out.rgba[at+3]=255;}
-            else{intermediate.rgba[at+3]=255;}
+            // This is normalized opaque RGBX presentation/capture. Native
+            // full p0 pair copies and odd tails have fourth-byte payload
+            // differences; they are not a claim of raw format1 byte parity.
+            if let Some(image)=intermediate.as_mut(){image.rgba[at+3]=255;}
+            else{out.rgba[at+3]=255;}
         }}
-        if axis.kind!=NativeFixed16Kind::BackgroundDirectLayer{
+        if let Some(intermediate)=intermediate{
             if !super::bitmap_blend::blit_mode(out,1,&intermediate,1,0,0,layer.mode,i32::from(layer.parameter)){
                 record_raster_error("Native BackML final bitmap selector unsupported");return true;
             }

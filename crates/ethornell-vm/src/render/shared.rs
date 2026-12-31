@@ -291,7 +291,12 @@ pub struct NativeRgbxSourceMix {
     pub mix:u16,
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum NativeFixed16Kind { Sprite, BackgroundCopy, BackgroundLayer, BackgroundDirectLayer }
+pub enum NativeFixed16Kind {
+    Sprite, BackgroundCopy, BackgroundLayer, BackgroundDirectLayer,
+    BackgroundDirectArgbScaled, BackgroundDirectArgbFull,
+    /// Audited 1.656.2 temporary-to-RGBX bitmap router (not the display selector domain).
+    BackgroundLayerBgi16562,
+}
 #[derive(Debug,Clone,Copy,PartialEq)]
 pub struct NativeRgbxFixed16Sample {
     pub destination:[i32;4],

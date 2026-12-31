@@ -410,17 +410,26 @@ impl PacketPresenter {
                     if let Some(axis)=native_rgbx_fixed16_sample {
                         use crate::render::shared::NativeFixed16Kind;
                         let background=axis.kind!=NativeFixed16Kind::Sprite;
-                        if axis.destination[2]<0||axis.destination[3]<0||ignore_source_alpha!=background
-                            ||!matches!(axis.source_format,1|2)||axis.direct_alpha!=(axis.source_format==2&&matches!(blend_mode,0|1|0x20))
+                        let versioned=axis.kind==NativeFixed16Kind::BackgroundLayerBgi16562;
+                        let argb_bg=matches!(axis.kind,NativeFixed16Kind::BackgroundDirectArgbScaled|NativeFixed16Kind::BackgroundDirectArgbFull)||(versioned&&axis.source_format==2);
+                        let scaled_alpha=axis.source_format==2&&matches!(blend_mode,0|1|0x20)&&axis.kind!=NativeFixed16Kind::BackgroundDirectArgbFull;
+                        if axis.destination[2]<0||axis.destination[3]<0||ignore_source_alpha!=(background&&!argb_bg)
+                            ||!matches!(axis.source_format,1|2)||axis.direct_alpha!=scaled_alpha
                             ||native_rgbx_parameter.is_none()||native_rgbx_mask.is_some()||native_rgbx_transition.is_some()||native_rgbx_vector_sample.is_some()
                             ||!matches!(blend_mode,0|1|0x20|2|3|4|5|6|7|8|9|0x21..=0x27|0x40|0x41|0x80|0xc0|0xc1|0xf0|0xff){
                             return Err(error("invalid native fixed16 RGBX source"));
                         }
-                        if background&&(axis.source_format!=1||axis.direct_alpha
+                        if background&&(axis.source_format!=(if argb_bg{2}else{1})
                             ||match axis.kind {
                                 NativeFixed16Kind::BackgroundCopy=>blend_mode!=0x80||native_rgbx_parameter!=Some(0)||opacity!=1.0,
                                 NativeFixed16Kind::BackgroundLayer=>!matches!(blend_mode,2|4|5|6|0x21|0x41|0x80|0xc0|0xc1|0xf0),
+                                NativeFixed16Kind::BackgroundLayerBgi16562=>axis.direct_alpha||!matches!(blend_mode,2..=9|0x21..=0x27|0x40|0x41|0x80|0xc0|0xc1|0xf0|0xff)
+                                    ||(axis.source_format==1&&blend_mode==0xff&&native_rgbx_parameter==Some(3)),
                                 NativeFixed16Kind::BackgroundDirectLayer=>blend_mode!=1,
+                                NativeFixed16Kind::BackgroundDirectArgbScaled=>blend_mode!=1||!axis.direct_alpha,
+                                NativeFixed16Kind::BackgroundDirectArgbFull=>blend_mode!=1||axis.direct_alpha||axis.bilinear_q4
+                                    ||axis.step_x_q16!=[65536,0]||axis.step_y_q16!=[0,65536]
+                                    ||axis.start_q16.iter().any(|v|*v<0||v&65535!=0),
                                 NativeFixed16Kind::Sprite=>true,
                             }||axis.row_deform.is_some()||axis.source_mix.is_some()
                             ||native_rgbx_displacement.is_some()||native_rgbx_horizontal_filter.is_some()||native_rgbx_mosaic.is_some()){
