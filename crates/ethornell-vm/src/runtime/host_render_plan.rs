@@ -439,10 +439,12 @@ impl PacketPresenter {
                         }
                         if let Some(mix)=perspective.source_mix{
                             let second=self.sink.texture_info(mix.secondary_texture).ok_or_else(||error("native perspective secondary absent"))?;
-                            if perspective.source_format!=1||mix.mix>256||second.width!=image.width||second.height!=image.height
+                            if (perspective.source_format==2)!=mix.reciprocal_texture.is_some()||
+                                mix.reciprocal_texture.is_some_and(|profile|profile!=perspective.reciprocal_texture)
+                                ||mix.mix>256||second.width!=image.width||second.height!=image.height
                                 ||[perspective.rows_texture,perspective.reciprocal_texture].contains(&mix.secondary_texture)
                                 ||perspective.row_deform.is_some_and(|row|row.coefficient_texture==mix.secondary_texture){
-                                return Err(error("invalid native perspective RGB1 dual source"));
+                                return Err(error("invalid native perspective qualified dual source"));
                             }
                             used.insert(mix.secondary_texture);
                         }
@@ -497,8 +499,16 @@ impl PacketPresenter {
                         }
                         if let Some(mix)=axis.source_mix{
                             let second=self.sink.texture_info(mix.secondary_texture).ok_or_else(||error("native retained dual source absent"))?;
-                            if axis.source_format!=1||mix.mix>256||second.width!=image.width||second.height!=image.height{
-                                return Err(error("invalid native RGB projected dual sources"));
+                            if (axis.source_format==2)!=mix.reciprocal_texture.is_some()||mix.mix>256||second.width!=image.width||second.height!=image.height{
+                                return Err(error("invalid native projected dual sources"));
+                            }
+                            if let Some(profile)=mix.reciprocal_texture{
+                                let table=self.sink.texture_info(profile).ok_or_else(||error("native ARGB dual reciprocal absent"))?;
+                                if table.width!=4096||table.height!=1||[texture,mix.secondary_texture].contains(&profile)
+                                    ||axis.row_deform.is_some_and(|row|row.coefficient_texture==profile){
+                                    return Err(error("invalid native ARGB dual profile ownership"));
+                                }
+                                used.insert(profile);
                             }
                             used.insert(mix.secondary_texture);
                         }
@@ -516,7 +526,7 @@ impl PacketPresenter {
                                 ||coefficients.width!=2||coefficients.height!=u32::from(filters.count)
                                 ||filters.coefficient_texture==texture
                                 ||axis.row_deform.is_some_and(|row|row.coefficient_texture==filters.coefficient_texture)
-                                ||axis.source_mix.is_some_and(|mix|mix.secondary_texture==filters.coefficient_texture){
+                                ||axis.source_mix.is_some_and(|mix|mix.secondary_texture==filters.coefficient_texture||mix.reciprocal_texture==Some(filters.coefficient_texture)){
                                 return Err(error("invalid native fixed16 color filter ownership or source"));
                             }
                             used.insert(filters.coefficient_texture);

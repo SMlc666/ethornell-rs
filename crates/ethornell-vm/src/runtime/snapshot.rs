@@ -1647,7 +1647,8 @@ fn composite_native_mode6(api:&RuntimeTraceApi,out:&mut DecodedImage,src:&Decode
     }else{None};
     let source_mix=if let Some((key,_,mix))=&receipt.source_mix{
         let Some(secondary)=api.graph_images.get(key)else{record_raster_error("Native perspective secondary absent");return true;};
-        Some((*mix,secondary))
+        let Some(profile)=receipt.source_mix_profile else{record_raster_error("Native perspective mixed profile absent");return true;};
+        Some((*mix,secondary,profile))
     }else{None};
     let owner=item.owner_object.expect("qualified perspective owner");
     let filters=api.native_sprite_color_filters(owner);
@@ -1700,6 +1701,10 @@ fn composite_native_fixed16_sprite(
         .map(|owner|api.native_sprite_color_filters(owner)).unwrap_or_default();
     let Some(raster)=api.native_sprite_fixed16_raster(item,true) else{
         if !qualified_filters.is_empty(){record_raster_error("Unqualified native fixed16 color filter capture");return true;}
+        if api.native_host_plan_enabled&&item.owner_object.is_some_and(|owner|api.graph_mode5_render_states.get(&owner)
+            .is_some_and(|state|state.native_dual.is_some())){
+            record_raster_error("Unqualified native projected dual capture");return true;
+        }
         return false;
     };
     let Some(parameter)=api.native_rgbx_parameter_draw(item) else{return false;};
@@ -1728,8 +1733,8 @@ fn composite_native_fixed16_sprite(
         let from=(source_y as usize*src.width as usize+source_x as usize)*4;
         let first:[u8;4]=src.rgba[from..from+4].try_into().unwrap();
         if let Some((receipt,second))=dual{
-            let second=&second.rgba[from..from+4];
-            std::array::from_fn(|c|(i32::from(first[c])+(((i32::from(second[c])-i32::from(first[c]))*i32::from(receipt.mix))>>8)) as u8)
+            let second:[u8;4]=second.rgba[from..from+4].try_into().unwrap();
+            receipt.profile.mix_pixel(first,second,receipt.mix).expect("qualified projected dual pixel")
         }else{first}
     };
     let row_table=item.owner_object.and_then(|owner|api.graph_mode5_render_states.get(&owner)

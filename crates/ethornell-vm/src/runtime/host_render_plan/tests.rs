@@ -814,11 +814,13 @@ fn authored_mode2_axis_reference_matrix(){
     let projected=projected_output.is_some();
     let deformation_output=std::env::var_os("ETHORNELL_MODE5_DEFORM_REFERENCE_DIR").map(std::path::PathBuf::from);
     let dual_output=std::env::var_os("ETHORNELL_MODE5_DUAL_REFERENCE_DIR").map(std::path::PathBuf::from);
-    let dual=dual_output.is_some();
+    let argb_dual_output=std::env::var_os("ETHORNELL_MODE5_ARGB_DUAL_REFERENCE_DIR").map(std::path::PathBuf::from);
+    let argb_dual=argb_dual_output.is_some();
+    let dual=dual_output.is_some()||argb_dual;
     let deformation=deformation_output.is_some();
     let mip=mip_output.is_some();
-    assert!(usize::from(projected)+usize::from(mip)+usize::from(deformation)+usize::from(dual)<=1,"Independent reference outputs must not alias");
-    let output=dual_output.or(deformation_output).or(mip_output).or(projected_output).or_else(||std::env::var_os("ETHORNELL_MODE2_AXIS_REFERENCE_DIR").map(std::path::PathBuf::from));
+    assert!(usize::from(projected)+usize::from(mip)+usize::from(deformation)+usize::from(dual_output.is_some())+usize::from(argb_dual)<=1,"Independent reference outputs must not alias");
+    let output=argb_dual_output.or(dual_output).or(deformation_output).or(mip_output).or(projected_output).or_else(||std::env::var_os("ETHORNELL_MODE2_AXIS_REFERENCE_DIR").map(std::path::PathBuf::from));
     if let Some(dir)=&output{std::fs::create_dir_all(dir).unwrap();}
     let source=[[[200,0,0,128],[0,200,0,255],[0,0,200,64]],[[121,43,181,254];3]];
     let cases=[
@@ -1074,13 +1076,31 @@ fn authored_mode2_axis_reference_matrix(){
             (4,128,192,1,799,598,[2,1],2949120,32768,1,65536,3,[796,593,9,10],[796,593,4,7],[354825,-337959],[46340,46340],[-46340,46340],11,0xda0d8785059da841,0xa9ae01c93f69868d),
         ]{
             let a=virtual_raw(level,false);let b=virtual_raw(level,true);
-            let cache:Vec<u8>=a.into_iter().zip(b).map(|(a,b)|((i32::from(a)*(256-mix)+i32::from(b)*mix)/256) as u8).collect();
+            // The named raw reciprocal is a measured input constant;
+            // independently replay the original binary32 arithmetic,
+            // not the production u32 rounded significand helper.
+            let cache:Vec<u8>=if argb_dual{
+                let profile=super::super::perspective_blit::native_reciprocal_texture();
+                a.chunks_exact(4).zip(b.chunks_exact(4)).flat_map(|(a,b)|{
+                    let wp=(256-mix)*i32::from(a[3]);let total=wp+mix*i32::from(b[3]);
+                    let coef=if total==0{0}else{
+                        let bits=(total as f32).to_bits();
+                        let bucket=((bits&0x007f_ffff)>>11) as usize;
+                        let raw=u32::from_le_bytes(profile.rgba[bucket*4..bucket*4+4].try_into().unwrap());
+                        let scaled=f32::from_bits(raw-((bits>>23)-127)*0x0080_0000);
+                        ((wp*128) as f32*scaled) as i32
+                    };
+                    [0,1,2].map(|c|((i32::from(a[c])*coef+i32::from(b[c])*(128-coef))/128).clamp(0,255) as u8)
+                        .into_iter().chain([(total>>8) as u8])
+                }).collect()
+            }else{a.into_iter().zip(b).map(|(a,b)|((i32::from(a)*(256-mix)+i32::from(b)*mix)/256) as u8).collect()};
             let hash=|rgba:&[u8]|rgba.iter().fold(14695981039346656037u64,|h,&b|(h^u64::from(b)).wrapping_mul(1099511628211));
-            assert_eq!(hash(&cache),cache_digest);
+            if !argb_dual{assert_eq!(hash(&cache),cache_digest);}
             let rgba=virtual_rows(&cache,phase,amp,vw);
-            assert_eq!(hash(&rgba),digest);
+            if !argb_dual{assert_eq!(hash(&rgba),digest);}
             deformed_sources.push(DecodedImage{width:vw as u32,height:4,rgba});
-            all.push((mode,p,filter,1,dest,start,dx,dy,json!({"mode":mode,"effective":p,"source_format":1,"mix":mix,
+            let sf=if argb_dual{2}else{1};
+            all.push((mode,p,filter,sf,dest,start,dx,dy,json!({"mode":mode,"effective":p,"source_format":sf,"mix":mix,
                 "phase":phase,"amplitude":amp,"mip_level":level,"x":x,"y":y,"pivot":pivot,"rotation":rotation,"scale":scale,"rect":rect,
                 "destination":dest,"start":start,"step_x":dx,"step_y":dy,"filter":filter,"virtual_extent":[vw,4]})));
         }
@@ -1147,7 +1167,7 @@ fn authored_mode2_axis_reference_matrix(){
     assert_eq!(records.len(),if deformation{12}else if mip||dual{8}else if projected{15}else{91});assert!(changed>=if deformation{9}else if mip||dual{5}else if projected{11}else{75});
     if let Some(dir)=output{
         std::fs::write(dir.join("manifest.json"),serde_json::to_vec_pretty(&json!({
-            "schema":if dual{"ethornell.native-mode5-dual-oracle.v1"}else if deformation{"ethornell.native-mode5-deform-oracle.v1"}else if mip{"ethornell.native-mode5-mip-oracle.v1"}else if projected{"ethornell.native-mode5-raw-oracle.v1"}else{"ethornell.native-mode2-axis-oracle.v1"},"reference_backend":"native_q16_q4_and_bitmap_blend",
+            "schema":if argb_dual{"ethornell.native-mode5-argb-dual-oracle.v1"}else if dual{"ethornell.native-mode5-dual-oracle.v1"}else if deformation{"ethornell.native-mode5-deform-oracle.v1"}else if mip{"ethornell.native-mode5-mip-oracle.v1"}else if projected{"ethornell.native-mode5-raw-oracle.v1"}else{"ethornell.native-mode2-axis-oracle.v1"},"reference_backend":"native_q16_q4_and_bitmap_blend",
             "width":800,"height":600,"cases":records,
         })).unwrap()).unwrap();
     }

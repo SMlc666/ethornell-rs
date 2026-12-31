@@ -410,6 +410,9 @@ fn prepare_scene_frame(
                 let (key,_)=api.graph_images.get_key_value(&format!("runtime:sprite-mode5-dual:{owner}:secondary"))
                     .ok_or_else(||EthornellError::Other("native retained dual source absent".into()))?;
                 used.insert(key.as_str());
+                if api.graph_mode5_render_states[&owner].native_dual.is_some_and(|(receipt,_,_)|receipt.profile.source_format()==2){
+                    used.insert(perspective_blit::NATIVE_RCP_TEXTURE);
+                }
             }
         }
     }
@@ -711,8 +714,11 @@ fn compose_commands(
             let rows=native_sprite_perspective::NativePerspectiveReceipt::row_key(owner);
             let input=|key:&str|textures.get(key).map(|c|c.handle.id)
                 .ok_or_else(||EthornellError::Other("native perspective coefficient texture absent".into()));
-            let source_mix=receipt.source_mix.as_ref().map(|(key,_,mix)|
-                input(key).map(|secondary_texture|crate::render::shared::NativeRgbxSourceMix{secondary_texture,mix:*mix})).transpose()?;
+            let source_mix=receipt.source_mix.as_ref().map(|(key,_,mix)|{
+                let profile=receipt.source_mix_profile.ok_or_else(||EthornellError::Other("native perspective dual profile absent".into()))?;
+                let reciprocal_texture=if profile.source_format()==2{Some(input(perspective_blit::NATIVE_RCP_TEXTURE)?)}else{None};
+                Ok::<_,EthornellError>(crate::render::shared::NativeRgbxSourceMix{secondary_texture:input(key)?,mix:*mix,reciprocal_texture})
+            }).transpose()?;
             let deform=receipt.deformation.map(|(virtual_extent,_)|
                 input(&native_sprite_perspective::NativePerspectiveReceipt::deform_key(owner))
                     .map(|coefficient_texture|crate::render::shared::NativeRgbxRowDeform{coefficient_texture,virtual_extent})).transpose()?;
@@ -761,7 +767,10 @@ fn compose_commands(
                 .and_then(|s|s.native_dual).map(|(receipt,_,_)|(owner,receipt))){
                 let secondary=&textures.get(&format!("runtime:sprite-mode5-dual:{owner}:secondary"))
                     .ok_or_else(||EthornellError::Other("native retained dual source absent".into()))?.handle;
-                sample.source_mix=Some(crate::render::shared::NativeRgbxSourceMix{secondary_texture:secondary.id,mix:receipt.mix});
+                let reciprocal_texture=if receipt.profile.source_format()==2{
+                    Some(textures.get(perspective_blit::NATIVE_RCP_TEXTURE).ok_or_else(||EthornellError::Other("native ARGB dual profile texture absent".into()))?.handle.id)
+                }else{None};
+                sample.source_mix=Some(crate::render::shared::NativeRgbxSourceMix{secondary_texture:secondary.id,mix:receipt.mix,reciprocal_texture});
             }
             let RenderCommand::DrawTexture{native_rgbx_fixed16_sample,linear_sampling,ignore_source_alpha,..}=&mut draw else{unreachable!()};
             *native_rgbx_fixed16_sample=Some(sample);

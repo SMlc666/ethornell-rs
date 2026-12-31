@@ -406,6 +406,83 @@ fn reciprocal_word(i:usize)->u32{
 pub(crate) fn native_reciprocal_texture()->DecodedImage{
     DecodedImage{width:4096,height:1,rgba:(0..4096).flat_map(|i|reciprocal_word(i).to_le_bytes()).collect()}
 }
+/// Same measured raw RCPPS words also feed the straight ARGB2 Q7 cache.
+/// Do not accept a differently shaped/replaced table under the shared key.
+pub(crate) fn native_reciprocal_texture_matches(image:&DecodedImage)->bool{
+    image.width==4096&&image.height==1&&image.rgba.len()==4096*4
+        &&image.rgba.as_chunks::<4>().0.iter().enumerate().all(|(i,word)|u32::from_le_bytes(*word)==reciprocal_word(i))
+}
+/// BGI1.656.2 straight-ARGB cache uses the raw AMD reference RCPPS,
+/// then binary32 multiplication and CVTT truncation, *not* Newton.
+/// The same exact coefficient can be computed without floating-point
+/// controls: wp*128 and total fit exact binary32, raw reciprocal has a
+/// 13-bit significand, and wp*significand fits 29 bits. Round its
+/// product numerator to 24 significant bits, tie-to-even, before
+/// shifting out the binary fraction. This also maps the native zero
+/// total's CVTT integer-indefinite low word to zero.
+fn native_argb_dual_q7_coefficient(wp:u32,total:u32)->u32{
+    if wp==0||total==0{return 0;}
+    debug_assert!(wp<=total&&total<=65280);
+    let n=total.ilog2();
+    let bucket=(((total<<(23-n))&0x007f_ffff)>>11) as usize;
+    let numerator=wp*(4096+u32::from(AMD_RCP_Q12[bucket]));
+    let drop=numerator.ilog2().saturating_sub(23);
+    let rounded=if drop==0{numerator}else{
+        let q=numerator>>drop;
+        let remainder=numerator&((1<<drop)-1);
+        let half=1<<(drop-1);
+        (q+u32::from(remainder>half||(remainder==half&&q&1!=0)))<<drop
+    };
+    rounded>>(6+n)
+}
+/// Named reference cache pixel, independent of RGB component ordering.
+/// This is not the direct Mode1 ARGB-over-RGBX presentation kernel.
+pub(crate) fn native_argb_dual_cache_pixel(primary:[u8;4],secondary:[u8;4],mix:u16)->Option<[u8;4]>{
+    if mix>256{return None;}
+    let wp=u32::from(256-mix)*u32::from(primary[3]);
+    let total=wp+u32::from(mix)*u32::from(secondary[3]);
+    let q=native_argb_dual_q7_coefficient(wp,total) as i32;
+    debug_assert!((0..=128).contains(&q));
+    let mut result=[0;4];
+    for i in 0..3{
+        let p=i32::from(primary[i]);let s=i32::from(secondary[i]);
+        result[i]=(s+(((p-s)*q)>>7)).clamp(0,255) as u8;
+    }
+    result[3]=(total>>8) as u8;
+    Some(result)
+}
+#[cfg(all(test,target_arch="x86_64"))]
+#[test]
+#[ignore="Named physical AMD EPYC9V45 RCPPS reference witness, default MXCSR"]
+fn native_argb_dual_integer_q7_matches_named_physical_sse_exhaustive(){
+    use std::arch::x86_64::*;
+    let mut cases=0u64;let mut zero=0u64;let mut rational_diff=0u64;
+    for pa in 0..=255u32{for sa in 0..=255u32{for base in (0..=256u32).step_by(4){
+        let t=std::array::from_fn::<_,4,_>(|i|(base+i as u32).min(256));
+        let wp=t.map(|m|((256-m)*pa) as i32);
+        let total=std::array::from_fn::<_,4,_>(|i|wp[i]+(t[i]*sa) as i32);
+        let q=unsafe{
+            let w=_mm_loadu_si128(wp.as_ptr().cast());let sum=_mm_loadu_si128(total.as_ptr().cast());
+            let v=_mm_cvttps_epi32(_mm_mul_ps(_mm_cvtepi32_ps(_mm_slli_epi32::<7>(w)),_mm_rcp_ps(_mm_cvtepi32_ps(sum))));
+            let mut q=[0i32;4];_mm_storeu_si128(q.as_mut_ptr().cast(),v);q
+        };
+        for i in 0..4{
+            if base+i as u32>256{break;}
+            let expected=(q[i]&65535) as u32;
+            if total[i]==0{assert_eq!(q[i],i32::MIN);zero+=1;}
+            assert_eq!(native_argb_dual_q7_coefficient(wp[i] as u32,total[i] as u32),expected);
+            // Signed channel arithmetic and alpha cover both extreme directions.
+            let pixel=native_argb_dual_cache_pixel([255,0,128,pa as u8],[0,255,0,sa as u8],t[i] as u16).unwrap();
+            let expected_q=expected as i32;
+            assert_eq!(pixel,[((255*expected_q)>>7) as u8,(255+((-255*expected_q)>>7)) as u8,
+                expected as u8,(total[i]>>8) as u8]);
+            if total[i]!=0{rational_diff+=u64::from(expected!=((wp[i]<<7)/total[i]) as u32);}
+            cases+=1;
+        }
+    }}}
+    assert_eq!((cases,zero,rational_diff),(16_842_752,767,219_021));
+    eprintln!("ARGB_Q7_AMD_PHYSICAL_EXACT cases={cases} zero_indefinite={zero} rational_diff={rational_diff}");
+}
 fn native_inverse(value:f32)->f32{
     let bits=value.to_bits();
     let exponent=(bits>>23)&255;
@@ -485,7 +562,7 @@ pub(crate) fn native_clip_qualified(spans:Option<&Spans>,crop:[u32;4],direct:boo
 /// descriptor on CPU. Direct RGB1 marks whether any source tap was
 /// valid, while temporary replace retains the native same-format bytes.
 pub(crate) fn native_projected_capture(source:&DecodedImage,region:[u32;4],source_format:i32,crop:[u32;4],direct:bool,
-    spans:Option<&Spans>,deformation:Option<([u32;2],&DecodedImage)>,source_mix:Option<(u16,&DecodedImage)>)->Option<DecodedImage>{
+    spans:Option<&Spans>,deformation:Option<([u32;2],&DecodedImage)>,source_mix:Option<(u16,&DecodedImage,super::native_projected_source::HostProjectedDualProfile)>)->Option<DecodedImage>{
     if !native_clip_qualified(spans,crop,direct){return None;}
     let [cx,cy,w,h]=crop;let [sx,sy,sw,sh]=region;
     let mut result=DecodedImage{width:w,height:h,rgba:vec![0;w as usize*h as usize*4]};
@@ -495,12 +572,12 @@ pub(crate) fn native_projected_capture(source:&DecodedImage,region:[u32;4],sourc
     let raw_fetch=|x:i32,y:i32|{
         if x<0||y<0||x>=sw as i32||y>=sh as i32{return [0;4];}
         let i=((sy as usize+y as usize)*source.width as usize+sx as usize+x as usize)*4;
-        std::array::from_fn(|c|{
-            let primary=i32::from(source.rgba[i+c]);
-            if let Some((mix,secondary))=source_mix{
-                primary+(((i32::from(secondary.rgba[i+c])-primary)*i32::from(mix))>>8)
-            }else{primary}
-        })
+        let primary:[u8;4]=source.rgba[i..i+4].try_into().unwrap();
+        let pixel=if let Some((mix,secondary,profile))=source_mix{
+            let second:[u8;4]=secondary.rgba[i..i+4].try_into().unwrap();
+            profile.mix_pixel(primary,second,mix).expect("qualified native perspective dual pixel")
+        }else{primary};
+        pixel.map(i32::from)
     };
     let fetch=|x:i32,y:i32|{
         let [vw,vh]=deformation.map_or([sw,sh],|(extent,_)|extent);

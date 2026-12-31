@@ -312,6 +312,9 @@ pub struct NativeRgbxRowDeform {
 pub struct NativeRgbxSourceMix {
     pub secondary_texture:TextureId,
     pub mix:u16,
+    /// None is the native straight RGB1 Q8 cache. ARGB2 uses the
+    /// named 1.656.2 AMD raw-Q12 reciprocal table, with Q7 cache math.
+    pub reciprocal_texture:Option<TextureId>,
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum NativeFixed16Kind {

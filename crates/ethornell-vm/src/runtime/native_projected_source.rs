@@ -24,11 +24,36 @@ pub(super) enum HostProjectedDualRequest{
     Mode5Cache{force:bool,transformed:bool},
     Mode6Live,
 }
+/// This identifies cache arithmetic, not the later display selector.
+/// ARGB uses the existing measured raw reciprocal table, never Newton.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub(crate) enum HostProjectedDualProfile{
+    RgbxQ8,
+    ArgbQ7AmdEpyc9v45{reciprocal_revision:u64},
+}
+impl HostProjectedDualProfile{
+    pub(crate) fn source_format(self)->i32{
+        match self{Self::RgbxQ8=>1,Self::ArgbQ7AmdEpyc9v45{..}=>2}
+    }
+    /// Exact immutable cache sample for explicit script bitmap capture;
+    /// ordinary display must still consume the typed GPU source roles.
+    pub(crate) fn mix_pixel(self,primary:[u8;4],secondary:[u8;4],mix:u16)->Option<[u8;4]>{
+        if mix>256{return None;}
+        match self{
+            Self::RgbxQ8=>Some(std::array::from_fn(|i|{
+                let p=i32::from(primary[i]);let s=i32::from(secondary[i]);
+                (p+(((s-p)*i32::from(mix))>>8)) as u8
+            })),
+            Self::ArgbQ7AmdEpyc9v45{..}=>perspective_blit::native_argb_dual_cache_pixel(primary,secondary,mix),
+        }
+    }
+}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub(crate) struct HostProjectedDual{
     pub level:u32,
     pub mix:u16,
     pub dimensions:[u32;2],
+    pub profile:HostProjectedDualProfile,
 }
 pub(super) struct ProjectedSource {
     pub image: Option<DecodedImage>,
@@ -38,6 +63,9 @@ pub(super) struct ProjectedSource {
     pub host_mip: Option<[u32;2]>,
     pub host_deform: Option<([u32;2],DecodedImage)>,
     pub host_dual: Option<HostProjectedDual>,
+    // Mode6 level-zero live roles need the arithmetic identity even when
+    // no retained mip/cache snapshot is required.
+    pub host_dual_profile: Option<HostProjectedDualProfile>,
 }
 
 /// 41DD40/41DD60 averages every byte lane using two PAVGB stages:
@@ -278,6 +306,28 @@ impl RuntimeTraceApi {
         self.prepare_projected_source_with_dual(object,primary,secondary,transition,scale,allow_geometry_only,None)
     }
 
+    fn ensure_host_projected_dual_profile(&mut self,format:i32)->Option<HostProjectedDualProfile>{
+        if format==1{return Some(HostProjectedDualProfile::RgbxQ8);}
+        if format!=2||!self.native_renderer_bgi_16562{return None;}
+        let key=perspective_blit::NATIVE_RCP_TEXTURE;
+        if !self.graph_images.contains_key(key){
+            self.store_graph_image(key.into(),perspective_blit::native_reciprocal_texture());
+        }
+        let revision=self.graph_image_revision(key);
+        (revision!=0&&perspective_blit::native_reciprocal_texture_matches(self.graph_images.get(key)?))
+            .then_some(HostProjectedDualProfile::ArgbQ7AmdEpyc9v45{reciprocal_revision:revision})
+    }
+    pub(super) fn host_projected_dual_profile_current(&self,profile:HostProjectedDualProfile)->bool{
+        match profile{
+            HostProjectedDualProfile::RgbxQ8=>true,
+            HostProjectedDualProfile::ArgbQ7AmdEpyc9v45{reciprocal_revision}=>{
+                let key=perspective_blit::NATIVE_RCP_TEXTURE;
+                self.native_renderer_bgi_16562&&reciprocal_revision!=0&&self.graph_image_revision(key)==reciprocal_revision
+                    &&self.graph_images.get(key).is_some_and(|image|image.width==4096&&image.height==1&&image.rgba.len()==4096*4)
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_projected_source_with_dual(
         &mut self,object:i32,primary:i32,secondary:i32,transition:i32,scale:u32,
@@ -311,6 +361,11 @@ impl RuntimeTraceApi {
         {
             return None;
         }
+        let host_dual_profile=if host_dual.is_some(){
+            if !self.native_host_plan_enabled||secondary==-1||!(0..=256).contains(&transition)
+                ||self.bitmap_formats.get(&primary)!=Some(&format)||self.bitmap_formats.get(&secondary)!=Some(&format){return None;}
+            Some(self.ensure_host_projected_dual_profile(format)?)
+        }else{None};
         // The pyramid belongs to the bitmaps it was built from. A Graph90:5C
         // that changes the primary reprojects once with the old bitmap (from
         // the common-state setters) before the new one is recorded; the new
@@ -375,9 +430,9 @@ impl RuntimeTraceApi {
                 HostProjectedDualRequest::Mode5Cache{force,transformed}=>(force,transformed),
                 HostProjectedDualRequest::Mode6Live=>(true,true),
             };
-            if format!=1||secondary==-1||!(0..=256).contains(&transition){return None;}
+            let profile=host_dual_profile?;
             let mix=transition as u16;
-            let rebuild=force||cache.host_dual.is_none_or(|old|transformed&&old.mix!=mix);
+            let rebuild=force||cache.host_dual.is_none_or(|old|old.profile!=profile||transformed&&old.mix!=mix);
             if rebuild{
                 let input_identity=if level==0{
                     let source=|i:usize|{
@@ -408,7 +463,7 @@ impl RuntimeTraceApi {
                     dimensions
                 };
                 let cache=self.native_projection_mips.get_mut(&object)?;
-                cache.host_dual=Some(HostProjectedDual{level,mix,dimensions});
+                cache.host_dual=Some(HostProjectedDual{level,mix,dimensions,profile});
                 cache.host_dual_inputs=input_identity;
             }
             if transformed{
@@ -422,14 +477,14 @@ impl RuntimeTraceApi {
                     (Some((extent,table)),(extent[0].wrapping_sub(w).wrapping_shl(15)&0xffff0000) as i32)
                 }else{(None,0)};
                 return Some(ProjectedSource{image:None,level:receipt.level,anchor_shift,deformed:needs_deformation,host_mip:None,
-                    host_deform,host_dual:Some(receipt)});
+                    host_deform,host_dual:Some(receipt),host_dual_profile});
             }
         }
         let cache=&self.native_projection_mips[&object];
         // Mode 5 reads the original GPU texture at level zero. Build its
         // native mip snapshot even on the first bind, without copying level zero.
         if allow_geometry_only && level == 0 && !needs_deformation {
-            return Some(ProjectedSource { image: None, level, anchor_shift: 0, deformed: false, host_mip:None, host_deform:None,host_dual:None });
+            return Some(ProjectedSource { image: None, level, anchor_shift: 0, deformed: false, host_mip:None, host_deform:None,host_dual:None,host_dual_profile });
         }
         if self.native_host_plan_enabled&&allow_geometry_only&&(secondary==-1||live_mode6&&level==0)&&(level>0||needs_deformation) {
             let dimensions=if level>0{
@@ -457,8 +512,11 @@ impl RuntimeTraceApi {
             let (host_deform,anchor_shift)=if let Some((extent,table))=row_table{
                 (Some((extent,table)),(extent[0].wrapping_sub(dimensions[0]).wrapping_shl(15)&0xffff0000) as i32)
             }else{(None,0)};
-            return Some(ProjectedSource{image:None,level,anchor_shift,deformed:needs_deformation,host_mip,host_deform,host_dual:None});
+            return Some(ProjectedSource{image:None,level,anchor_shift,deformed:needs_deformation,host_mip,host_deform,host_dual:None,host_dual_profile});
         }
+        // An admitted ARGB Q7 host profile cannot silently return the
+        // old portable rational mixed image on an unsupported geometry.
+        if matches!(host_dual_profile,Some(HostProjectedDualProfile::ArgbQ7AmdEpyc9v45{..})){return None;}
         let at_level = |i: usize| {
             if level == 0 {
                 self.graph_bitmap_pixels(ids[i])
@@ -497,11 +555,12 @@ impl RuntimeTraceApi {
             level,
             anchor_shift,
             deformed,
-            host_mip:None,host_deform:None,host_dual:None,
+            host_mip:None,host_deform:None,host_dual:None,host_dual_profile:None,
         })
     }
     pub(super) fn projected_host_dual_current(&self,object:i32,receipt:HostProjectedDual)->bool{
-        self.projected_bindings_current(object)&&self.native_projection_mips.get(&object).is_some_and(|cache|cache.host_dual==Some(receipt))
+        self.projected_bindings_current(object)&&self.host_projected_dual_profile_current(receipt.profile)
+            &&self.native_projection_mips.get(&object).is_some_and(|cache|cache.host_dual==Some(receipt))
     }
     pub(super) fn projected_host_mip_current(&self,object:i32,level:u32)->bool {
         self.projected_bindings_current(object)&&self.native_projection_mips.get(&object).is_some_and(|cache|cache.host_level==Some(level))
@@ -583,6 +642,121 @@ mod tests {
         let second=half(&first);
         assert_eq!((second.width,second.height),(1,1));
         assert_eq!(second.rgba,vec![56,59,62,65]);
+    }
+
+    #[test]
+    fn argb_projected_source_profile_is_exact_retained_and_revision_bound(){
+        let manager=ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;
+        let a=DecodedImage{width:8,height:8,rgba:[244,3,18,0].repeat(64)};
+        let b=DecodedImage{width:8,height:8,rgba:[17,211,190,255].repeat(64)};
+        api.store_runtime_bitmap(10,a.clone(),2);api.store_runtime_bitmap(11,b.clone(),2);
+        let force=Some(HostProjectedDualRequest::Mode5Cache{force:true,transformed:true});
+        let update=Some(HostProjectedDualRequest::Mode5Cache{force:false,transformed:true});
+        let key=perspective_blit::NATIVE_RCP_TEXTURE;
+        assert!(api.prepare_projected_source_with_dual(20,10,11,27,65536,true,force).is_none());
+        assert!(!api.graph_images.contains_key(key));
+        api.native_renderer_bgi_16562=true;
+        api.store_runtime_bitmap(12,b.clone(),1);
+        assert!(api.prepare_projected_source_with_dual(21,10,12,27,65536,true,force).is_none());
+        assert!(api.prepare_projected_source_with_dual(21,10,11,257,65536,true,force).is_none());
+        assert!(!api.graph_images.contains_key(key));
+        let ready=api.prepare_projected_source_with_dual(20,10,11,27,65536,true,force).unwrap();
+        let receipt=ready.host_dual.unwrap();
+        let revision=api.graph_image_revision(key);
+        let profile=HostProjectedDualProfile::ArgbQ7AmdEpyc9v45{reciprocal_revision:revision};
+        assert_eq!(receipt.profile,profile);assert_eq!(ready.host_dual_profile,Some(profile));
+        for t in 0..=256{assert_eq!(profile.mix_pixel([17,211,39,0],[244,3,200,0],t),Some([244,3,200,0]));}
+        assert_eq!(profile.mix_pixel([255,0,128,1],[0,255,0,0],0),Some([253,1,127,1]));
+        assert_eq!(profile.mix_pixel([255,0,128,1],[0,255,0,255],256),Some([0,255,0,255]));
+        assert!(profile.mix_pixel([0;4],[0;4],257).is_none());
+        assert_eq!(HostProjectedDualProfile::RgbxQ8.mix_pixel([255,0,128,1],[0,255,0,255],128),Some([127,127,64,128]));
+        assert_eq!((receipt.level,receipt.mix,receipt.dimensions),(0,27,[8,8]));
+        assert!(ready.image.is_none());assert!(api.projected_host_dual_current(20,receipt));
+        let primary_key="runtime:sprite-mode5-dual:20:primary";
+        let secondary_key="runtime:sprite-mode5-dual:20:secondary";
+        assert_eq!(api.graph_images[primary_key],a);assert_eq!(api.graph_images[secondary_key],b);
+        let revs=[api.graph_image_revision(primary_key),api.graph_image_revision(secondary_key)];
+        let moved=api.prepare_projected_source_with_dual(20,10,11,27,32768,true,update).unwrap();
+        assert_eq!(moved.host_dual,Some(receipt));
+        assert_eq!(revs,[api.graph_image_revision(primary_key),api.graph_image_revision(secondary_key)]);
+        let changed=api.prepare_projected_source_with_dual(20,10,11,128,32768,true,update).unwrap();
+        let mip=changed.host_dual.unwrap();assert_eq!((mip.level,mip.mix,mip.dimensions),(1,128,[4,4]));
+        assert_eq!(mip.profile,profile);assert!(changed.image.is_none());
+        assert_eq!(api.graph_images[primary_key].rgba,[244,3,18,0].repeat(16));
+        assert_eq!(api.graph_images[secondary_key].rgba,[17,211,190,255].repeat(16));
+        assert_eq!(api.graph_image_revision(key),revision);
+        // Original force-configure builds the cache even if the first
+        // direct display is untransformed. A later transform with the
+        // same mix must see the retained raw source, not a late mutation.
+        let configured=api.prepare_projected_source_with_dual(23,10,11,27,65536,true,
+            Some(HostProjectedDualRequest::Mode5Cache{force:true,transformed:false})).unwrap();
+        assert!(configured.host_dual.is_none());
+        let retained_key="runtime:sprite-mode5-dual:23:primary";
+        assert_eq!(api.graph_images[retained_key],a);
+        api.store_runtime_bitmap(13,DecodedImage{width:8,height:8,rgba:[90,80,70,255].repeat(64)},2);
+        let generation=api.graph_resources[&10].generation;
+        api.composite_graph_bitmap(10,13,0,0,0x80,0).unwrap();
+        assert_eq!(api.graph_resources[&10].generation,generation);
+        let first_transform=api.prepare_projected_source_with_dual(23,10,11,27,32768,true,update).unwrap();
+        assert_eq!(first_transform.host_dual.unwrap().level,0);
+        assert_eq!(api.graph_images[retained_key],a);
+        let live=api.prepare_projected_source_with_dual(22,10,11,256,65536,true,Some(HostProjectedDualRequest::Mode6Live)).unwrap();
+        assert_eq!(live.host_dual,None);assert_eq!(live.host_dual_profile,Some(profile));assert!(live.image.is_none());
+        let mut wrong=perspective_blit::native_reciprocal_texture();wrong.rgba[117]^=1;
+        api.store_graph_image(key.into(),wrong);
+        assert!(!api.projected_host_dual_current(20,mip));
+        assert!(!api.host_projected_dual_profile_current(profile));
+        assert!(api.prepare_projected_source_with_dual(20,10,11,128,32768,true,update).is_none());
+        api.store_graph_image(key.into(),perspective_blit::native_reciprocal_texture());
+        let fresh=api.prepare_projected_source_with_dual(20,10,11,128,32768,true,update).unwrap().host_dual.unwrap();
+        assert_ne!(fresh.profile,profile);assert!(api.projected_host_dual_current(20,fresh));
+        api.store_runtime_bitmap(11,b,2);
+        assert!(!api.projected_host_dual_current(20,fresh));
+        assert!(api.prepare_projected_source_with_dual(20,10,11,128,32768,true,update).is_none());
+    }
+
+    #[test]
+    fn actual_graph_mode5_argb_uses_typed_unmixed_cache_roles(){
+        use crate::{GraphApi,NativeCallFrame,NativeOpcode,Value};
+        let manager=ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.native_renderer_bgi_16562=true;api.screen_width=20;api.screen_height=20;
+        let call=|api:&mut RuntimeTraceApi,id,args:&[i32]|GraphApi::call_graph(api,&mut NativeCallFrame::new(NativeOpcode{group:0x90,id},args.iter().copied().map(Value::Int).collect())).unwrap();
+        let a=DecodedImage{width:8,height:8,rgba:[244,3,18,0].repeat(64)};
+        let b=DecodedImage{width:8,height:8,rgba:[17,211,190,255].repeat(64)};
+        api.store_runtime_bitmap(1280,a.clone(),2);api.store_runtime_bitmap(1281,b.clone(),2);
+        let sprite=call(&mut api,0x50,&[]).as_i32();
+        call(&mut api,0x5c,&[sprite,-2*65536,-2*65536,-640*65536,1280,1281,27,3,0,0,0,640,0,1,4,128,100]);
+        call(&mut api,0x54,&[sprite,1]);api.sync_display_tree_from_runtime();
+        let (r,secondary,generation)=api.graph_mode5_render_states[&sprite].native_dual.expect("actual transformed ARGB cache producer");
+        assert_eq!((r.level,r.mix,r.dimensions),(0,27,[8,8]));
+        assert_eq!(r.profile.source_format(),2);assert!(api.projected_host_dual_current(sprite,r));
+        assert_eq!(secondary,1281);assert_eq!(generation,api.graph_resources[&1281].generation);
+        assert_eq!(api.graph_images[&format!("runtime:sprite-mode5-dual:{sprite}:primary")],a);
+        assert_eq!(api.graph_images[&format!("runtime:sprite-mode5-dual:{sprite}:secondary")],b);
+        assert!(!api.graph_images.contains_key(&format!("runtime:sprite-mode5-raster:{sprite}")));
+        assert!(!api.graph_images.contains_key(&format!("runtime:sprite-mode5:{sprite}:cache")));
+        // Configure the same native roles for the direct final alpha
+        // callback after 2x nearest; Graph91 explicitly captures the
+        // generated whole scene, never an ordinary CPU framebuffer.
+        call(&mut api,0x5c,&[sprite,-2*65536,-2*65536,-640*65536,1280,1281,27,3,0,0,0,640,0,0,1,0,100]);
+        call(&mut api,0x54,&[sprite,1]);api.sync_display_tree_from_runtime();
+        GraphApi::call_graph(&mut api,&mut NativeCallFrame::new(NativeOpcode{group:0x90,id:0x11},[1282,20,20,1].into_iter().map(Value::Int).collect())).unwrap();
+        assert_eq!(GraphApi::call_graph(&mut api,&mut NativeCallFrame::new(NativeOpcode{group:0x91,id:0x05},
+            [1282,0,0,32767].into_iter().map(Value::Int).collect())).unwrap(),Value::Int(0));
+        let mut expected=[0,0,0,255].repeat(400);
+        // Primary alpha0: hidden secondary RGB remains, native mixed
+        // alpha=floor(27*255/256)=26; direct LUT coefficient=13.
+        for y in 8..20{for x in 8..20{
+            let at=(y*20+x)*4;
+            for c in 0..3{expected[at+c]=([17,211,190][c]*13/128) as u8;}
+        }}
+        assert_eq!(api.graph_bitmap_pixels(1282).unwrap().rgba,expected);
+        call(&mut api,0x51,&[sprite]);
+        assert!(!api.graph_images.contains_key(&format!("runtime:sprite-mode5-dual:{sprite}:primary")));
+        assert!(!api.graph_images.contains_key(&format!("runtime:sprite-mode5-dual:{sprite}:secondary")));
     }
 
     #[test]

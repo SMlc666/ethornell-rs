@@ -9787,7 +9787,7 @@ impl RuntimeTraceApi {
         let mip_key=format!("runtime:sprite-mode5-mip:{owner}");
         let dual_key=format!("runtime:sprite-mode5-dual:{owner}:primary");
         let (key,region)=if let Some((dual,secondary,generation))=state.native_dual{
-            if format!=1||self.graph_resources.get(&secondary)?.generation!=generation||!self.projected_host_dual_current(owner,dual){return None;}
+            if dual.profile.source_format()!=format||self.graph_resources.get(&secondary)?.generation!=generation||!self.projected_host_dual_current(owner,dual){return None;}
             let primary=self.graph_images.get(&dual_key)?;
             let second=self.graph_images.get(&format!("runtime:sprite-mode5-dual:{owner}:secondary"))?;
             if [primary.width,primary.height]!=dual.dimensions||[second.width,second.height]!=dual.dimensions{return None;}

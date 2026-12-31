@@ -25,6 +25,7 @@ struct SceneStamp {
     backml: Vec<BackMlStamp>,
     perspective: Vec<PerspectiveStamp>,
     fixed16_filters:Vec<(i32,Vec<(i32,i32)>)>,
+    fixed16_dual:Vec<(i32,native_projected_source::HostProjectedDual,u64)>,
     text: Vec<TextStamp>,
     masks: Vec<(i32, i32, Vec<(i32, i32)>)>,
 }
@@ -38,6 +39,7 @@ struct PerspectiveStamp{
     extent:[u32;2],
     deformation:Option<([u32;2],u64)>,
     source_mix:Option<(String,u64,u16)>,
+    source_mix_profile:Option<native_projected_source::HostProjectedDualProfile>,
     color_filters:Vec<(i32,i32)>,
 }
 
@@ -89,7 +91,7 @@ impl SceneStamp {
             let owner=item.owner_object?;
             let receipt=api.native_mode6_draw(item)?;
             Some(PerspectiveStamp{owner,row_revision:receipt.row_revision,source_format:receipt.source_format,
-                level:receipt.level,extent:receipt.extent,deformation:receipt.deformation,source_mix:receipt.source_mix.clone(),
+                level:receipt.level,extent:receipt.extent,deformation:receipt.deformation,source_mix:receipt.source_mix.clone(),source_mix_profile:receipt.source_mix_profile,
                 color_filters:api.native_sprite_color_filters(owner)})
         }).collect();
         let fixed16_filters=items.iter().filter_map(|item|{
@@ -100,6 +102,12 @@ impl SceneStamp {
             if !api.native_host_plan_enabled||!matches!(api.graph90_sprite_mode(owner),Some(0|2|5)){return None;}
             let filters=api.native_sprite_color_filters(owner);
             (!filters.is_empty()).then_some((owner,filters))
+        }).collect();
+        let fixed16_dual=items.iter().filter_map(|item|{
+            let owner=item.owner_object?;
+            let (receipt,_,_)=api.graph_mode5_render_states.get(&owner)?.native_dual?;
+            let key=format!("runtime:sprite-mode5-dual:{owner}:secondary");
+            Some((owner,receipt,api.graph_image_revision(&key)))
         }).collect();
         let images = items
             .into_iter()
@@ -142,6 +150,7 @@ impl SceneStamp {
             backml,
             perspective,
             fixed16_filters,
+            fixed16_dual,
             text,
             masks,
         }

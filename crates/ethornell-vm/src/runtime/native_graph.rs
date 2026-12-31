@@ -2428,10 +2428,11 @@ impl RuntimeTraceApi {
         let host_dual=if self.native_host_plan_enabled&&secondary!=-1{
             match self.bitmap_formats.get(&mode5.resource_id){
                 Some(1)=>Some(super::native_projected_source::HostProjectedDualRequest::Mode5Cache{force:rebind,transformed}),
+                // Forced configuration creates the retained native cache
+                // even when this immediate display uses its direct branch.
+                Some(2) if self.native_renderer_bgi_16562=>
+                    Some(super::native_projected_source::HostProjectedDualRequest::Mode5Cache{force:rebind,transformed}),
                 Some(2) if transformed=>{
-                    // 40D4A0 uses hardware-dependent RCPPS, not the
-                    // portable rational cache formula. Do not label it
-                    // exact or silently present that CPU approximation.
                     snapshot::record_raster_error("Unqualified native ARGB projected dual cache reciprocal");
                     return false;
                 }

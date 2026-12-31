@@ -20,6 +20,7 @@ pub(super) struct NativePerspectiveReceipt{
     pub row_revision:u64,
     pub deformation:Option<([u32;2],u64)>,
     pub source_mix:Option<(String,u64,u16)>,
+    pub source_mix_profile:Option<super::native_projected_source::HostProjectedDualProfile>,
 }
 impl NativePerspectiveReceipt{
     pub(super) fn row_key(owner:i32)->String{format!("runtime:sprite-mode6-rows:{owner}")}
@@ -58,7 +59,7 @@ impl RuntimeTraceApi {
         }else{
             if let Some((_,_,mix))=host.source_mix.as_ref(){
                 let selected=super::native_projected_source::HostProjectedDual{level:host.level,mix:*mix,
-                    dimensions:[host.region.width as u32,host.region.height as u32]};
+                    dimensions:[host.region.width as u32,host.region.height as u32],profile:host.source_mix_profile?};
                 if !self.projected_host_dual_current(owner,selected)||host.key!=format!("runtime:sprite-mode5-dual:{owner}:primary"){return None;}
             }else if !self.projected_host_mip_current(owner,host.level){return None;}
             let image=self.graph_images.get(&host.key)?;
@@ -69,10 +70,12 @@ impl RuntimeTraceApi {
         if properties.format_resource!=Some(state.args[4])||properties.aux_resource.is_some()
             ||self.bitmap_formats.get(&state.args[4])!=Some(&host.source_format)
             ||state.bindings.len()!=1+usize::from(host.source_mix.is_some())
+            ||host.source_mix.is_some()!=host.source_mix_profile.is_some()
+            ||host.source_mix_profile.is_some_and(|profile|profile.source_format()!=host.source_format||!self.host_projected_dual_profile_current(profile))
             ||state.bindings.iter().enumerate().any(|(i,(id,_))|self.graph_resources.get(id).is_none_or(|bitmap|
                 state.revisions[i].0!=bitmap.key||state.revisions[i].1!=self.graph_image_revision(&bitmap.key)))
             ||host.source_mix.as_ref().is_some_and(|(key,revision,mix)|{
-                host.source_format!=1||*mix>256||self.bitmap_formats.get(&state.args[5])!=Some(&1)
+                *mix>256||self.bitmap_formats.get(&state.args[5])!=Some(&host.source_format)
                     ||(if host.level==0{self.resource_image_region(state.args[5]).is_none_or(|(current,region)|current!=key||region!=host.region)}
                         else{key!=&format!("runtime:sprite-mode5-dual:{owner}:secondary")})
                     ||self.graph_image_revision(key)!=*revision||self.graph_images.get(key).is_none_or(|image|
@@ -249,7 +252,7 @@ impl RuntimeTraceApi {
         // Both raw roles or both explicitly invalidated selected mip
         // snapshots feed the same exact Q8 input; no CPU mixed bitmap.
         if live_dual&&(!(0..=256).contains(&transition)
-            ||self.bitmap_formats.get(&a[4])!=Some(&1)||self.bitmap_formats.get(&a[5])!=Some(&1)){
+            ||!matches!(self.bitmap_formats.get(&a[4]),Some(1|2))||self.bitmap_formats.get(&a[4])!=self.bitmap_formats.get(&a[5])){
             return refuse(self,"Unqualified native Sprite mode6 dual source profile");
         }
         let policy=live_dual.then_some(super::native_projected_source::HostProjectedDualRequest::Mode6Live);
@@ -395,7 +398,7 @@ impl RuntimeTraceApi {
                 None
             };
             let host=NativePerspectiveReceipt{key:key.clone(),region,source_format,extent,spans,level:prepared.level,
-                row_revision:self.graph_image_revision(&rows),deformation,source_mix};
+                row_revision:self.graph_image_revision(&rows),deformation,source_mix,source_mix_profile:prepared.host_dual_profile};
             (key,Some(host))
         }else{
             let Some(source)=prepared.image else{return false;};
@@ -623,6 +626,54 @@ mod tests {
             assert!(!api.graph_images.contains_key(&key));
             assert!(!api.graph_images.contains_key(&NativePerspectiveReceipt::row_key(sprite)));
         }
+    }
+
+    #[test]
+    fn strict_native_mode6_argb_typed_live_and_selected_mip_roles(){
+        use super::super::native_projected_source::HostProjectedDualProfile;
+        let manager=ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.native_renderer_bgi_16562=true;api.screen_width=20;api.screen_height=20;
+        let call=|api:&mut RuntimeTraceApi,group,id,args:&[i32]|GraphApi::call_graph(api,&mut NativeCallFrame::new(
+            NativeOpcode{group,id},args.iter().copied().map(Value::Int).collect())).unwrap();
+        let a=DecodedImage{width:6,height:5,rgba:[244,3,18,0].repeat(30)};
+        let b=DecodedImage{width:6,height:5,rgba:[17,211,190,255].repeat(30)};
+        api.store_runtime_bitmap(1300,a.clone(),2);api.store_runtime_bitmap(1302,b.clone(),2);
+        let sprite=call(&mut api,0x90,0x50,&[]).as_i32();
+        let args=[sprite,-6*65536,-5*65536,0,1300,1302,128,3,0,0,0,0,0,0,256,0,0,1,0,0];
+        call(&mut api,0x90,0x5d,&args);call(&mut api,0x90,0x54,&[sprite,1]);api.sync_display_tree_from_runtime();
+        let profile=HostProjectedDualProfile::ArgbQ7AmdEpyc9v45{reciprocal_revision:api.graph_image_revision(perspective_blit::NATIVE_RCP_TEXTURE)};
+        call(&mut api,0x90,0x11,&[1301,20,20,1]);
+        for mix in [0,1,27,128,255,256]{
+            call(&mut api,0x90,0x35,&[sprite,mix]);api.sync_display_tree_from_runtime();
+            let item=api.graph_draw_items().into_iter().find(|i|i.owner_object==Some(sprite)).unwrap();
+            let receipt=api.native_mode6_draw(&item).expect("actual ARGB live source producer");
+            assert_eq!(receipt.source_mix_profile,Some(profile));assert_eq!(receipt.source_format,2);assert_eq!(receipt.level,0);
+            let (peer,rev,t)=receipt.source_mix.as_ref().unwrap();assert_eq!(*t,mix as u16);assert_eq!(*rev,api.graph_image_revision(peer));
+            assert_eq!(api.graph_images[&receipt.key],a);assert_eq!(api.graph_images[peer],b);
+            assert!(api.native_mode6_draw(&item).is_some()); // exact shared ARGB consumer
+            // Original zero-primary-alpha source retains hidden secondary
+            // RGB. The native direct projective callback uses full alpha
+            // Q15 over RGBX, not the raw-cache coefficient or pair LUT.
+            let pixel=[17,211,190,(mix*255/256) as u8];
+            let image=DecodedImage{width:6,height:5,rgba:pixel.repeat(30)};
+            let expected=direct_identity_on_black(&image,2,4,5);
+            assert_eq!(call(&mut api,0x91,0x05,&[1301,0,0,32767]),Value::Int(0));
+            assert_eq!(api.graph_bitmap_pixels(1301).unwrap().rgba,expected.rgba);
+        }
+        call(&mut api,0x91,0x33,&[sprite,-6*65536,-5*65536,256*65536]);api.sync_display_tree_from_runtime();
+        let item=api.graph_draw_items().into_iter().find(|i|i.owner_object==Some(sprite)).unwrap();
+        let r=api.native_mode6_draw(&item).expect("actual ARGB selected mip source producer");assert_eq!(r.level,1);
+        assert_eq!(r.source_mix_profile,Some(profile));assert_eq!(api.graph_images[&r.key].rgba,[244,3,18,0].repeat(9));
+        assert_eq!(api.graph_images[&r.source_mix.as_ref().unwrap().0].rgba,[17,211,190,255].repeat(9));
+        // A foreign table revision cannot be accepted as the earlier
+        // captured native source profile even at the same extent.
+        let mut wrong=perspective_blit::native_reciprocal_texture();wrong.rgba[117]^=1;
+        api.store_graph_image(perspective_blit::NATIVE_RCP_TEXTURE.into(),wrong);
+        assert!(api.native_mode6_draw(&item).is_none());
+        api.store_runtime_bitmap(1302,b,2);api.tick_mode6_rasters();
+        assert!(!api.graph_layers.contains_key(&sprite));
+        assert!(!api.graph_images.contains_key(&format!("runtime:sprite-mode5-dual:{sprite}:primary")));
     }
 
     #[test]
