@@ -439,26 +439,11 @@ pub(crate) fn native_row_texture(spans:Option<&Spans>,extent:[u32;2])->Result<De
             for (word,step) in words.iter_mut().zip(first.steps){*word=step.to_bits();}
             for (y,row) in spans.rows.iter().enumerate(){
                 let at=(1+spans.start as usize+y)*8;
+                if row.steps.iter().any(|v|!v.is_finite()){return Err("invalid native perspective raw row steps");}
+                for (i,v) in row.steps.iter().enumerate(){words[at+5+i]=v.to_bits();}
                 if row.left>row.right||row.left>=width as i32||row.right<0{continue;}
                 if row.left < -8192||row.right>16384||row.steps.iter().chain(&row.values).any(|v|!v.is_finite()){
                     return Err("invalid native perspective row coefficients");
-                }
-                let mut value=row.values;
-                if row.left<1{for (i,v) in value.iter_mut().enumerate(){*v-=row.steps[i]*row.left as f32;}}
-                let count=(row.right.min(width as i32-1)-row.left.max(0)+1) as f64;
-                let interval=|i:usize|{
-                    let start=f64::from(value[i]);let step=f64::from(first.steps[i]);
-                    let end=start+count*step;
-                    // Conservative bound on accumulated binary32
-                    // roundoff through every repeated addition.
-                    let scale=start.abs()+count*step.abs();
-                    let error=(scale+1.0)*(count+1.0)*f64::from(f32::EPSILON);
-                    (start.min(end)-error,start.max(end)+error)
-                };
-                let (wmin,wmax)=interval(0);
-                if !wmin.is_finite()||wmin<2f64.powi(-24)||wmax>2f64.powi(24)
-                    ||(1..=2).any(|i|{let (lo,hi)=interval(i);!lo.is_finite()||!hi.is_finite()||lo.abs().max(hi.abs())/wmin>32000.0}){
-                    return Err("native perspective coordinate range is unqualified");
                 }
                 words[at]=row.left as u32;words[at+1]=row.right as u32;
                 for (i,v) in row.values.iter().chain(&row.steps).enumerate(){words[at+2+i]=v.to_bits();}
@@ -468,14 +453,45 @@ pub(crate) fn native_row_texture(spans:Option<&Spans>,extent:[u32;2])->Result<De
     Ok(DecodedImage{width:8,height:height+1,rgba:words.into_iter().flat_map(u32::to_le_bytes).collect()})
 }
 
-/// Only actual script bitmap capture materializes the exact intermediate
-/// on CPU; ordinary display receives the bounded coefficients instead.
-pub(crate) fn native_replace_capture(source:&DecodedImage,region:[u32;4],source_format:i32,extent:[u32;2],
-    spans:Option<&Spans>,deformation:Option<([u32;2],&DecodedImage)>,source_mix:Option<(u16,&DecodedImage)>)->DecodedImage{
-    let [w,h]=extent;let [sx,sy,sw,sh]=region;
+/// The direct projector uses row-local increments, whereas the temporary
+/// replace callback uses the first raw span remaining after top clipping.
+pub(crate) fn native_clip_qualified(spans:Option<&Spans>,crop:[u32;4],direct:bool)->bool{
+    let [cx,cy,w,h]=crop.map(|v|v as i32);
+    let Some(spans)=spans else{return true;};
+    let first=(cy-spans.start).max(0) as usize;
+    let Some(initial)=spans.rows.get(first) else{return true;};
+    for (index,row) in spans.rows.iter().enumerate().skip(first){
+        let y=spans.start+index as i32;
+        if y>=cy+h{break;}
+        let l=row.left.saturating_sub(cx);let r=row.right.saturating_sub(cx);
+        if l>r||l>=w||r<0{continue;}
+        let mut value=row.values;
+        if l<1{for (i,v) in value.iter_mut().enumerate(){*v-=row.steps[i]*l as f32;}}
+        let delta=if direct{row.steps}else{initial.steps};
+        let count=(r.min(w-1)-l.max(0)+1) as f64;
+        let interval=|i:usize|{
+            let start=f64::from(value[i]);let step=f64::from(delta[i]);let end=start+count*step;
+            let error=(start.abs()+count*step.abs()+1.0)*(count+1.0)*f64::from(f32::EPSILON);
+            (start.min(end)-error,start.max(end)+error)
+        };
+        let (min,max)=interval(0);
+        if !min.is_finite()||min<2f64.powi(-24)||max>2f64.powi(24)
+            ||(1..=2).any(|i|{let (a,b)=interval(i);!a.is_finite()||!b.is_finite()||a.abs().max(b.abs())/min>32000.0}){return false;}
+    }
+    true
+}
+
+/// Only actual script bitmap capture materializes the exact sampled
+/// descriptor on CPU. Direct RGB1 marks whether any source tap was
+/// valid, while temporary replace retains the native same-format bytes.
+pub(crate) fn native_projected_capture(source:&DecodedImage,region:[u32;4],source_format:i32,crop:[u32;4],direct:bool,
+    spans:Option<&Spans>,deformation:Option<([u32;2],&DecodedImage)>,source_mix:Option<(u16,&DecodedImage)>)->Option<DecodedImage>{
+    if !native_clip_qualified(spans,crop,direct){return None;}
+    let [cx,cy,w,h]=crop;let [sx,sy,sw,sh]=region;
     let mut result=DecodedImage{width:w,height:h,rgba:vec![0;w as usize*h as usize*4]};
-    let Some(spans)=spans else{return result;};
-    let Some(first)=spans.rows.first() else{return result;};
+    let Some(spans)=spans else{return Some(result);};
+    let first=(cy as i32-spans.start).max(0) as usize;
+    let Some(initial)=spans.rows.get(first) else{return Some(result);};
     let raw_fetch=|x:i32,y:i32|{
         if x<0||y<0||x>=sw as i32||y>=sh as i32{return [0;4];}
         let i=((sy as usize+y as usize)*source.width as usize+sx as usize+x as usize)*4;
@@ -489,33 +505,37 @@ pub(crate) fn native_replace_capture(source:&DecodedImage,region:[u32;4],source_
     let fetch=|x:i32,y:i32|{
         let [vw,vh]=deformation.map_or([sw,sh],|(extent,_)|extent);
         if x<0||y<0||x>=vw as i32||y>=vh as i32{return [0;4];}
-        let mut p=if let Some((_,table))=deformation{
+        let p=if let Some((_,table))=deformation{
             let at=y as usize*4;let offset=i32::from_le_bytes(table.rgba[at..at+4].try_into().unwrap());
             let left=x+(offset>>16);let fraction=(offset>>12)&15;
             let a=raw_fetch(left,y);let b=raw_fetch(left+1,y);
             std::array::from_fn(|c|a[c]+(((b[c]-a[c])*fraction)>>4))
         }else{raw_fetch(x,y)};
-        if source_format==1{p[3]=255;}
         p
     };
-    for (row,span) in spans.rows.iter().enumerate(){
-        let y=spans.start+row as i32;
-        if y<0||y>=h as i32||span.left>span.right||span.left>=w as i32||span.right<0{continue;}
+    let [vw,vh]=deformation.map_or([sw,sh],|(extent,_)|extent);
+    for (row,span) in spans.rows.iter().enumerate().skip(first){
+        let y=spans.start+row as i32-cy as i32;
+        let left=span.left.saturating_sub(cx as i32);let right=span.right.saturating_sub(cx as i32);
+        if y<0||y>=h as i32||left>right||left>=w as i32||right<0{continue;}
         let mut values=span.values;
-        if span.left<1{for (i,v) in values.iter_mut().enumerate(){*v-=span.steps[i]*span.left as f32;}}
-        for x in span.left.max(0)..=span.right.min(w as i32-1){
+        if left<1{for (i,v) in values.iter_mut().enumerate(){*v-=span.steps[i]*left as f32;}}
+        let delta=if direct{span.steps}else{initial.steps};
+        for x in left.max(0)..=right.min(w as i32-1){
             let [u,v]=native_fixed_coordinates(values);
             let (ix,iy)=(u>>16,v>>16);let (fx,fy)=((u&65535)>>1,(v&65535)>>1);
             let top=lerp(fetch(ix,iy),fetch(ix+1,iy),fx);
             let bottom=lerp(fetch(ix,iy+1),fetch(ix+1,iy+1),fx);
             let at=(y as usize*w as usize+x as usize)*4;
-            result.rgba[at..at+4].copy_from_slice(&pack(lerp(top,bottom,fy)));
-            // Original replace loads the first raw span's horizontal
-            // increments once, including an empty first row.
-            for (i,value) in values.iter_mut().enumerate(){*value+=first.steps[i];}
+            let mut pixel=pack(lerp(top,bottom,fy));
+            if direct&&source_format==1{
+                pixel[3]=if ix>=-1&&ix<vw as i32&&iy>=-1&&iy<vh as i32{255}else{0};
+            }
+            result.rgba[at..at+4].copy_from_slice(&pixel);
+            for (i,value) in values.iter_mut().enumerate(){*value+=delta[i];}
         }
     }
-    result
+    Some(result)
 }
 
 /// Bitmap in the target's 32-bit layout with its registry format (1 opaque,

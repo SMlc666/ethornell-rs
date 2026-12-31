@@ -9815,7 +9815,45 @@ impl RuntimeTraceApi {
         self.native_rgbx_parameter(item).is_some().then_some(raster)
     }
 
+    /// 42AE6F / 42AC07 plain or exact mode2 identity source2. The
+    /// first active slot writes its separate format2 allocation, then
+    /// all others operate in place. Source1->format2 mismatch and the
+    /// first nonzero black fade are not deterministic recovered paths.
+    fn native_plain_color_filter_raster(&self,item:&RuntimeGraphDrawItem)->Option<graph::NativeFixed16Raster>{
+        let owner=item.owner_object?;
+        let filters=self.native_sprite_color_filters(owner);
+        if !self.native_host_plan_enabled||!self.native_renderer_bgi_16562||filters.is_empty()
+            ||!native_sprite_filters::NativeColorFilterPacket::valid(&filters)
+            ||!Self::native_plain_filter_initializer(&filters)
+            ||!matches!(self.graph90_sprite_mode(owner),Some(0|2))||!self.sprite_uses_plain_bitmap_draw(owner)
+            ||!self.graph_object_is_drawable(owner)||self.display_tree.kind(owner)!=Some(NativeDisplayKind::Sprite)
+            ||item.hit_id!=owner||!matches!(item.blend_mode,0|1|0x20)||item.rotation_degrees!=0.0||item.destination_quad.is_some()
+            ||item.width!=item.src_width||item.height!=item.src_height
+            ||![item.x,item.y].iter().all(|v|v.is_finite()&&v.fract()==0.0&&(-8192.0..=8192.0).contains(v))
+            ||![item.width,item.height].iter().all(|v|v.is_finite()&&v.fract()==0.0&&(1.0..=8192.0).contains(v))
+            ||![item.src_x,item.src_y].iter().all(|v|v.is_finite()&&v.fract()==0.0&&*v>=0.0)
+            ||item.clip.is_some_and(|clip|![clip.x,clip.y,clip.width,clip.height].iter().all(|v|v.is_finite()&&v.fract()==0.0))
+            ||self.native_filters.contains_key(&owner)||self.native_sprite_masks.contains_key(&owner)
+            ||self.aux_masked_sprites.contains_key(&owner)||self.linked_sprite_draws.contains_key(&owner)
+        {return None;}
+        let properties=self.graph_object_properties.get(&owner)?;
+        let bitmap=properties.format_resource?;
+        let format=*self.bitmap_formats.get(&bitmap)?;
+        let (key,region)=self.resource_image_region(bitmap)?;
+        let layer=self.graph_layers.get(&owner)?;
+        if properties.aux_resource.is_some()||format!=2||item.ignore_source_alpha
+            ||(self.graph90_sprite_mode(owner)==Some(0)&&properties.mode0_primary_generation!=Some(self.graph_resources.get(&bitmap)?.generation))
+            ||layer.key!=key||item.key!=key||layer.owner_object!=Some(owner)
+            ||layer.target_surface.is_some()||layer.opacity!=1.0||layer.scale_x!=1.0||layer.scale_y!=1.0
+            ||[item.src_x,item.src_y,item.src_width,item.src_height]!=[region.x,region.y,region.width,region.height]
+            ||self.native_rgbx_parameter(item).is_none(){return None;}
+        let extent=[item.width as i32,item.height as i32];
+        Some(graph::NativeFixed16Raster{origin:[0;2],extent,source_extent:extent,display_fraction_q16:[0;2],
+            pivot_q16:[0;2],rotation:0,scales:[65536;2],bilinear_q4:false})
+    }
+
     fn native_sprite_fixed16_raster(&self,item:&RuntimeGraphDrawItem,exact_extent:bool)->Option<graph::NativeFixed16Raster>{
+        if let Some(plain)=self.native_plain_color_filter_raster(item){return Some(plain);}
         match self.graph90_sprite_mode(item.owner_object?) {
             Some(2)=>self.native_mode2_raster(item,exact_extent),
             Some(5)=>self.native_mode5_raster(item,exact_extent),
@@ -9823,7 +9861,8 @@ impl RuntimeTraceApi {
         }
     }
     fn native_sprite_fixed16_sample(&self,item:&RuntimeGraphDrawItem,exact_extent:bool)->Option<crate::render::shared::NativeRgbxFixed16Sample>{
-        let raster=self.native_sprite_fixed16_raster(item,exact_extent)?;
+        let plain=self.native_plain_color_filter_raster(item);
+        let raster=plain.or_else(||self.native_sprite_fixed16_raster(item,exact_extent))?;
         let w=if exact_extent{item.width}else{raster.extent[0] as f32};
         let h=if exact_extent{item.height}else{raster.extent[1] as f32};
         let mut clipped=RuntimeClipRect{x:item.x,y:item.y,width:w,height:h}.intersection(
@@ -9832,8 +9871,11 @@ impl RuntimeTraceApi {
         let dest=if clipped.width<=0.0||clipped.height<=0.0{[0;4]}
             else{[clipped.x as i32,clipped.y as i32,clipped.width as i32,clipped.height as i32]};
         let source_format=if item.ignore_source_alpha{1}else{2};
-        raster.sample([item.x as i32,item.y as i32],dest,source_format,
-            source_format==2&&matches!(item.blend_mode,0|1|0x20))
+        let has_filters=item.owner_object.is_some_and(|owner|!self.native_sprite_color_filters(owner).is_empty());
+        let mut sampled=raster.sample([item.x as i32,item.y as i32],dest,source_format,
+            !has_filters&&source_format==2&&matches!(item.blend_mode,0|1|0x20))?;
+        if plain.is_some(){sampled.kind=crate::render::shared::NativeFixed16Kind::SpritePlainColorFilter;}
+        Some(sampled)
     }
 
     fn is_legacy_rgbx_draw(&self, item: &RuntimeGraphDrawItem) -> bool {
@@ -10153,6 +10195,11 @@ impl RuntimeTraceApi {
             let owner=layer.owner_object.unwrap_or(*layer_id);
             if self.native_host_plan_enabled&&self.display_tree.kind(owner)==Some(NativeDisplayKind::BackMl){continue;}
             let is_link_mask = mask_owners.contains(&owner);
+            if self.native_host_plan_enabled&&self.native_renderer_bgi_16562&&self.graph90_sprite_mode(owner)==Some(0)
+                &&self.graph_object_properties.get(&owner).is_some_and(|p|p.mode0_primary_generation.is_some_and(|generation|
+                    p.format_resource.and_then(|bitmap|self.graph_resources.get(&bitmap)).is_none_or(|r|r.generation!=generation))) {
+                continue;
+            }
             if self.native_host_plan_enabled&&self.graph90_sprite_mode(owner)==Some(2)
                 &&self.graph_object_properties.get(&owner).is_some_and(|p|p.mode2_primary_generation.is_some_and(|generation|
                     p.format_resource.and_then(|bitmap|self.graph_resources.get(&bitmap)).is_none_or(|r|r.generation!=generation))) {

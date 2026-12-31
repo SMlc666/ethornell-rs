@@ -1763,7 +1763,11 @@ impl RuntimeTraceApi {
         else {
             return false;
         };
+        let plain_generation=if self.graph90_sprite_mode(object)==Some(0) {
+            self.graph_resources.get(&resource).map(|r|r.generation)
+        }else{None};
         let properties = self.graph_object_properties.entry(object).or_default();
+        if plain_generation.is_some(){properties.mode0_primary_generation=plain_generation;}
         let (x, y) = configured_position
             .or_else(|| {
                 self.graph_layers

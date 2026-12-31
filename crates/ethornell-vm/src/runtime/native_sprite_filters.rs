@@ -71,12 +71,23 @@ impl RuntimeTraceApi {
             .filter(|(packed,_)|(*packed as u32>>8)&255!=0).collect()
     }
 
-    /// Source1 transforms necessarily produce the native ARGB intermediate
-    /// before 419CF0. Source2's direct alpha-LUT and plain identity paths
-    /// require separate original dispatch proof, not this qualification.
+    /// Native 42B3C7/42B944 explicitly refuse the direct alpha-LUT
+    /// optimization when any property11 slot is active, then use
+    /// a format2 temporary via 41B280 and in-place 42FA60. The
+    /// plain identity branch is separate.
+    /// Plain source2 dispatch uses an uninitialized separate destination for
+    /// the first active slot. Every admitted operation writes the complete
+    /// destination; black fade with nonzero strength instead reads prior
+    /// destination bytes and is deliberately not qualified.
+    pub(super) fn native_plain_filter_initializer(filters:&[(i32,i32)])->bool{
+        filters.first().is_some_and(|&(packed,color)|{
+            ((packed as u32>>8)&255)!=3||color!=0||((packed as u32)>>16)==0
+        })
+    }
+
     pub(super) fn native_fixed16_filter_supported(&self,owner:i32,format:i32,mode:i32)->bool{
         let filters=self.native_sprite_color_filters(owner);
-        filters.is_empty()||(self.native_renderer_bgi_16562&&format==1&&matches!(mode,0|1|0x20)
+        filters.is_empty()||(self.native_renderer_bgi_16562&&matches!(format,1|2)&&matches!(mode,0|1|0x20)
             &&NativeColorFilterPacket::valid(&filters))
     }
 
@@ -106,7 +117,7 @@ impl RuntimeTraceApi {
                 // Native projective intermediate is generated on the host GPU,
                 // before these ordered filters. A CPU affine approximation
                 // here would destroy the recovered geometry and raw identity.
-                if self.native_host_plan_enabled&&matches!(self.graph90_sprite_mode(object),Some(2|5|6)){return None;}
+                if self.native_host_plan_enabled&&matches!(self.graph90_sprite_mode(object),Some(0|2|5|6)){return None;}
                 let filters=self.native_sprite_color_filters(object);
                 (!filters.is_empty()).then_some((object, item, filters))
             })
@@ -295,6 +306,26 @@ pub(super) fn apply_color_filter(image: &mut DecodedImage, kind: u8, color: i32,
                 _ => i32::from(d),
             };
             pixel[lane] = value.clamp(0, 255) as u8;
+        }
+    }
+}
+
+/// Same-format RGB1 temporary uses the distinct format1 callbacks:
+/// no transparent-pair predicate and black fade scales RGB then clears
+/// at strength >=256. RGBX's hidden fourth lane is not presented.
+pub(super) fn apply_native_rgb1_color_filter(image:&mut DecodedImage,kind:u8,color:i32,strength:u16){
+    if kind==3&&color==0{
+        if strength==0{return;}
+        let coverage=256u16.saturating_sub(strength);
+        for pixel in image.rgba.as_chunks_mut::<4>().0{
+            for lane in &mut pixel[..3]{*lane=((u16::from(*lane)*coverage)>>8) as u8;}
+            pixel[3]=0;
+        }
+    }else{
+        apply_color_filter(image,kind,color,strength);
+        if kind==5{
+            let difference=(((color as u32)>>24) as u16).wrapping_mul(strength)>>8;
+            for pixel in image.rgba.as_chunks_mut::<4>().0{pixel[3]=pixel[3].saturating_sub(difference as u8);}
         }
     }
 }

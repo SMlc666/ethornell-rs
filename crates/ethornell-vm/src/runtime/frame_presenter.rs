@@ -211,7 +211,7 @@ fn prepare_scene_frame(
             if item.owner_object.is_some_and(|owner|api.graph90_sprite_mode(owner)==Some(4))&&api.native_sprite_vector_draw(item).is_none(){
                 return Err(EthornellError::UnsupportedFormat("unqualified native Sprite mode4 source".into()));
             }
-            if item.owner_object.is_some_and(|owner|matches!(api.graph90_sprite_mode(owner),Some(2|5))
+            if item.owner_object.is_some_and(|owner|matches!(api.graph90_sprite_mode(owner),Some(0|2|5))
                 &&!api.native_sprite_color_filters(owner).is_empty())&&api.native_sprite_fixed16_sample(item,true).is_none(){
                 return Err(EthornellError::UnsupportedFormat("unqualified native fixed16 Sprite color filter source".into()));
             }
@@ -723,7 +723,9 @@ fn compose_commands(
             let RenderCommand::DrawTexture{native_rgbx_perspective,linear_sampling,..}=&mut draw else{unreachable!()};
             *native_rgbx_perspective=Some(crate::render::shared::NativeRgbxPerspective{
                 rows_texture:input(&rows)?,reciprocal_texture:input(perspective_blit::NATIVE_RCP_TEXTURE)?,
-                extent:receipt.extent,source_format:receipt.source_format as u8,row_deform:deform,source_mix,color_filters:filters});
+                extent:receipt.extent,source_format:receipt.source_format as u8,direct:filters.is_none(),
+                span_rows:receipt.spans.as_ref().map_or([0,0],|s|[s.start as u32,s.rows.len() as u32]),
+                row_deform:deform,source_mix,color_filters:filters});
             *linear_sampling=false;
             commands.push(draw);continue;
         }

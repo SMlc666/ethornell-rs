@@ -189,6 +189,8 @@ pub(crate) struct RuntimeGraphObjectProperties {
     /// Actual mode-2 primary descriptor generation; reconfiguration or
     /// explicit Graph90:57 changes the binding, ordinary pixel writes do not.
     pub(crate) mode2_primary_generation: Option<u64>,
+    /// Exact mode0 source descriptor generation, renewed only by configuration/rebind.
+    pub(crate) mode0_primary_generation: Option<u64>,
     /// Actual applied mode2 effective transform and raster. 0x40/80/81/82
     /// setters are pending until the original's immediate rebuild trigger;
     /// never derive drawing from a not-yet-applied coefficient.
@@ -215,6 +217,7 @@ impl Default for RuntimeGraphObjectProperties {
             alpha_multiplier: 256,
             format_resource: None,
             mode2_primary_generation: None,
+            mode0_primary_generation: None,
             mode2_native_raster: None,
             aux_resource: None,
             hit_mask_resource: None,

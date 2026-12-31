@@ -416,6 +416,8 @@ impl PacketPresenter {
                         if !(1..=8192).contains(&w)||!(1..=8191).contains(&h)||u64::from(w)*u64::from(h)>16*1024*1024
                             ||[width,height]!=[w as f32,h as f32]||rotation_degrees!=0.0||destination_quad.is_some()||linear_sampling
                             ||!matches!(perspective.source_format,1|2)||!matches!(blend_mode,0|1|0x20)||ignore_source_alpha
+                            ||perspective.direct!=perspective.color_filters.is_none()
+                            ||perspective.span_rows[0].checked_add(perspective.span_rows[1]).is_none_or(|end|end>h)
                             ||native_rgbx_parameter.is_none()||native_rgbx_transition.is_some()||native_rgbx_mask.is_some()
                             ||native_rgbx_fixed16_sample.is_some()||native_rgbx_vector_sample.is_some()
                             ||native_rgbx_horizontal_filter.is_some()||native_rgbx_mosaic.is_some()||native_rgbx_displacement.is_some()
@@ -458,10 +460,11 @@ impl PacketPresenter {
                     }
                     if let Some(axis)=native_rgbx_fixed16_sample {
                         use crate::render::shared::NativeFixed16Kind;
-                        let background=axis.kind!=NativeFixed16Kind::Sprite;
+                        let plain_filter=axis.kind==NativeFixed16Kind::SpritePlainColorFilter;
+                        let background=!matches!(axis.kind,NativeFixed16Kind::Sprite|NativeFixed16Kind::SpritePlainColorFilter);
                         let versioned=axis.kind==NativeFixed16Kind::BackgroundLayerBgi16562;
                         let argb_bg=matches!(axis.kind,NativeFixed16Kind::BackgroundDirectArgbScaled|NativeFixed16Kind::BackgroundDirectArgbFull)||(versioned&&axis.source_format==2);
-                        let scaled_alpha=axis.source_format==2&&matches!(blend_mode,0|1|0x20)&&axis.kind!=NativeFixed16Kind::BackgroundDirectArgbFull;
+                        let scaled_alpha=axis.source_format==2&&matches!(blend_mode,0|1|0x20)&&axis.kind!=NativeFixed16Kind::BackgroundDirectArgbFull&&axis.color_filters.is_none();
                         if axis.destination[2]<0||axis.destination[3]<0||ignore_source_alpha!=(background&&!argb_bg)
                             ||!matches!(axis.source_format,1|2)||axis.direct_alpha!=scaled_alpha
                             ||native_rgbx_parameter.is_none()||native_rgbx_mask.is_some()||native_rgbx_transition.is_some()||native_rgbx_vector_sample.is_some()
@@ -479,7 +482,7 @@ impl PacketPresenter {
                                 NativeFixed16Kind::BackgroundDirectArgbFull=>blend_mode!=1||axis.direct_alpha||axis.bilinear_q4
                                     ||axis.step_x_q16!=[65536,0]||axis.step_y_q16!=[0,65536]
                                     ||axis.start_q16.iter().any(|v|*v<0||v&65535!=0),
-                                NativeFixed16Kind::Sprite=>true,
+                                NativeFixed16Kind::Sprite|NativeFixed16Kind::SpritePlainColorFilter=>true,
                             }||axis.row_deform.is_some()||axis.source_mix.is_some()
                             ||native_rgbx_displacement.is_some()||native_rgbx_horizontal_filter.is_some()||native_rgbx_mosaic.is_some()){
                             return Err(error("invalid native direct background affine source"));
@@ -499,10 +502,16 @@ impl PacketPresenter {
                             }
                             used.insert(mix.secondary_texture);
                         }
+                        if plain_filter&&(axis.source_format!=2||axis.color_filters.is_none()||axis.direct_alpha||axis.bilinear_q4
+                            ||axis.step_x_q16!=[65536,0]||axis.step_y_q16!=[0,65536]
+                            ||axis.start_q16.iter().any(|v|*v<0||v&65535!=0)
+                            ||axis.row_deform.is_some()||axis.source_mix.is_some()){
+                            return Err(error("invalid native plain ARGB color filter source"));
+                        }
                         if let Some(filters)=axis.color_filters{
                             let coefficients=self.sink.texture_info(filters.coefficient_texture)
                                 .ok_or_else(||error("native fixed16 color filters absent"))?;
-                            if axis.kind!=NativeFixed16Kind::Sprite||axis.source_format!=1||axis.direct_alpha
+                            if !matches!(axis.kind,NativeFixed16Kind::Sprite|NativeFixed16Kind::SpritePlainColorFilter)||axis.direct_alpha
                                 ||!matches!(blend_mode,0|1|0x20)||!(1..=16).contains(&filters.count)
                                 ||coefficients.width!=2||coefficients.height!=u32::from(filters.count)
                                 ||filters.coefficient_texture==texture

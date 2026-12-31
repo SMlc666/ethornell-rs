@@ -275,15 +275,19 @@ pub struct NativeRgbxDisplacement{
     pub level:u16,
     pub bilinear:bool,
 }
-/// Source-qualified projective replace into a private ARGB2 intermediate.
-/// Coefficients and reference are immutable inputs; the intermediate
-/// belongs to the host's current GPU batch, not a CPU texture upload.
+/// Source-qualified direct projector or same-format native temporary.
+/// Coefficients and reference are immutable inputs; the cropped sampled
+/// attachment belongs to the host's current GPU batch, not a CPU upload.
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub struct NativeRgbxPerspective{
     pub rows_texture:TextureId,
     pub reciprocal_texture:TextureId,
     pub extent:[u32;2],
     pub source_format:u8,
+    /// 42BC94 original direct callback vs 42BE80 temporary bitmap.
+    pub direct:bool,
+    /// First raw span row and number of raw rows, before clipping.
+    pub span_rows:[u32;2],
     pub row_deform:Option<NativeRgbxRowDeform>,
     pub source_mix:Option<NativeRgbxSourceMix>,
     pub color_filters:Option<NativeColorFilters>,
@@ -311,7 +315,11 @@ pub struct NativeRgbxSourceMix {
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum NativeFixed16Kind {
-    Sprite, BackgroundCopy, BackgroundLayer, BackgroundDirectLayer,
+    Sprite,
+    /// Exact untransformed property11 intermediate, including ARGB2
+    /// source alpha; never the scaled direct LUT.
+    SpritePlainColorFilter,
+    BackgroundCopy, BackgroundLayer, BackgroundDirectLayer,
     BackgroundDirectArgbScaled, BackgroundDirectArgbFull,
     /// Audited 1.656.2 temporary-to-RGBX bitmap router (not the display selector domain).
     BackgroundLayerBgi16562,

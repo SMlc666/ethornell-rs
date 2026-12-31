@@ -97,7 +97,7 @@ impl SceneStamp {
             // Even an unqualified active filter is a real changed native
             // scene input. It must reach the strict plan refusal instead
             // of being silently classified as a quiet frame.
-            if !api.native_host_plan_enabled||!matches!(api.graph90_sprite_mode(owner),Some(2|5)){return None;}
+            if !api.native_host_plan_enabled||!matches!(api.graph90_sprite_mode(owner),Some(0|2|5)){return None;}
             let filters=api.native_sprite_color_filters(owner);
             (!filters.is_empty()).then_some((owner,filters))
         }).collect();

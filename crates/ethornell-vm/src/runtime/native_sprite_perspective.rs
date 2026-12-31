@@ -91,6 +91,13 @@ impl RuntimeTraceApi {
             })
             ||self.graph_image_revision(&NativePerspectiveReceipt::row_key(owner))!=host.row_revision
             ||!self.graph_images.contains_key(perspective_blit::NATIVE_RCP_TEXTURE){return None;}
+        let mut visible=RuntimeClipRect{x:item.x,y:item.y,width:item.width,height:item.height}
+            .intersection(RuntimeClipRect{x:0.0,y:0.0,width:self.screen_width as f32,height:self.screen_height as f32});
+        if let Some(clip)=item.clip{visible=visible.intersection(clip);}
+        if visible.width>0.0&&visible.height>0.0{
+            let crop=[(visible.x-item.x) as u32,(visible.y-item.y) as u32,visible.width as u32,visible.height as u32];
+            if !perspective_blit::native_clip_qualified(host.spans.as_ref(),crop,filters.is_empty()){return None;}
+        }
         self.native_rgbx_parameter(item).map(|_|host)
     }
 
@@ -473,6 +480,19 @@ impl RuntimeTraceApi {
 mod tests {
     use super::*;
     use crate::{GraphApi, NativeCallFrame, NativeOpcode, Value};
+    // Independently authored identity projection on opaque black RGBX:
+    // native source1 direct copy vs source2 full alpha /256, not Q7.
+    fn direct_identity_on_black(source:&DecodedImage,format:i32,x0:usize,y0:usize)->DecodedImage{
+        let mut result=DecodedImage{width:20,height:20,rgba:[0,0,0,255].repeat(400)};
+        for y in 0..source.height as usize{for x in 0..source.width as usize{
+            let from=(y*source.width as usize+x)*4;let to=((y+y0)*20+x+x0)*4;
+            for lane in 0..3{
+                let s=u16::from(source.rgba[from+lane]);
+                result.rgba[to+lane]=if format==1{s as u8}else{((s*u16::from(source.rgba[from+3]))>>8) as u8};
+            }
+        }}
+        result
+    }
     #[test]
     fn strict_native_mode6_retains_raw_roles_rows_and_explicit_capture_only(){
         for format in [1,2]{
@@ -501,12 +521,9 @@ mod tests {
             assert_eq!([row_table.width,row_table.height],[8,6]);
             assert_eq!(api.graph_images[perspective_blit::NATIVE_RCP_TEXTURE].rgba.len(),16384);
             assert!(!api.graph_images.contains_key(&format!("runtime:sprite-mode6:{sprite}")));
-            // Explicit Graph91 capture checks the same actual visible
-            // rectangle with the original intermediate alpha semantics.
-            let mut intermediate=source.clone();if format==1{for pixel in intermediate.rgba.chunks_exact_mut(4){pixel[3]=255;}}
-            let mut expected=DecodedImage{width:20,height:20,rgba:[0,0,0,255].repeat(400)};
-            assert!(crate::runtime::bitmap_blend::blit_mode(&mut expected,1,&intermediate,2,4,5,1,0));
-            for pixel in expected.rgba.chunks_exact_mut(4){pixel[3]=255;}
+            // Real unfiltered direct callback: no temporary bitmap
+            // alpha quantization, even for a single opaque odd tail.
+            let expected=direct_identity_on_black(&source,format,4,5);
             call(&mut api,0x90,0x11,&[1301,20,20,1]);
             assert_eq!(call(&mut api,0x91,0x05,&[1301,0,0,32767]),Value::Int(0));
             assert_eq!(api.graph_bitmap_pixels(1301).unwrap().rgba,expected.rgba);
@@ -516,9 +533,7 @@ mod tests {
             let color=if format==1{0x00c81428u32}else{0x80c81428u32};
             call(&mut api,0x90,0x13,&[1300,color as i32]);
             let changed=DecodedImage{width:6,height:5,rgba:[200,20,40,if format==1{255}else{128}].repeat(30)};
-            let mut mutation_expected=DecodedImage{width:20,height:20,rgba:[0,0,0,255].repeat(400)};
-            assert!(crate::runtime::bitmap_blend::blit_mode(&mut mutation_expected,1,&changed,2,4,5,1,0));
-            for pixel in mutation_expected.rgba.chunks_exact_mut(4){pixel[3]=255;}
+            let mutation_expected=direct_identity_on_black(&changed,format,4,5);
             assert_eq!(call(&mut api,0x91,0x05,&[1301,0,0,32767]),Value::Int(0));
             assert_eq!(api.graph_bitmap_pixels(1301).unwrap().rgba,mutation_expected.rgba);
             assert_eq!(api.graph_image_revision(&rows),row_revision);
@@ -587,15 +602,12 @@ mod tests {
             for (y,offset) in offsets.into_iter().enumerate(){for x in 0..10{
                 let left=x+(offset>>16);let fraction=(offset>>12)&15;
                 let a=raw(left,y);let b=raw(left+1,y);
-                let mut p:[u8;4]=std::array::from_fn(|lane|((a[lane]*(16-fraction)+b[lane]*fraction)>>4) as u8);
-                // Original native RGB1 virtual samples are promoted only
-                // in the projector's format1 branch; ARGB2 keeps row alpha.
-                if format==1{p[3]=255;}
+                let p:[u8;4]=std::array::from_fn(|lane|((a[lane]*(16-fraction)+b[lane]*fraction)>>4) as u8);
+                // RGB1 native projector ignores the virtual fourth lane;
+                // ARGB2 direct samples preserve full alpha precision.
                 let at=(y*10+x as usize)*4;virtual_image.rgba[at..at+4].copy_from_slice(&p);
             }}
-            let mut expected=DecodedImage{width:20,height:20,rgba:[0,0,0,255].repeat(400)};
-            assert!(crate::runtime::bitmap_blend::blit_mode(&mut expected,1,&virtual_image,2,2,5,1,0));
-            for pixel in expected.rgba.chunks_exact_mut(4){pixel[3]=255;}
+            let expected=direct_identity_on_black(&virtual_image,format,2,5);
             call(&mut api,0x90,0x11,&[1301,20,20,1]);
             assert_eq!(call(&mut api,0x91,0x05,&[1301,0,0,32767]),Value::Int(0));
             assert_eq!(api.graph_bitmap_pixels(1301).unwrap().rgba,expected.rgba);

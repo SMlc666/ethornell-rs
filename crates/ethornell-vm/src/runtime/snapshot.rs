@@ -1624,12 +1624,13 @@ fn composite_native_sprite_mask(api:&RuntimeTraceApi,out:&mut DecodedImage,src:&
     true
 }
 
-/// Only actual script capture materializes this projective intermediate
-/// locally; strict ordinary presentation submits only raw source and
-/// scanline coefficients. Clip the resulting ARGB2 before the RGBX router.
+/// Actual script capture executes the same cropped native direct/temporary
+/// projector locally; ordinary presentation submits only raw source and
+/// scanline coefficients. The final RGBX router stays source-domain specific.
 fn composite_native_mode6(api:&RuntimeTraceApi,out:&mut DecodedImage,src:&DecodedImage,item:&RuntimeGraphDrawItem,origin:[i32;2])->bool{
     if !api.native_host_plan_enabled||item.owner_object.is_none_or(|owner|api.graph90_sprite_mode(owner)!=Some(6)){return false;}
     let Some(receipt)=api.native_mode6_draw(item)else{record_raster_error("Unqualified native Sprite mode6 capture");return true;};
+    if receipt.spans.as_ref().is_none_or(|spans|spans.rows.is_empty()){return true;}
     let Some(parameter)=api.native_rgbx_parameter(item)else{return true;};
     let item=translated_item(item.clone(),origin);
     let (mut x0,mut y0)=(item.x.max(0.0),item.y.max(0.0));
@@ -1648,21 +1649,43 @@ fn composite_native_mode6(api:&RuntimeTraceApi,out:&mut DecodedImage,src:&Decode
         let Some(secondary)=api.graph_images.get(key)else{record_raster_error("Native perspective secondary absent");return true;};
         Some((*mix,secondary))
     }else{None};
-    let mut image=super::perspective_blit::native_replace_capture(src,[r.x as u32,r.y as u32,r.width as u32,r.height as u32],receipt.source_format,receipt.extent,receipt.spans.as_ref(),deformation,source_mix);
     let owner=item.owner_object.expect("qualified perspective owner");
-    for (packed,color) in api.native_sprite_color_filters(owner){
-        super::native_sprite_filters::apply_native_argb_color_filter(&mut image,((packed as u32>>8)&255) as u8,color,(packed as u32>>16) as u16);
+    let filters=api.native_sprite_color_filters(owner);
+    let direct=filters.is_empty();
+    let crop=[(x0-item.x as i32) as u32,(y0-item.y as i32) as u32,(x1-x0) as u32,(y1-y0) as u32];
+    let Some(mut image)=super::perspective_blit::native_projected_capture(src,[r.x as u32,r.y as u32,r.width as u32,r.height as u32],
+        receipt.source_format,crop,direct,receipt.spans.as_ref(),deformation,source_mix) else{
+        record_raster_error("Unqualified native Sprite mode6 clipped coordinates");return true;
+    };
+    for (packed,color) in filters{
+        let kind=((packed as u32>>8)&255) as u8;let strength=(packed as u32>>16) as u16;
+        if receipt.source_format==1{super::native_sprite_filters::apply_native_rgb1_color_filter(&mut image,kind,color,strength);}
+        else{super::native_sprite_filters::apply_native_argb_color_filter(&mut image,kind,color,strength);}
     }
-    let Some(mut clipped)=new_raster((x1-x0) as u32,(y1-y0) as u32)else{return true;};
-    for y in y0..y1{
-        let i=((y-item.y as i32) as usize*image.width as usize+(x0-item.x as i32) as usize)*4;
-        let at=(y-y0) as usize*clipped.width as usize*4;
-        clipped.rgba[at..at+clipped.width as usize*4].copy_from_slice(&image.rgba[i..i+clipped.width as usize*4]);
-    }
-    if !super::bitmap_blend::blit_mode(out,1,&clipped,2,x0,y0,item.blend_mode,i32::from(parameter)){
-        record_raster_error("Unsupported native Sprite mode6 final capture selector");return true;
-    }
-    for y in y0..y1{for x in x0..x1{out.rgba[(y as usize*out.width as usize+x as usize)*4+3]=255;}}
+    let p=i32::from(parameter);
+    for y in y0..y1{for x in x0..x1{
+        let from=((y-y0) as usize*image.width as usize+(x-x0) as usize)*4;
+        let source=&image.rgba[from..from+4];
+        let at=(y as usize*out.width as usize+x as usize)*4;
+        if direct&&receipt.source_format==1&&source[3]==0{continue;}
+        for c in 0..3{
+            let s=i32::from(source[c]);let d=i32::from(out.rgba[at+c]);
+            let value=match (direct,receipt.source_format){
+                (true,1)=>s+(((d-s)*p)>>8),
+                (true,2)=>d+(((s-d)*((i32::from(source[3])*(256-p))>>1))>>15),
+                (false,1)=>if item.blend_mode==0{s}else{s+(((d-s)*(p>>1))>>7)},
+                (false,2)=>{
+                    let k=if item.blend_mode==0||p==0{if source[3]>=254{128}else{i32::from(source[3]>>1)}}
+                        else{(i32::from(source[3]>>1)*(256-p))>>8};
+                    d+(((s-d)*k)>>7)
+                },
+                _=>unreachable!("qualified perspective format"),
+            };
+            out.rgba[at+c]=value.clamp(0,255) as u8;
+        }
+        out.rgba[at+3]=255;
+    }}
+
     true
 }
 
@@ -1673,7 +1696,7 @@ fn composite_native_fixed16_sprite(
     api:&RuntimeTraceApi,out:&mut DecodedImage,src:&DecodedImage,
     item:&RuntimeGraphDrawItem,origin:[i32;2],
 )->bool{
-    let qualified_filters=item.owner_object.filter(|owner|api.native_host_plan_enabled&&matches!(api.graph90_sprite_mode(*owner),Some(2|5)))
+    let qualified_filters=item.owner_object.filter(|owner|api.native_host_plan_enabled&&matches!(api.graph90_sprite_mode(*owner),Some(0|2|5)))
         .map(|owner|api.native_sprite_color_filters(owner)).unwrap_or_default();
     let Some(raster)=api.native_sprite_fixed16_raster(item,true) else{
         if !qualified_filters.is_empty(){record_raster_error("Unqualified native fixed16 color filter capture");return true;}
@@ -1694,7 +1717,7 @@ fn composite_native_fixed16_sprite(
     let Some(mut intermediate)=new_raster((x1-x0) as u32,(y1-y0) as u32) else{return true;};
     let source_format=if item.ignore_source_alpha{1}else{2};
     let Some(axis)=raster.sample([item.x as i32,item.y as i32],[x0,y0,x1-x0,y1-y0],source_format,
-        source_format==2&&matches!(item.blend_mode,0|1|0x20)) else{
+        qualified_filters.is_empty()&&source_format==2&&matches!(item.blend_mode,0|1|0x20)) else{
         record_raster_error("Native fixed16 capture coordinates exceed exact signed range");return true;
     };
     let dual=item.owner_object.and_then(|owner|api.graph_mode5_render_states.get(&owner)
