@@ -398,10 +398,10 @@ fn rasterize_impl(corners:&[Corner;4],height:i32,bgi16562:bool)->Result<Option<S
 /// were measured with RCPPS on AMD EPYC 9V45. The estimate is constant
 /// over each top-12-mantissa-bit bucket. This is numeric calibration,
 /// not engine-binary data. Other CPU profiles remain unqualified.
-const AMD_RCP_Q12: &[u8;8192] = include_bytes!("perspective_rcp_amd_q12.bin");
+const AMD_RCP_Q12: &[u16;4096] = &include!("perspective_rcp_amd_q12.rs");
 pub(crate) const NATIVE_RCP_TEXTURE: &str = "runtime:perspective-rcp-amd-q12";
 fn reciprocal_word(i:usize)->u32{
-    0x3f00_0000|(u32::from(u16::from_le_bytes([AMD_RCP_Q12[2*i],AMD_RCP_Q12[2*i+1]]))<<11)
+    0x3f00_0000|(u32::from(AMD_RCP_Q12[i])<<11)
 }
 pub(crate) fn native_reciprocal_texture()->DecodedImage{
     DecodedImage{width:4096,height:1,rgba:(0..4096).flat_map(|i|reciprocal_word(i).to_le_bytes()).collect()}
