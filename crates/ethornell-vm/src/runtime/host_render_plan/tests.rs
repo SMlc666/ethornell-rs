@@ -753,11 +753,15 @@ fn authored_masked_rgbx_native_display_matrix() {
 #[test]
 fn authored_window_rgbx_reference_matrix(){
     use serde_json::json;
-    let output=std::env::var_os("ETHORNELL_WINDOW_REFERENCE_DIR").map(std::path::PathBuf::from);
+    let current_output=std::env::var_os("ETHORNELL_WINDOW_CURRENT_REFERENCE_DIR");
+    let older_output=std::env::var_os("ETHORNELL_WINDOW_REFERENCE_DIR");
+    assert!(current_output.is_none()||older_output.is_none(),"Window profile reference outputs must be independent");
+    let current=current_output.is_some();
+    let output=current_output.or(older_output).map(std::path::PathBuf::from);
     if let Some(dir)=&output{std::fs::create_dir_all(dir).unwrap();}
     let mut cases=Vec::new();
     for mode in [0,1,2,3,4,5,6,7,8,9,0x20,0x21,0x22,0x23,0x24,0x25,0x26,0x27,0x40,0x41,0x80,0xc0,0xc1,0xf0,0xff] {
-        for (own,global,x,y) in [(0,0,8,12),(27,64,-3,20),(256,0,781,590)]{
+        for (own,global,x,y) in [(0,0,8,12),(27,64,if current{-1}else{-3},20),(256,0,if current{797}else{781},if current{598}else{590})]{
             cases.push((mode,own,global,x,y,true,false,0,256));
         }
     }
@@ -772,7 +776,17 @@ fn authored_window_rgbx_reference_matrix(){
     let mut changed=0;
     for (i,(mode,own,global,x,y,enabled,opaque,mask,multiplier)) in cases.into_iter().enumerate(){
         let mut expected=DecodedImage{width:800,height:600,rgba:[30,180,90,255].repeat(800*600)};
-        let source=DecodedImage{width:40,height:22,rgba:[190,80,24,if opaque{255}else{200}].repeat(40*22)};
+        let source=if current{
+            // Actual literal 33x21 own buffer retains the smaller5x3
+            // source and zero pads; below32x20 are native tile units.
+            let mut rgba=vec![0u8;33*21*4];
+            for y in 0..3usize{for x in 0..5usize{
+                let j=(y*5+x) as u8;let at=(y*33+x)*4;
+                rgba[at..at+4].copy_from_slice(&if opaque{[190,80,24,255]}else{
+                    [17*j+1,200-7*j,3+11*j,[254,127,255,1,0][j as usize%5]]});
+            }}
+            DecodedImage{width:33,height:21,rgba}
+        }else{DecodedImage{width:40,height:22,rgba:[190,80,24,if opaque{255}else{200}].repeat(40*22)}};
         let native_own=match mode {
             1|0x20..=0x24=>256-((multiplier*(256-own)*(256-mask))>>16),
             2|3|4|0xc0|0xc1=>(own*multiplier*(256-mask))>>16,
@@ -782,7 +796,9 @@ fn authored_window_rgbx_reference_matrix(){
         let before=expected.rgba.clone();
         let visible=enabled&&mask<256&&multiplier!=0;
         if visible{
-            if mode==0xc1{
+            if current{
+                assert!(super::super::bitmap_blend::blit_bgi16562_argb_rgbx(&mut expected,&source,x,y,mode,parameter));
+            }else if mode==0xc1{
                 original_display_white_rgbx(&mut expected,&source,2,x,y,parameter);
             }else{
                 assert!(super::super::bitmap_blend::blit_mode(&mut expected,1,&source,2,x,y,mode,parameter));
@@ -799,7 +815,8 @@ fn authored_window_rgbx_reference_matrix(){
     assert!(changed>40);
     if let Some(dir)=output{
         std::fs::write(dir.join("manifest.json"),serde_json::to_vec_pretty(&json!({
-            "schema":"ethornell.native-window-oracle.v1","reference_backend":"native_bitmap_blend","width":800,"height":600,
+            "schema":if current{"ethornell.native-window-current-oracle.v1"}else{"ethornell.native-window-oracle.v1"},
+            "reference_backend":if current{"native_bgi16562_bitmap_blend"}else{"native_bitmap_blend"},"width":800,"height":600,
             "cases":records,
         })).unwrap()).unwrap();
     }
