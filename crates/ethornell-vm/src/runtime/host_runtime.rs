@@ -135,6 +135,9 @@ pub(super) struct HostServices {
     retries: BTreeMap<u64, (String, String)>,
     messages: BTreeMap<u64, HostMessagePrompt>,
     fatal: Option<String>,
+    pub(super) render_failure:Option<String>,
+    pub(super) bitmap_work: Option<Box<dyn host_render_plan::HostBitmapWorkExecutor>>,
+    pub(super) bitmap_work_serial: u64,
     pub(super) input_trace: bool,
     input_trace_count: u32,
 }
@@ -145,6 +148,7 @@ impl HostServices {
         self.dialogs.clear();
         self.retries.clear();
         self.messages.clear();
+        self.render_failure=None;
     }
 
     pub(super) fn has_fatal_error(&self) -> bool {
@@ -586,6 +590,24 @@ impl HostRuntime {
         self.frame = None;
         self.runtime.api.native_host_plan_enabled = true;
         self.plan_presenter = Some(host_render_plan::PacketPresenter::new(texture_sink));
+        Ok(())
+    }
+
+    /// Independent negotiated synchronous bitmap operation, not modal UI.
+    pub fn enable_bitmap_work(
+        &mut self,
+        executor: Box<dyn host_render_plan::HostBitmapWorkExecutor>,
+    ) -> Result<()> {
+        if self.plan_presenter.is_none()
+            || self.engine_frames != 0
+            || self.closed
+            || self.runtime.api.host.bitmap_work.is_some()
+        {
+            return Err(EthornellError::Other(
+                "bitmap work requires a fresh native render-plan owner".into(),
+            ));
+        }
+        self.runtime.api.host.bitmap_work = Some(executor);
         Ok(())
     }
 
@@ -1166,6 +1188,9 @@ impl HostRuntime {
             .vm
             .check_resource_budget(self.vm_budget)
             .map_err(|e| EthornellError::Other(e.to_string()))?;
+        if let Some(detail)=self.runtime.api.host.render_failure.take(){
+            return Err(EthornellError::UnsupportedFormat(detail));
+        }
         // A BP bitmap mutation can occur after the timeline phase of
         // this same interpreter step. Refresh Mode6's actual source
         // generations/revisions before taking a scene stamp or frame.

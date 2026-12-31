@@ -77,7 +77,7 @@ mod host_installer;
 mod wave_master_installer;
 pub mod host_runtime;
 mod host_render_plan;
-pub use host_render_plan::{HostPlanCommand, HostPlanTexture, HostRenderPlan, HostTexturePixels, HostTextureSink};
+pub use host_render_plan::{HostBitmapWork, HostBitmapWorkExecutor, HostPlanCommand, HostPlanTexture, HostRenderPlan, HostTexturePixels, HostTextureSink};
 pub use host_runtime::{HostConfig, HostEvent, HostFrame, HostFrameLease, HostMessageKind, HostMessagePrompt, HostRuntime};
 mod input_state;
 pub mod launcher_settings;
@@ -2777,6 +2777,18 @@ impl RuntimeTraceApi {
         self.refresh_native_filters();
         self.refresh_native_selected_backgrounds();
         let captured = snapshot::compose_runtime_frame_through_priority(self, true, priority);
+        self.install_native_work_bitmap(bitmap, priority, (width, height), captured);
+        true
+    }
+
+    fn install_native_work_bitmap(
+        &mut self,
+        bitmap: i32,
+        priority: Option<i32>,
+        size: (u32, u32),
+        captured: DecodedImage,
+    ) {
+        let (width, height) = size;
         self.clear_bitmap_text(bitmap);
         self.release_native_effect_bitmap(bitmap);
         self.graph_resources.remove(&bitmap);
@@ -2803,7 +2815,6 @@ impl RuntimeTraceApi {
         if let Some(surface) = self.graph_surfaces.get_mut(&bitmap) {
             surface.resource_id = Some(bitmap);
         }
-        true
     }
 
     fn graph_image_revision(&self, key: &str) -> u64 {
@@ -28928,6 +28939,9 @@ impl crate::SysApi for RuntimeTraceApi {
     fn host_requests_enabled(&self) -> bool {
         self.host.enabled
     }
+    fn record_host_render_unsupported(&mut self,detail:&str){
+        if self.host.render_failure.is_none(){self.host.render_failure=Some(detail.to_string());}
+    }
     fn input_gate_diagnostics_enabled(&self) -> bool {
         self.host.enabled && self.host.input_trace
     }
@@ -33447,6 +33461,15 @@ impl crate::GraphApi for RuntimeTraceApi {
                 let bitmap = pop_int_value(stack).unwrap_or_default();
                 // sub_4794C0: sub_497B60 rejects handles >= 0x4000.
                 target_checks::bitmap(bitmap)?;
+                // The exact current 1.656.2 native 90:04 locks/copies
+                // the retained main backbuffer, not a new graph traversal.
+                // The actual accepted image is authoritative for every
+                // strict current scene, independent of its object families.
+                // Never substitute a fresh CPU composition, even BackN.
+                if self.native_host_plan_enabled&&self.native_renderer_bgi_16562{
+                    self.execute_current_work_bitmap(bitmap,None)?;
+                    return Ok(crate::Value::None);
+                }
                 let created = self.create_native_work_bitmap(bitmap, None);
                 let dimensions = self.bitmap_dimensions.get(&bitmap).copied();
                 tracing::debug!(
@@ -33466,6 +33489,16 @@ impl crate::GraphApi for RuntimeTraceApi {
                 // sub_4794F0: sub_497BB0 then sub_497B60.
                 target_checks::priority(priority)?;
                 target_checks::bitmap(bitmap)?;
+                // Current native 90:05 creates a new work bitmap and
+                // traverses the actual priority chain. Its callbacks
+                // use the same native current GPU draw callbacks as main.
+                // New storage is not a proven blank image: every current
+                // strict request needs an exact full first overwrite.
+                // An unqualified owner refuses before slot mutation.
+                if self.native_host_plan_enabled&&self.native_renderer_bgi_16562{
+                    self.execute_current_work_bitmap(bitmap,Some(priority))?;
+                    return Ok(crate::Value::None);
+                }
                 let created = self.create_native_work_bitmap(bitmap, Some(priority));
                 tracing::debug!(bitmap, priority, created, "GraphCreatePrioritizedBitmap");
             }

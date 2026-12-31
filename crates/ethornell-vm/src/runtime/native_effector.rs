@@ -480,10 +480,14 @@ impl RuntimeTraceApi {
         }
     }
 
+    // The newer portable Graph91:05 capture keeps its independent
+    // existing feedback guard; actual current Graph90 is a different route.
     pub(super) fn native_feedback_capture_includes(&self,priority:i32)->bool{
         self.native_host_plan_enabled&&self.native_renderer_bgi_16562&&self.graph_output_draw_items().iter().any(|item|
-            item.z<=priority&&item.owner_object.is_some_and(|owner|self.graph91_effectors.get(&owner).is_some_and(|state|state.mode==4)))
+            item.owner_object.is_some_and(|owner|self.graph91_effectors.get(&owner).is_some_and(|state|state.mode==4)
+                &&(item.z<=priority||self.graph90_native_sort_key(owner).is_some_and(|key|(key>>16) as i32<=priority))))
     }
+
 
     pub(super) fn native_effector_current_prefix_stamp(&self,item:&RuntimeGraphDrawItem)->Option<CurrentPrefixEffectStamp>{
         if !self.native_host_plan_enabled||!self.native_renderer_bgi_16562{return None;}
@@ -1358,6 +1362,19 @@ mod tests {
         assert_eq!(api.graph_bitmap_image(30).unwrap(),before);
         assert_eq!(api.native_feedback_owners(),[(owner,epoch)]);
         assert!(call(&mut api,0x91,0x05,&[30,0,0,99]).is_ok(),"excluded owner does not make ordinary capture impossible");
+        // Current 1.656.2 actual opcode is Graph90:05. The direct
+        // portable Graph91:05 test above covers a newer caller contract.
+        let before=api.graph_bitmap_image(30).unwrap();
+        let error=call(&mut api,0x90,0x05,&[30,100]).unwrap_err();
+        assert!(format!("{error:?}").contains("current prioritized work bitmap requires resident prefix synchronization"));
+        assert_eq!(api.graph_bitmap_image(30).unwrap(),before);
+        // The actual current 90:05 allocates an uninitialized destination.
+        // Excluding every root cannot fabricate a black captured bitmap.
+        assert!(call(&mut api,0x90,0x05,&[31,99]).is_err());
+        assert!(api.graph_bitmap_image(31).is_none());
+        let error=call(&mut api,0x90,0x04,&[30]).unwrap_err();
+        assert!(format!("{error:?}").contains("current work bitmap requires accepted resident image"));
+        assert_eq!(api.graph_bitmap_image(30).unwrap(),before);
         call(&mut api,0x91,0x64,&[owner,0]).unwrap();
         assert_eq!(api.native_feedback_owners(),[(owner,epoch)],"hidden owner still owns feedback history");
         api.resize_native_current_feedback_owners();assert_eq!(api.native_feedback_owners(),[(owner,epoch)]);

@@ -169,16 +169,35 @@ fn prepare_scene_frame(
     textures: &mut BTreeMap<String, CachedGraphTexture>,
     frame_counter: u64,
 ) -> Result<Vec<RenderCommand>> {
-    // Validate source budgets before changing caches or submitting any work.
-    // Renderer owns backend/device-specific texture-size checks.
-    check_frame_budget(
-        api.graph_layers.len().saturating_add(api.text_nodes.len()),
-        0,
-        0,
-    )?;
+    // Validate source budgets before mutating source caches.
+    check_frame_budget(api.graph_layers.len().saturating_add(api.text_nodes.len()),0,0)?;
     api.refresh_native_transition_sources();
     api.materialize_active_draw_images();
-    let mut items = api.graph_output_draw_items();
+    let items=api.graph_output_draw_items();
+    prepare_scene_items(renderer,api,textures,frame_counter,items,true)
+}
+
+/// Exact priority-qualified Graph90 work path. The caller has already
+/// resolved the actual root draw order and materialized current sources.
+/// Reuse the same source preparation and command compiler as ordinary draw.
+pub(super) fn prepare_priority_work_scene(
+    renderer:&mut impl FrameTextureSink,
+    api:&mut RuntimeTraceApi,
+    textures:&mut BTreeMap<String,CachedGraphTexture>,
+    items:Vec<graph::RuntimeGraphDrawItem>,
+)->Result<Vec<RenderCommand>>{
+    check_frame_budget(items.len(),0,0)?;
+    prepare_scene_items(renderer,api,textures,1,items,false)
+}
+
+fn prepare_scene_items(
+    renderer:&mut impl FrameTextureSink,
+    api:&mut RuntimeTraceApi,
+    textures:&mut BTreeMap<String,CachedGraphTexture>,
+    frame_counter:u64,
+    mut items:Vec<graph::RuntimeGraphDrawItem>,
+    ordinary:bool,
+)->Result<Vec<RenderCommand>>{
     if api.native_host_plan_enabled {
         let current_effect=api.native_renderer_bgi_16562&&items.iter().any(|item|
             item.owner_object.is_some_and(|owner|api.native_effector_rasters.contains_key(&owner)));
@@ -250,7 +269,7 @@ fn prepare_scene_frame(
             &&(!item.owner_object.is_some_and(|owner|api.display_tree.kind(owner)==Some(NativeDisplayKind::BackS))
                 ||item.x+item.width>0.0&&item.y+item.height>0.0&&item.x<api.screen_width as f32&&item.y<api.screen_height as f32));
     }
-    items.extend(api.native_control_draw_items());
+    if ordinary {items.extend(api.native_control_draw_items());}
     for item in &items {
         if api.native_effector_main_gradient(item).is_some_and(|(r,_)|r>0)||api.native_effector_main_affine(item).is_some()||api.native_effector_main_feedback(item).is_some(){continue;}
         if let Some(displacement)=api.native_effector_main_displacement(item){
@@ -295,7 +314,7 @@ fn prepare_scene_frame(
     // registry and let normal unused-texture eviction retire them on release.
     let mut planes = BTreeMap::new();
     let mut masked_nodes = BTreeSet::new();
-    for &window in api.graph_surfaces.keys() {
+    for &window in api.graph_surfaces.keys().filter(|_|ordinary) {
         if let Some(plane) = snapshot::mask_window_text(api, window, false, None) {
             command_count = command_count.saturating_add(1);
             masked_nodes.extend(plane.nodes);
@@ -1103,7 +1122,7 @@ fn compose_commands(
     Ok(commands)
 }
 
-fn texture_command(
+pub(super) fn texture_command(
     item: &crate::runtime::graph::RuntimeGraphDrawItem,
     texture: &TextureHandle,
     z: i32,

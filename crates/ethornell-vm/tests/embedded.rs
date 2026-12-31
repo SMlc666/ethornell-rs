@@ -906,6 +906,114 @@ api-set = "amachoco"
             (Some(2),Some((2,128))),(None,None),(Some(3),Some((3,256)))]);
     }
 
+    #[test]
+    fn ordinary_current_feedback_rejects_unsynchronized_native_work_bitmap(){
+        for opcode in [0x04,0x05]{
+            let owner=0x91000000u32 as i32;
+            let tail=if opcode==0x04{
+                // Release after the previously accepted complete view but
+                // before next ordinary refresh: the work bitmap is *that*
+                // retained backbuffer, not the presently mutated tree.
+                vec![(0x91,0x61,vec![owner]),(0x90,0x04,vec![30])]
+            }else{vec![(0x90,0x05,vec![30,100])]};
+            let bp=prefix_effector_program_tail(true,&[(0x69,vec![128])],&tail);
+            let mut game=versioned_session(&bp,Some((656,2,Some(72))));
+            game.enable_render_plan(Box::new(Sink(Rc::new(RefCell::new(Trace::default()))))).unwrap();
+            let mut rendered=false;let mut rejected=false;
+            for i in 0..12{
+                match game.step(i*16_000_000){
+                    Ok(())=>{
+                        if let Some(plan)=game.take_render_plan(){
+                            rendered|=plan.commands().iter().any(|entry|matches!(entry.draw,ethornell_vm::render::RenderCommand::NativeRgbxPrefixFeedback{..}));
+                        }
+                    }
+                    Err(error)=>{
+                        let text=error.to_string();
+                        assert!(text.contains(if opcode==0x04{"current work bitmap requires accepted resident image"}else{"current prioritized work bitmap requires resident prefix synchronization"}),"{text}");
+                        rejected=true;break;
+                    }
+                }
+            }
+            assert!(rendered&&rejected,"current native work bitmap must not silently sample stale CPU feedback");
+        }
+    }
+
+    // This is a VM contract test, not a GPU acceptance claim. A generated
+    // reference provider proves same-opcode result ownership and refuses
+    // unqualified aliases before any host call; actual GPU runs separately.
+    #[test]
+    fn ordinary_current_work_bitmap_synchronous_source_plan_and_next_opcode(){
+        use ethornell_vm::{HostBitmapWork,HostBitmapWorkExecutor};
+        use ethornell_vm::render::RenderCommand;
+        struct ReferenceWork {
+            trace:Rc<RefCell<Trace>>,
+            receipts:Rc<RefCell<Vec<DecodedImage>>>,
+        }
+        impl HostBitmapWorkExecutor for ReferenceWork{
+            fn execute(&mut self,mut request:HostBitmapWork<'_>)->Result<DecodedImage>{
+                assert!(!request.retained);
+                assert_eq!(request.feedback_owners,[(0x91000000u32 as i32,1)]);
+                let mut sink=Sink(self.trace.clone());
+                let (plan,ids)=request.build_plan(&mut sink)?;
+                assert_eq!(plan.commands().len(),3);assert_eq!(plan.textures().len(),1);
+                assert!(matches!(plan.commands()[2].draw,RenderCommand::NativeRgbxPrefixFeedback{owner,epoch:1,alpha:128,z:102} if owner==0x91000000u32 as i32));
+                let mut image=self.trace.borrow().textures[&plan.textures()[0].id].1.as_ref().clone();
+                for id in ids {sink.remove_texture(id);}
+                // One preceding ordinary draw used a blank private bitmap;
+                // the explicit 90:05 draws once again into the new bitmap.
+                for pixel in image.rgba.chunks_exact_mut(4){
+                    for c in 0..3{
+                        let first=i32::from(pixel[c])>>1;
+                        pixel[c]=(first+((i32::from(pixel[c])-first)>>1)) as u8;
+                    }
+                    pixel[3]=255;
+                }
+                self.receipts.borrow_mut().push(image.clone());
+                Ok(image)
+            }
+        }
+        let program=|alias:bool|{
+            let mut bp=Vec::new();let mut call=|g:u8,op:u8,args:&[i32]|{
+                for &v in args{if let Ok(v)=i8::try_from(v){bp.extend([0,v as u8]);}
+                    else if let Ok(v)=i16::try_from(v){bp.push(1);bp.extend(v.to_le_bytes());}
+                    else{bp.push(2);bp.extend(v.to_le_bytes());}}
+                bp.extend([g,op]);
+            };
+            call(0x80,0x60,&[2,0,0]);
+            call(0x90,0x11,&[10,800,600,1]);call(0x90,0x13,&[10,0x00284464]);
+            call(0x90,0x40,&[10]);call(0x90,0x4c,&[1,1]);
+            call(0x91,0x60,&[]);call(0x91,0x69,&[0x91000000u32 as i32,128,100]);
+            call(0x80,0x5f,&[]);
+            call(0x90,0x05,&[if alias{10}else{30},100]);
+            call(0x91,0x61,&[0x91000000u32 as i32]);
+            call(0x90,0x40,&[30]);call(0x90,0x4c,&[1,1]);
+            call(0x80,0x5f,&[]);bp.push(0x17);bp
+        };
+        for alias in [false,true]{
+            let mut game=versioned_session(&program(alias),Some((656,2,Some(72))));
+            let trace=Rc::new(RefCell::new(Trace::default()));let receipts=Rc::new(RefCell::new(Vec::new()));
+            game.enable_render_plan(Box::new(Sink(trace.clone()))).unwrap();
+            game.enable_bitmap_work(Box::new(ReferenceWork{trace:trace.clone(),receipts:receipts.clone()})).unwrap();
+            let mut rejected=false;let mut captured_visible=false;
+            for i in 0..12{
+                match game.step(i*16_000_000){
+                    Ok(())=>if let Some(plan)=game.take_render_plan(){
+                        if let Some(expected)=receipts.borrow().first(){
+                            for texture in plan.textures(){if trace.borrow().textures[&texture.id].1.as_ref()==expected{captured_visible=true;}}
+                        }
+                    },
+                    Err(error)=>{
+                        assert!(alias,"{error}");assert!(error.to_string().contains("prioritized work bitmap requires resident prefix"));
+                        rejected=true;break;
+                    }
+                }
+                if captured_visible{break;}
+            }
+            if alias{assert!(rejected&&receipts.borrow().is_empty());}
+            else{assert!(captured_visible&&receipts.borrow().len()==1);}
+        }
+    }
+
     fn authored_rain_program(mask:Option<(i32,i32,i32)>,mutate:bool) -> Vec<u8> {
         let mut bp=vec![];
         let mut call=|group:u8,id:u8,args:&[i32]|{

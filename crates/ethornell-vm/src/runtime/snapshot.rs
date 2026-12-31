@@ -695,7 +695,7 @@ pub(super) fn capture_runtime_region(
     // the resident GPU history, refuse before clearing or changing the
     // caller's bitmap or the feedback state.
     if api.native_feedback_capture_includes(priority){
-        return Err(crate::VmError::Runtime("native current feedback capture requires resident history synchronization".into()));
+        return Err(crate::VmError::HostRenderUnsupported("native current feedback capture requires resident history synchronization".into()));
     }
     let missing = || crate::VmError::Runtime("native scene capture destination disappeared".into());
     // Keep errors available to the frontend even when the VM stops here.
