@@ -242,7 +242,7 @@ pub enum NativeRgbxRawProfile{ Bgi16562ArgbToRgbx }
 #[derive(Debug,Clone,Copy,PartialEq)]
 pub enum NativeRgbxMaskKind{
     Backf{coefficient_texture:TextureId},
-    Sprite{source_format:u8,threshold:u16,shift:u8,direct:bool},
+    Sprite{source_format:u8,threshold:u16,shift:u8,direct:bool,color_filters:Option<NativeColorFilters>},
     /// Binary source selection (not a graded Sprite mask). For non-direct
     /// selectors the virtual ARGB temporary precedes the native raw router.
     BinaryArgbGate{direct:bool},

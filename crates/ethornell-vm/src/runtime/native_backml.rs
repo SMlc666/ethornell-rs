@@ -116,6 +116,22 @@ fn bgi16562_effective(mode:i32,p:i32)->(i32,i32){
 /// 1.656.2 final bitmap router. The ordinary renderer implements the same
 /// integer operations directly against the resident target. No raw fourth
 /// byte equivalence is claimed for format1 copy and channel extraction.
+/// Current ordinary same-format RGBX bitmap final callback. Used by
+/// source-qualified same-format native temporaries, not mismatched
+/// BackML format2 semantics or direct perspective sampling.
+pub(super) fn bgi16562_same_format_rgbx_pixel(mut d:[u8;4],s:[u8;4],mode:i32,p:u16)->[u8;4]{
+    if mode==0||matches!(mode,1|0x20)&&p==0{
+        d[..3].copy_from_slice(&s[..3]);d[3]=255;return d;
+    }
+    if matches!(mode,1|0x20){
+        if p<256{
+            for c in 0..3{let a=i32::from(s[c]);let b=i32::from(d[c]);d[c]=(a+(((b-a)*i32::from(p>>1))>>7)) as u8;}
+        }
+        d[3]=255;return d;
+    }
+    bgi16562_rgbx_pixel(d,s,1,mode,p,None)
+}
+
 pub(super) fn bgi16562_rgbx_pixel(mut d:[u8;4],s:[u8;4],format:u8,mode:i32,parameter:u16,peer_alpha:Option<u8>)->[u8;4]{
     let (mode,p)=bgi16562_effective(mode,i32::from(parameter));
     let mode=if mode==5{0xc0}else{mode};

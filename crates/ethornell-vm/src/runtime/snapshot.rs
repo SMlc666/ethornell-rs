@@ -1605,7 +1605,10 @@ fn composite_native_sprite_vector(api:&RuntimeTraceApi,out:&mut DecodedImage,src
     }}
     let sf=if item.ignore_source_alpha{1}else{2};
     let raw=if background.is_some(){0x80}else{1};
-    if !super::bitmap_blend::blit_mode(out,1,&intermediate,sf,x0,y0,raw,i32::from(p)){
+    let ok=if background.is_none()&&sf==2&&api.native_renderer_bgi_16562{
+        super::bitmap_blend::blit_bgi16562_argb_rgbx(out,&intermediate,x0,y0,raw,i32::from(p))
+    }else{super::bitmap_blend::blit_mode(out,1,&intermediate,sf,x0,y0,raw,i32::from(p))};
+    if !ok{
         record_raster_error("Unsupported native Sprite vector capture");return true;
     }
     for y in y0..y1{for x in x0..x1{out.rgba[(y as usize*out.width as usize+x as usize)*4+3]=255;}}
@@ -1616,6 +1619,10 @@ fn composite_native_sprite_vector(api:&RuntimeTraceApi,out:&mut DecodedImage,src
 fn composite_native_sprite_mask(api:&RuntimeTraceApi,out:&mut DecodedImage,src:&DecodedImage,item:&RuntimeGraphDrawItem,origin:[i32;2])->bool{
     let Some(mask)=api.native_sprite_mask_draw(item) else{
         if !api.native_host_plan_enabled||!item.owner_object.is_some_and(|owner|api.graph90_sprite_mode(owner)==Some(3)){return false;}
+        if api.native_sprite_fixed16_sample(item,true).is_some(){return false;}
+        if item.owner_object.is_some_and(|owner|!api.native_sprite_color_filters(owner).is_empty()){
+            record_raster_error("Unqualified native Sprite mask endpoint filter");return true;
+        }
         let Some(p)=api.native_rgbx_parameter_draw(item) else{record_raster_error("Unqualified native Sprite mask snapshot");return true;};
         let item=translated_item(item.clone(),origin);
         let (mut x0,mut y0)=(item.x.max(0.0),item.y.max(0.0));
@@ -1631,7 +1638,8 @@ fn composite_native_sprite_mask(api:&RuntimeTraceApi,out:&mut DecodedImage,src:&
         }
         let source=DecodedImage{width:w,height:h,rgba:pixels};
         let format=if item.ignore_source_alpha{1}else{2};
-        let ok=if item.blend_mode==0xc1{super::bitmap_blend::blit_display_white(out,1,&source,format,x0,y0,i32::from(p))}
+        let ok=if format==2&&api.native_renderer_bgi_16562{super::bitmap_blend::blit_bgi16562_argb_rgbx(out,&source,x0,y0,item.blend_mode,i32::from(p))}
+        else if item.blend_mode==0xc1{super::bitmap_blend::blit_display_white(out,1,&source,format,x0,y0,i32::from(p))}
         else{super::bitmap_blend::blit_mode(out,1,&source,format,x0,y0,item.blend_mode,i32::from(p))};
         if !ok{record_raster_error("Unsupported native plain Sprite mask endpoint snapshot");return true;}
         for y in y0..y1{for x in x0..x1{out.rgba[(y as usize*out.width as usize+x as usize)*4+3]=255;}}
@@ -1672,8 +1680,12 @@ fn composite_native_sprite_mask(api:&RuntimeTraceApi,out:&mut DecodedImage,src:&
             out.rgba[at+3]=255;
         }
     }}
-    if let Some(intermediate)=intermediate{
-        let ok=if item.blend_mode==0xc1{super::bitmap_blend::blit_display_white(out,1,&intermediate,2,x0,y0,i32::from(mask.parameter))}
+    if let Some(mut intermediate)=intermediate{
+        for (packed,color) in api.native_sprite_color_filters(mask.owner){
+            super::native_sprite_filters::apply_native_argb_color_filter(&mut intermediate,((packed as u32>>8)&255) as u8,color,(packed as u32>>16) as u16);
+        }
+        let ok=if mask.current_raw{super::bitmap_blend::blit_bgi16562_argb_rgbx(out,&intermediate,x0,y0,item.blend_mode,i32::from(mask.parameter))}
+        else if item.blend_mode==0xc1{super::bitmap_blend::blit_display_white(out,1,&intermediate,2,x0,y0,i32::from(mask.parameter))}
         else{super::bitmap_blend::blit_mode(out,1,&intermediate,2,x0,y0,item.blend_mode,i32::from(mask.parameter))};
         if !ok{record_raster_error("Unsupported native Sprite intermediate mask snapshot");return true;}
         for y in y0..y1{for x in x0..x1{out.rgba[(y as usize*out.width as usize+x as usize)*4+3]=255;}}
@@ -1709,7 +1721,7 @@ fn composite_native_mode6(api:&RuntimeTraceApi,out:&mut DecodedImage,src:&Decode
     }else{None};
     let owner=item.owner_object.expect("qualified perspective owner");
     let filters=api.native_sprite_color_filters(owner);
-    let direct=filters.is_empty();
+    let direct=super::native_sprite_perspective::native_mode6_direct(item.blend_mode,filters.is_empty());
     let crop=[(x0-item.x as i32) as u32,(y0-item.y as i32) as u32,(x1-x0) as u32,(y1-y0) as u32];
     let Some(mut image)=super::perspective_blit::native_projected_capture(src,[r.x as u32,r.y as u32,r.width as u32,r.height as u32],
         receipt.source_format,crop,direct,receipt.spans.as_ref(),deformation,source_mix) else{
@@ -1721,24 +1733,39 @@ fn composite_native_mode6(api:&RuntimeTraceApi,out:&mut DecodedImage,src:&Decode
         else{super::native_sprite_filters::apply_native_argb_color_filter(&mut image,kind,color,strength);}
     }
     let p=i32::from(parameter);
+    if !direct{
+        if receipt.source_format==2{
+            if !super::bitmap_blend::blit_bgi16562_argb_rgbx(out,&image,x0,y0,item.blend_mode,p){
+                record_raster_error("Unqualified current native perspective ARGB temporary");
+                return true;
+            }
+        }else{
+            // Ordinary current same-format RGBX bitmap callback, shared
+            // with the equal-format BackML temporary. Other BackML
+            // mismatched-format semantics must not enter this branch.
+            for y in y0..y1{for x in x0..x1{
+                let from=((y-y0) as usize*image.width as usize+(x-x0) as usize)*4;
+                let source:[u8;4]=image.rgba[from..from+4].try_into().unwrap();
+                let at=(y as usize*out.width as usize+x as usize)*4;
+                let destination:[u8;4]=out.rgba[at..at+4].try_into().unwrap();
+                let result=super::native_backml::bgi16562_same_format_rgbx_pixel(destination,source,item.blend_mode,parameter);
+                out.rgba[at..at+4].copy_from_slice(&result);
+            }}
+        }
+        for y in y0..y1{for x in x0..x1{
+            out.rgba[(y as usize*out.width as usize+x as usize)*4+3]=255;
+        }}
+        return true;
+    }
     for y in y0..y1{for x in x0..x1{
         let from=((y-y0) as usize*image.width as usize+(x-x0) as usize)*4;
         let source=&image.rgba[from..from+4];
         let at=(y as usize*out.width as usize+x as usize)*4;
-        if direct&&receipt.source_format==1&&source[3]==0{continue;}
+        if receipt.source_format==1&&source[3]==0{continue;}
         for c in 0..3{
             let s=i32::from(source[c]);let d=i32::from(out.rgba[at+c]);
-            let value=match (direct,receipt.source_format){
-                (true,1)=>s+(((d-s)*p)>>8),
-                (true,2)=>d+(((s-d)*((i32::from(source[3])*(256-p))>>1))>>15),
-                (false,1)=>if item.blend_mode==0{s}else{s+(((d-s)*(p>>1))>>7)},
-                (false,2)=>{
-                    let k=if item.blend_mode==0||p==0{if source[3]>=254{128}else{i32::from(source[3]>>1)}}
-                        else{(i32::from(source[3]>>1)*(256-p))>>8};
-                    d+(((s-d)*k)>>7)
-                },
-                _=>unreachable!("qualified perspective format"),
-            };
+            let value=if receipt.source_format==1{s+(((d-s)*p)>>8)}
+                else{d+(((s-d)*((i32::from(source[3])*(256-p))>>1))>>15)};
             out.rgba[at+c]=value.clamp(0,255) as u8;
         }
         out.rgba[at+3]=255;
@@ -1754,7 +1781,7 @@ fn composite_native_fixed16_sprite(
     api:&RuntimeTraceApi,out:&mut DecodedImage,src:&DecodedImage,
     item:&RuntimeGraphDrawItem,origin:[i32;2],
 )->bool{
-    let qualified_filters=item.owner_object.filter(|owner|api.native_host_plan_enabled&&matches!(api.graph90_sprite_mode(*owner),Some(0|2|5)))
+    let qualified_filters=item.owner_object.filter(|owner|api.native_host_plan_enabled&&matches!(api.graph90_sprite_mode(*owner),Some(0|2|3|5)))
         .map(|owner|api.native_sprite_color_filters(owner)).unwrap_or_default();
     let Some(raster)=api.native_sprite_fixed16_raster(item,true) else{
         if !qualified_filters.is_empty(){record_raster_error("Unqualified native fixed16 color filter capture");return true;}

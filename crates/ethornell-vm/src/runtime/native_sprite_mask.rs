@@ -13,9 +13,9 @@ pub(crate) struct SpriteMask {
     last: Option<(u64, u32)>,
 }
 
-#[derive(Debug,Clone,Copy)]
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub(super) struct NativeSpriteMaskDraw{
-    pub owner:i32,pub source_format:u8,pub threshold:u16,pub shift:u8,pub parameter:u16,pub direct:bool,
+    pub owner:i32,pub source_format:u8,pub threshold:u16,pub shift:u8,pub parameter:u16,pub direct:bool,pub current_raw:bool,
 }
 
 impl RuntimeTraceApi {
@@ -114,7 +114,9 @@ impl RuntimeTraceApi {
         if layer.target_surface.is_some()||layer.opacity!=1.0||layer.scale_x!=1.0||layer.scale_y!=1.0
             ||!self.graph_object_is_drawable(owner){return None;}
         let properties=self.graph_object_properties.get(&owner)?;
-        if properties.aux_resource.is_some()||properties.properties.keys().any(|key|(0x1100..0x1110).contains(key)){return None;}
+        let filters=self.native_sprite_color_filters(owner);
+        if properties.aux_resource.is_some()||(!filters.is_empty()
+            &&(!self.native_renderer_bgi_16562||!super::native_sprite_filters::NativeColorFilterPacket::valid(&filters))){return None;}
         let (source,region)=self.resource_image_region(state.primary)?;
         let source_format=*self.bitmap_formats.get(&state.primary)?;
         let parameter=self.native_rgbx_parameter(item)?;
@@ -122,10 +124,10 @@ impl RuntimeTraceApi {
             ||source!=item.key||region.x!=item.src_x||region.y!=item.src_y
             ||region.width!=item.src_width||region.height!=item.src_height
             ||region.width!=state.width as f32||region.height!=state.height as f32{return None;}
-        let direct=matches!(item.blend_mode,0|1|0x20);
+        let direct=matches!(item.blend_mode,0|1|0x20)&&filters.is_empty();
         Some(NativeSpriteMaskDraw{owner,source_format:source_format as u8,
             threshold:threshold as u16,shift:if direct{(state.shift&31) as u8}else{state.shift.min(6) as u8},
-            parameter,direct})
+            parameter,direct,current_raw:self.native_renderer_bgi_16562&&!direct})
     }
 
     pub(super) fn refresh_sprite_mask(&mut self, object: i32) -> bool {
@@ -284,6 +286,122 @@ mod tests {
         api.store_runtime_bitmap(11,DecodedImage{width:3,height:2,rgba:primary.concat()},2);
         api.sync_display_tree_from_runtime();
         assert!(api.graph_output_draw_items().iter().all(|item|item.owner_object!=Some(object)));
+    }
+
+
+    #[test]
+    fn current_sprite_mask_filters_and_plain_endpoint_match_actual_native_whole_capture(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.native_renderer_bgi_16562=true;api.screen_width=800;api.screen_height=600;
+        use crate::{NativeCallFrame,NativeOpcode,Value};
+        let call=|api:&mut RuntimeTraceApi,group,id,args:&[i32]|GraphApi::call_graph(api,&mut NativeCallFrame::new(
+            NativeOpcode{group,id},args.iter().copied().map(Value::Int).collect())).unwrap();
+        let background=[30,180,90,255];
+        api.store_runtime_bitmap(10,DecodedImage{width:800,height:600,rgba:background.repeat(800*600)},1);
+        call(&mut api,0x90,0x40,&[10]);call(&mut api,0x90,0x4c,&[1,1]);
+        let sprite=call(&mut api,0x90,0x50,&[]).as_i32();
+        let source=[[220,25,80,200],[10,220,200,255],[200,40,250,1],[5,90,200,128],[50,90,10,254],[100,90,60,0]];
+        let mask=[1,27,128,254,63,255];
+        for sf in [1,2]{
+            api.store_runtime_bitmap(10+sf,DecodedImage{width:3,height:2,rgba:source.concat()},sf);
+        }
+        let filter=|api:&mut RuntimeTraceApi,slot:i32,kind:i32,strength:i32,col:i32|{
+            call(api,0x90,0x38,&[sprite,0x11,((strength as u32)<<16|((kind as u32)<<8)|slot as u32) as i32,col]);
+        };
+        filter(&mut api,0,1,256,0xef3801);filter(&mut api,1,3,127,0);filter(&mut api,2,5,129,0x80f00419u32 as i32);
+        let modes=[1,0,0x20,2,3,4,5,6,7,8,9,0x21,0x22,0x23,0x24,0x25,0x26,0x27,0x40,0x41,0x80,0xc0,0xc1,0xf0,0xff];
+        // Independently evaluated actual current 419500, native 4114xx
+        // post-filters, and 40B6B0 normalized complete RGBX reference.
+        let changed:&[&[(usize,[u8;3])]]=&[
+            &[(1600,[10,136,89]),(1601,[16,103,118]),(2400,[10,92,30])],
+            &[],
+            &[],
+            &[(1607,[30,190,110]),(1608,[30,255,155]),(1609,[30,184,173]),(2407,[30,214,155]),(2408,[30,214,90]),(2409,[30,214,103])],
+            &[],
+            &[(1607,[27,166,83]),(1608,[27,172,85]),(1609,[28,171,88]),(2408,[27,168,82])],
+            &[],
+            &[],
+            &[(1600,[7,46,23]),(1601,[7,46,23]),(2400,[7,46,23]),(2401,[7,46,23])],
+            &[],
+            &[(1600,[27,178,87]),(1601,[28,171,91]),(2400,[27,171,82])],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[(1607,[10,60,30]),(1608,[10,60,30]),(1609,[16,99,49]),(2408,[10,60,30])],
+            &[],
+            &[(1607,[14,101,58])],
+            &[(1600,[0,0,0]),(1601,[0,0,0]),(2400,[0,0,0]),(2401,[0,0,0])],
+            &[(1607,[0,0,0]),(1608,[0,0,0]),(1609,[0,0,0]),(2407,[0,0,0]),(2408,[0,0,0]),(2409,[0,0,0])],
+            &[(1600,[0,83,66]),(1601,[0,4,77]),(2400,[0,34,0]),(2401,[0,0,0])],
+            &[],
+            &[],
+            &[(1607,[29,178,89]),(1608,[29,179,89]),(1609,[29,178,90]),(2407,[29,178,89]),(2408,[29,178,89]),(2409,[29,178,89])],
+            &[(1600,[0,0,0]),(1601,[0,0,0]),(2400,[0,0,0]),(2401,[0,0,0])],
+            &[(1600,[10,136,90]),(2400,[10,92,30])],
+            &[],
+            &[],
+            &[(1607,[30,191,114]),(1608,[30,255,156]),(2407,[47,210,149]),(2408,[30,214,90])],
+            &[],
+            &[(1607,[27,168,84]),(1608,[27,172,85]),(2408,[27,168,82])],
+            &[],
+            &[],
+            &[(1600,[7,46,23]),(2400,[7,46,23])],
+            &[],
+            &[(1600,[27,178,87]),(2400,[27,171,82])],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[(1607,[11,67,33]),(1608,[10,60,30]),(2408,[10,60,30])],
+            &[],
+            &[(1607,[18,121,66])],
+            &[(1600,[0,0,0]),(2400,[0,0,0])],
+            &[(1607,[0,0,0]),(1608,[0,0,0]),(1609,[0,0,0]),(2407,[0,0,0]),(2408,[0,0,0]),(2409,[0,0,0])],
+            &[(1600,[0,83,66]),(1601,[0,0,0]),(2400,[0,34,0]),(2401,[0,0,0])],
+            &[],
+            &[],
+            &[(1607,[29,178,89]),(1608,[29,179,90]),(1609,[29,178,89]),(2407,[30,179,90]),(2408,[29,178,89]),(2409,[29,178,89])],
+            &[(1600,[0,0,0]),(1601,[0,0,0]),(2400,[0,0,0]),(2401,[0,0,0])],
+            &[(1600,[191,191,191]),(1601,[0,0,0]),(2400,[191,191,191]),(2401,[0,0,0])],
+            &[(1600,[190,190,190]),(1601,[0,0,0]),(2400,[189,189,189]),(2401,[0,0,0])],
+            &[(1600,[191,191,191]),(1601,[0,0,0]),(2400,[190,190,190]),(2401,[0,0,0])],
+            &[(1600,[255,255,255]),(1601,[1,1,1]),(2400,[254,254,254]),(2401,[0,0,0])],
+        ];
+        for (i,reference) in changed.iter().enumerate(){
+            let sf=1+(i/25).min(1) as i32;
+            if i<50{
+                let q=i%25;let mode=modes[q];
+                let p=if mode==0xff{3}else if mode==0xc1{128}else{[27,128,0,255,1][q%5]};
+                api.store_runtime_bitmap(20,DecodedImage{width:3,height:2,rgba:mask.iter().flat_map(|&v|[v,v,v,255]).collect()},3);
+                call(&mut api,0x90,0x5a,&[sprite,if q%2==0{-1}else{7},2,10+sf,20,if q%2==0{31}else{2},[128,1,27,255,0][q%5],mode,p,300]);
+                call(&mut api,0x90,0x13,&[20,255]);call(&mut api,0x90,0x54,&[sprite,1]);
+            }else{match i{
+                50=>{call(&mut api,0x90,0x35,&[sprite,128]);},
+                51=>filter(&mut api,1,4,257,0x7f0102),
+                52=>{call(&mut api,0x90,0x35,&[sprite,256]);},
+                53=>{for slot in 0..3{filter(&mut api,slot,0,0,0);}},
+                _=>unreachable!(),
+            }}
+            call(&mut api,0x90,0x11,&[14,800,600,1]);
+            assert_eq!(call(&mut api,0x91,0x05,&[14,0,0,32767]),Value::Int(0));
+            api.sync_display_tree_from_runtime();
+            let item=api.graph_output_draw_items().into_iter().find(|d|d.owner_object==Some(sprite)).expect("visible mode3");
+            if i<52{
+                let receipt=api.native_sprite_mask_draw(&item).expect("qualified current mask");
+                assert!(!receipt.direct&&receipt.current_raw);
+                let key=format!("runtime:sprite-mask-source:{sprite}");
+                assert_eq!(api.graph_images[&key].rgba.iter().step_by(4).copied().collect::<Vec<_>>(),mask);
+            }else{
+                assert!(api.native_sprite_mask_draw(&item).is_none());
+                assert_eq!(api.native_sprite_fixed16_sample(&item,true).is_some(),i==52);
+            }
+            assert!(!api.graph_images.contains_key(&format!("runtime:sprite-filter:{sprite}")));
+            let mut expected=background.repeat(800*600);
+            for &(at,rgb) in *reference{expected[at*4..at*4+3].copy_from_slice(&rgb);}
+            assert_eq!(api.graph_bitmap_pixels(14).unwrap().rgba,expected,"phase {i}");
+        }
     }
 
 }

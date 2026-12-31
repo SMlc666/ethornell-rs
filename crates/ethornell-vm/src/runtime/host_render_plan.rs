@@ -416,8 +416,9 @@ impl PacketPresenter {
                         let [w,h]=perspective.extent;
                         if !(1..=8192).contains(&w)||!(1..=8191).contains(&h)||u64::from(w)*u64::from(h)>16*1024*1024
                             ||[width,height]!=[w as f32,h as f32]||rotation_degrees!=0.0||destination_quad.is_some()||linear_sampling
-                            ||!matches!(perspective.source_format,1|2)||!matches!(blend_mode,0|1|0x20)||ignore_source_alpha
-                            ||perspective.direct!=perspective.color_filters.is_none()
+                            ||!matches!(perspective.source_format,1|2)||!matches!(blend_mode,0|1|0x20|2|3|4|5|6|7|8|9|0x21..=0x27|0x40|0x41|0x80|0xc0|0xc1|0xf0|0xff)||ignore_source_alpha
+                            ||perspective.direct!=super::native_sprite_perspective::native_mode6_direct(blend_mode,perspective.color_filters.is_none())
+                            ||perspective.source_format==1&&blend_mode==0xff&&native_rgbx_parameter==Some(3)
                             ||perspective.span_rows[0].checked_add(perspective.span_rows[1]).is_none_or(|end|end>h)
                             ||native_rgbx_parameter.is_none()||native_rgbx_transition.is_some()||native_rgbx_mask.is_some()
                             ||native_rgbx_fixed16_sample.is_some()||native_rgbx_vector_sample.is_some()
@@ -603,12 +604,21 @@ impl PacketPresenter {
                                 }
                                 used.insert(coefficient_texture);backf_mask=true;
                             }
-                            NativeRgbxMaskKind::Sprite{source_format,threshold,shift,direct}=>{
+                            NativeRgbxMaskKind::Sprite{source_format,threshold,shift,direct,color_filters}=>{
                                 if native_rgbx_parameter.is_none()||!matches!(source_format,1|2)||threshold>=256
-                                    ||shift>if direct{31}else{6}||direct!=matches!(blend_mode,0|1|0x20)
+                                    ||shift>if direct{31}else{6}||direct!=(matches!(blend_mode,0|1|0x20)&&color_filters.is_none())
                                     ||ignore_source_alpha!=(direct&&source_format==1)||source.width==0||source.height==0
                                     ||mask.mask_src!=[0.0,0.0,1.0,1.0]{
                                     return Err(error("invalid native Sprite mask sources"));
+                                }
+                                if let Some(filters)=color_filters{
+                                    let table=self.sink.texture_info(filters.coefficient_texture).ok_or_else(||error("Native Sprite mask filters absent"))?;
+                                    if native_rgbx_raw_profile.is_none()||direct||!(1..=16).contains(&filters.count)
+                                        ||table.width!=2||table.height!=u32::from(filters.count)
+                                        ||[texture,mask.mask_texture].contains(&filters.coefficient_texture){
+                                        return Err(error("Invalid native Sprite mask filter coefficients"));
+                                    }
+                                    used.insert(filters.coefficient_texture);
                                 }
                                 direct_sprite_mask=direct;
                             }
@@ -631,9 +641,9 @@ impl PacketPresenter {
                         if native_rgbx_parameter.is_none_or(|p|p>256)||ignore_source_alpha||linear_sampling||rotation_degrees!=0.0||destination_quad.is_some()
                             ||native_rgbx_transition.is_some_and(|t|!matches!(t.kind,NativeRgbxTransitionKind::ArgbCache{..}))
                             ||native_rgbx_fixed16_sample.is_some_and(|sample|sample.direct_alpha||!matches!(sample.kind,crate::render::shared::NativeFixed16Kind::Sprite|crate::render::shared::NativeFixed16Kind::SpritePlainColorFilter))
-                            ||native_rgbx_vector_sample.is_some()||native_rgbx_horizontal_filter.is_some()
+                            ||native_rgbx_vector_sample.is_some_and(|v|v.background.is_some()||blend_mode!=1)||native_rgbx_horizontal_filter.is_some()
                             ||native_rgbx_mosaic.is_some()||native_rgbx_displacement.is_some()||native_rgbx_perspective.is_some()
-                            ||native_rgbx_mask.is_some_and(|m|!matches!(m.kind,NativeRgbxMaskKind::BinaryArgbGate{direct:false})){
+                            ||native_rgbx_mask.is_some_and(|m|!matches!(m.kind,NativeRgbxMaskKind::BinaryArgbGate{direct:false}|NativeRgbxMaskKind::Sprite{direct:false,..})){
                             return Err(error("invalid current native ordinary raw profile"));
                         }
                     }

@@ -117,7 +117,7 @@ impl RuntimeTraceApi {
                 // Native projective intermediate is generated on the host GPU,
                 // before these ordered filters. A CPU affine approximation
                 // here would destroy the recovered geometry and raw identity.
-                if self.native_host_plan_enabled&&matches!(self.graph90_sprite_mode(object),Some(0|1|2|5|6)){return None;}
+                if self.native_host_plan_enabled&&matches!(self.graph90_sprite_mode(object),Some(0..=6)){return None;}
                 let filters=self.native_sprite_color_filters(object);
                 (!filters.is_empty()).then_some((object, item, filters))
             })

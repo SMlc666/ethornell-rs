@@ -9911,7 +9911,7 @@ impl RuntimeTraceApi {
         if !self.native_host_plan_enabled||!self.native_renderer_bgi_16562||filters.is_empty()
             ||!native_sprite_filters::NativeColorFilterPacket::valid(&filters)
             ||!Self::native_plain_filter_initializer(&filters)
-            ||!matches!(self.graph90_sprite_mode(owner),Some(0|2|5))||!self.sprite_uses_plain_bitmap_draw(owner)
+            ||!matches!(self.graph90_sprite_mode(owner),Some(0|2|3|5))||!self.sprite_uses_plain_bitmap_draw(owner)
             ||!self.graph_object_is_drawable(owner)||self.display_tree.kind(owner)!=Some(NativeDisplayKind::Sprite)
             ||item.hit_id!=owner||!matches!(item.blend_mode,0|1|0x20|2|3|4|5|6|7|8|9|0x21..=0x27|0x40|0x41|0x80|0xc0|0xc1|0xf0|0xff)
             ||item.rotation_degrees!=0.0||item.destination_quad.is_some()
@@ -9920,8 +9920,8 @@ impl RuntimeTraceApi {
             ||![item.width,item.height].iter().all(|v|v.is_finite()&&v.fract()==0.0&&(1.0..=8192.0).contains(v))
             ||![item.src_x,item.src_y].iter().all(|v|v.is_finite()&&v.fract()==0.0&&*v>=0.0)
             ||item.clip.is_some_and(|clip|![clip.x,clip.y,clip.width,clip.height].iter().all(|v|v.is_finite()&&v.fract()==0.0))
-            ||self.native_filters.contains_key(&owner)||self.native_sprite_masks.contains_key(&owner)
-            ||self.aux_masked_sprites.contains_key(&owner)||self.linked_sprite_draws.contains_key(&owner)
+            ||self.native_filters.contains_key(&owner)
+            ||(self.native_sprite_masks.contains_key(&owner)&&self.graph90_sprite_mode(owner)!=Some(3))||self.aux_masked_sprites.contains_key(&owner)||self.linked_sprite_draws.contains_key(&owner)
         {return None;}
         let properties=self.graph_object_properties.get(&owner)?;
         let bitmap=properties.format_resource?;
@@ -10085,9 +10085,9 @@ impl RuntimeTraceApi {
     fn current_native_plain_argb_draw(&self,item:&RuntimeGraphDrawItem)->bool{
         let Some(owner)=item.owner_object else{return false;};
         if !self.native_host_plan_enabled||!self.native_renderer_bgi_16562||item.ignore_source_alpha
-            ||!matches!(self.graph90_sprite_mode(owner),Some(0|2|5))||!self.sprite_uses_plain_bitmap_draw(owner)
+            ||!matches!(self.graph90_sprite_mode(owner),Some(0|2|3|5))||!self.sprite_uses_plain_bitmap_draw(owner)
             ||!self.native_sprite_color_filters(owner).is_empty()||!self.is_legacy_rgbx_draw(item)
-            ||self.native_sprite_masks.contains_key(&owner)||self.aux_masked_sprites.contains_key(&owner)
+            ||(self.native_sprite_masks.contains_key(&owner)&&self.graph90_sprite_mode(owner)!=Some(3))||self.aux_masked_sprites.contains_key(&owner)
             ||self.linked_sprite_draws.contains_key(&owner){return false;}
         let Some(properties)=self.graph_object_properties.get(&owner) else{return false;};
         let Some(bitmap)=properties.format_resource else{return false;};
@@ -19300,6 +19300,66 @@ mod input_tests {
         assert_eq!(api.graph_output_draw_items()[0].key,super::native_background::BACK_INACTIVE_FILL_KEY);
         call(&mut api,0x90,0x40,&[1510]);
         assert!(!api.graph_images.contains_key(map_key));assert!(!api.graph_images.contains_key(wave_key));
+    }
+
+    #[test]
+    fn current_sprite_vector_property11_bypass_and_exact_raw1_whole_capture(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.native_renderer_bgi_16562=true;api.screen_width=800;api.screen_height=600;
+        let call=|api:&mut super::RuntimeTraceApi,group,id,args:&[i32]|call_graph(api,group,id,&mut args.iter().copied().map(Value::Int).collect()).unwrap();
+        let background=[30,180,90,255];
+        api.store_runtime_bitmap(10,DecodedImage{width:800,height:600,rgba:background.repeat(800*600)},1);
+        call(&mut api,0x90,0x40,&[10]);call(&mut api,0x90,0x4c,&[1,1]);
+        let src:Vec<u8>=(0..15).flat_map(|i|[17*i+1,200-7*i,3+11*i,[0,254,255,1,127][i%5]].map(|v|v as u8)).collect();
+        for sf in [1,2]{api.store_runtime_bitmap(10+sf,DecodedImage{width:5,height:3,rgba:src.clone()},sf);}
+        call(&mut api,0x90,0x11,&[20,5,3,6]);call(&mut api,0x92,0x00,&[0,4,6,1,2]);call(&mut api,0x92,0x11,&[20,0]);
+        let sprite=call(&mut api,0x90,0x50,&[]).as_i32();
+        let filter=|api:&mut super::RuntimeTraceApi,slot:i32,kind:i32,strength:i32,color:i32|{
+            call(api,0x90,0x38,&[sprite,0x11,((strength as u32)<<16|((kind as u32)<<8)|slot as u32) as i32,color]);
+        };
+        filter(&mut api,0,1,256,0xef3801);filter(&mut api,1,5,129,0x80f00419u32 as i32);
+        let stages=[(0,1,0,0,0),(0,0,256,0,1),(1,1,128,1,27),(2,0,256,0,128),
+            (3,1,27,1,255),(3,0,256,1,0),(2,1,256,0,128)];
+        // Full independent current 414900 clipped same-format and 40B6B0
+        // raw1 outputs, normalized RGBX presentation.
+        let changed:&[&[(usize,[u8;3])]]=&[
+            &[(1600,[18,193,14]),(1601,[35,186,25]),(1602,[52,179,36]),(1603,[69,172,47]),(2400,[103,158,69]),(2401,[120,151,80]),(2402,[137,144,91]),(2403,[154,137,102]),(3200,[188,123,124]),(3201,[205,116,135]),(3202,[222,109,146]),(3203,[239,102,157])],
+            &[(1607,[1,200,3]),(1608,[18,193,14]),(1609,[35,186,25]),(1610,[52,179,36]),(1611,[69,172,47]),(2407,[135,144,90]),(2408,[152,137,101]),(2409,[169,130,112]),(2410,[186,123,123]),(2411,[203,116,134]),(3207,[171,130,113]),(3208,[188,123,124]),(3209,[205,116,135]),(3210,[222,109,146]),(3211,[239,102,157])],
+            &[(1600,[19,191,21]),(1601,[144,139,102]),(1602,[49,179,41]),(1603,[3,18,9]),(2400,[95,160,71]),(2401,[106,76,76]),(2402,[126,147,90]),(2403,[33,95,29]),(3200,[171,128,120]),(3201,[3,18,9]),(3202,[202,116,140]),(3203,[102,156,75])],
+            &[(1607,[15,190,46]),(1608,[48,176,68]),(1609,[32,183,57]),(1610,[15,190,46]),(1611,[49,176,68]),(2407,[58,172,74]),(2408,[91,158,95]),(2409,[75,165,85]),(2410,[58,172,74]),(2411,[92,158,96]),(3207,[100,155,101]),(3208,[133,141,123]),(3209,[117,148,112]),(3210,[100,155,101]),(3211,[134,141,123])],
+            &[(1600,[29,179,89]),(1601,[29,179,89]),(1602,[29,179,89]),(1603,[30,179,89]),(2400,[30,179,89]),(2401,[30,179,89]),(2402,[30,179,90]),(2403,[30,179,90]),(3200,[31,179,90]),(3201,[31,179,90]),(3202,[31,179,90]),(3203,[31,179,90])],
+            &[(1607,[0,0,0]),(1608,[0,0,0]),(1609,[0,0,0]),(1610,[0,0,0]),(1611,[0,0,0]),(2407,[86,165,58]),(2408,[103,158,69]),(2409,[120,151,80]),(2410,[137,144,91]),(2411,[154,137,102]),(3207,[0,0,0]),(3208,[0,0,0]),(3209,[0,0,0]),(3210,[0,0,0]),(3211,[0,0,0])],
+            &[(1600,[48,176,68]),(1601,[32,183,57]),(1602,[15,190,46]),(1603,[49,176,68]),(2400,[91,158,95]),(2401,[75,165,85]),(2402,[58,172,74]),(2403,[92,158,96]),(3200,[133,141,123]),(3201,[117,148,112]),(3202,[100,155,101]),(3203,[134,141,123])],
+            &[(1600,[18,193,14]),(1601,[35,186,25]),(1603,[49,176,68]),(2400,[103,158,69]),(2401,[120,151,80]),(2403,[91,158,95]),(3200,[188,123,124]),(3201,[205,116,135]),(3203,[132,141,122])],
+            &[(1608,[18,192,15]),(1609,[34,185,26]),(1611,[48,176,69]),(2407,[35,178,90]),(2408,[85,160,94]),(2409,[32,179,90]),(2410,[173,127,120]),(2411,[200,117,133]),(3208,[185,123,123]),(3209,[202,117,134]),(3211,[131,142,122])],
+            &[(1600,[19,191,22]),(1601,[142,140,102]),(2400,[94,160,71]),(2401,[71,123,82]),(2403,[30,160,75]),(3200,[169,129,120]),(3203,[65,168,83])],
+            &[(1608,[38,178,80]),(1609,[32,182,58]),(1611,[39,178,79]),(2408,[57,170,92]),(2409,[74,165,85]),(2411,[60,169,92]),(3208,[76,162,104]),(3209,[116,148,112]),(3211,[80,161,106])],
+            &[],
+            &[(2408,[103,158,69]),(2409,[120,151,80]),(2411,[91,158,95])],
+            &[(1600,[38,178,80]),(1601,[32,182,58]),(1603,[39,178,79]),(2400,[57,170,92]),(2401,[74,165,85]),(2403,[60,169,92]),(3200,[76,162,104]),(3201,[116,148,112]),(3203,[80,161,106])],
+        ];
+        for (i,reference) in changed.iter().enumerate(){
+            let sf=1+(i/7) as i32;let q=i%7;let (mode,clip,amp,offset,p)=stages[q];
+            call(&mut api,0x92,0x11,&[20,mode]);
+            call(&mut api,0x90,0x5b,&[sprite,if q%2==0{-1}else{7},2,10+sf,20,5,0,256,p,300]);
+            call(&mut api,0x91,0x0a,&[0x80111600u32 as i32,clip]);call(&mut api,0x90,0x38,&[sprite,0x100,amp,offset]);call(&mut api,0x90,0x54,&[sprite,1]);
+            call(&mut api,0x90,0x11,&[14,800,600,1]);
+            assert_eq!(call(&mut api,0x91,0x05,&[14,0,0,32767]),Value::Int(0));
+            api.sync_display_tree_from_runtime();
+            let item=api.graph_output_draw_items().into_iter().find(|d|d.owner_object==Some(sprite)).expect("visible current mode4");
+            let (_,parameter)=api.native_sprite_vector_draw(&item).expect("qualified current vector");
+            assert_eq!(parameter,p as u16);assert!(!api.native_sprite_color_filters(sprite).is_empty());
+            assert!(!api.graph_images.contains_key(&format!("runtime:sprite-filter:{sprite}")));
+            let mut expected=background.repeat(800*600);
+            for &(at,rgb) in *reference{expected[at*4..at*4+3].copy_from_slice(&rgb);}
+            assert_eq!(api.graph_bitmap_pixels(14).unwrap().rgba,expected,"phase {i}");
+            if i==0||i==13{
+                if i==0{filter(&mut api,1,3,127,0);}else{for slot in 0..2{filter(&mut api,slot,0,0,0);}}
+                assert_eq!(call(&mut api,0x91,0x05,&[14,0,0,32767]),Value::Int(0));
+                assert_eq!(api.graph_bitmap_pixels(14).unwrap().rgba,expected,"ignored property11 phase {i}");
+            }
+        }
     }
 
     #[test]

@@ -26,6 +26,7 @@ struct SceneStamp {
     perspective: Vec<PerspectiveStamp>,
     mode1:Vec<Mode1Stamp>,
     fixed16_filters:Vec<(i32,Vec<(i32,i32)>)>,
+    mode3:Vec<(native_sprite_mask::NativeSpriteMaskDraw,u64)>,
     fixed16_dual:Vec<(i32,native_projected_source::HostProjectedDual,u64)>,
     text: Vec<TextStamp>,
     masks: Vec<(i32, i32, Vec<(i32, i32)>)>,
@@ -125,9 +126,14 @@ impl SceneStamp {
             // Even an unqualified active filter is a real changed native
             // scene input. It must reach the strict plan refusal instead
             // of being silently classified as a quiet frame.
-            if !api.native_host_plan_enabled||api.native_mode1_route(owner)||!matches!(api.graph90_sprite_mode(owner),Some(0|2|5)){return None;}
+            if !api.native_host_plan_enabled||api.native_mode1_route(owner)||!matches!(api.graph90_sprite_mode(owner),Some(0|2|3|5)){return None;}
             let filters=api.native_sprite_color_filters(owner);
             (!filters.is_empty()).then_some((owner,filters))
+        }).collect();
+        let mode3=items.iter().filter_map(|item|{
+            let mask=api.native_sprite_mask_draw(item)?;
+            let key=format!("runtime:sprite-mask-source:{}",mask.owner);
+            Some((mask,api.graph_image_revision(&key)))
         }).collect();
         let fixed16_dual=items.iter().filter_map(|item|{
             let owner=item.owner_object?;
@@ -177,6 +183,7 @@ impl SceneStamp {
             perspective,
             mode1,
             fixed16_filters,
+            mode3,
             fixed16_dual,
             text,
             masks,

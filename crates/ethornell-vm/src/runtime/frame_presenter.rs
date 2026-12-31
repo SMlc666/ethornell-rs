@@ -225,7 +225,9 @@ fn prepare_scene_frame(
                 return Err(EthornellError::UnsupportedFormat(format!("unqualified native Sprite mode6 selector {}",item.blend_mode)));
             }
             if item.owner_object.is_some_and(|owner|api.graph90_sprite_mode(owner)==Some(3))&&
-                api.native_sprite_mask_draw(item).is_none()&&api.native_rgbx_parameter_draw(item).is_none(){
+                api.native_sprite_mask_draw(item).is_none()&&(api.native_rgbx_parameter_draw(item).is_none()
+                    ||(item.owner_object.is_some_and(|owner|!api.native_sprite_color_filters(owner).is_empty())
+                        &&api.native_sprite_fixed16_sample(item,true).is_none())){
                 return Err(EthornellError::UnsupportedFormat(format!("unqualified native Sprite mode3 selector {}",item.blend_mode)));
             }
             if item.owner_object.and_then(|owner|api.graph_surfaces.get(&owner)).is_some_and(|surface|
@@ -342,7 +344,8 @@ fn prepare_scene_frame(
     // Filter slots are immutable coefficients, not a pre-baked sprite.
     let mut color_filters=BTreeMap::new();
     for item in &items{
-        if api.native_mode6_draw(item).is_none()&&api.native_sprite_fixed16_sample(item,true).is_none()&&api.native_mode1_sources(item).is_none(){continue;}
+        if api.native_mode6_draw(item).is_none()&&api.native_sprite_fixed16_sample(item,true).is_none()&&api.native_mode1_sources(item).is_none()
+            &&api.native_sprite_mask_draw(item).is_none(){continue;}
         let owner=item.owner_object.expect("qualified transformed Sprite owner");
         let filters=api.native_sprite_color_filters(owner);
         if let Some(packet)=native_sprite_filters::NativeColorFilterPacket::new(&filters){
@@ -686,7 +689,10 @@ fn compose_commands(
             let input=|role|textures.get(&api.native_vector_input_key(owner,role))
                 .map(|cached|cached.handle.id).ok_or_else(||EthornellError::Other("native Sprite vector input absent".into()));
             let mut draw=texture_command(&item,texture,graph_render_z(flattened_z),Some(parameter));
-            let RenderCommand::DrawTexture{native_rgbx_vector_sample,linear_sampling,..}=&mut draw else{unreachable!()};
+            let RenderCommand::DrawTexture{native_rgbx_vector_sample,native_rgbx_raw_profile,linear_sampling,..}=&mut draw else{unreachable!()};
+            if background.is_none()&&api.native_renderer_bgi_16562&&!item.ignore_source_alpha{
+                *native_rgbx_raw_profile=Some(crate::render::shared::NativeRgbxRawProfile::Bgi16562ArgbToRgbx);
+            }
             *native_rgbx_vector_sample=Some(crate::render::shared::NativeRgbxVectorSample{
                 map_texture:input("map")?,wave_texture:input("waves")?,wave_count:state.wave_count,clip_xy:state.clip_xy,background});
             *linear_sampling=false;
@@ -736,11 +742,16 @@ fn compose_commands(
                 .ok_or_else(||EthornellError::Other("native Sprite retained mask absent".into()))?.handle;
             if !mask.direct{item.ignore_source_alpha=false;}
             let mut draw=texture_command(&item,texture,graph_render_z(flattened_z),Some(mask.parameter));
-            let RenderCommand::DrawTexture{native_rgbx_mask,linear_sampling,..}=&mut draw else{unreachable!()};
+            let RenderCommand::DrawTexture{native_rgbx_mask,native_rgbx_raw_profile,linear_sampling,..}=&mut draw else{unreachable!()};
+            if mask.current_raw{*native_rgbx_raw_profile=Some(crate::render::shared::NativeRgbxRawProfile::Bgi16562ArgbToRgbx);}
+            let filters=native_sprite_filters::NativeColorFilterPacket::new(&api.native_sprite_color_filters(mask.owner))
+                .map(|packet|textures.get(&packet.key).map(|source|
+                    crate::render::shared::NativeColorFilters{coefficient_texture:source.handle.id,count:packet.count})
+                    .ok_or_else(||EthornellError::Other("native Sprite mask color filter coefficients absent".into()))).transpose()?;
             *native_rgbx_mask=Some(crate::render::shared::NativeRgbxMask{
                 mask_texture:retained.id,mask_src:[0.0,0.0,1.0,1.0],
                 kind:crate::render::shared::NativeRgbxMaskKind::Sprite{
-                    source_format:mask.source_format,threshold:mask.threshold,shift:mask.shift,direct:mask.direct}});
+                    source_format:mask.source_format,threshold:mask.threshold,shift:mask.shift,direct:mask.direct,color_filters:filters}});
             *linear_sampling=false;
             commands.push(draw);continue;
         }
@@ -764,7 +775,7 @@ fn compose_commands(
             let RenderCommand::DrawTexture{native_rgbx_perspective,linear_sampling,..}=&mut draw else{unreachable!()};
             *native_rgbx_perspective=Some(crate::render::shared::NativeRgbxPerspective{
                 rows_texture:input(&rows)?,reciprocal_texture:input(perspective_blit::NATIVE_RCP_TEXTURE)?,
-                extent:receipt.extent,source_format:receipt.source_format as u8,direct:filters.is_none(),
+                extent:receipt.extent,source_format:receipt.source_format as u8,direct:native_sprite_perspective::native_mode6_direct(item.blend_mode,filters.is_none()),
                 span_rows:receipt.spans.as_ref().map_or([0,0],|s|[s.start as u32,s.rows.len() as u32]),
                 row_deform:deform,source_mix,color_filters:filters});
             *linear_sampling=false;

@@ -2168,7 +2168,10 @@ impl RuntimeTraceApi {
         let layer=self.graph_layers.get(&owner)?;
         if layer.target_surface.is_some()||layer.opacity!=1.0||layer.scale_x!=1.0||layer.scale_y!=1.0{return None;}
         let p=self.graph_object_properties.get(&owner)?;
-        if p.aux_resource.is_some()||p.properties.keys().any(|key|(0x1100..0x1110).contains(key))
+        // Current 42B65B -> 414900 jumps directly to 42B2FE,
+        // after the property11 callback; Graph90:5B fixes raw1.
+        // The active slots are therefore not sampled or pre-baked.
+        if p.aux_resource.is_some()||(!self.native_renderer_bgi_16562&&!self.native_sprite_color_filters(owner).is_empty())
             ||!(0..=256).contains(&p.mask_alpha)||!(0..=256).contains(&p.alpha_multiplier){return None;}
         let state=*self.native_sprite_vectors.get(&owner)?;
         let vector=*p.named_properties.get("mode4-effect-resource")?;
