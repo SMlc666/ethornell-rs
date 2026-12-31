@@ -352,12 +352,18 @@ fn prepare_scene_frame(
             used.insert(sources.secondary_key.as_str());
         } else {
             used.insert(item.key.as_str());
-            if api.native_mode6_draw(item).is_some(){
+            if let Some(receipt)=api.native_mode6_draw(item){
                 let owner=item.owner_object.expect("qualified perspective owner");
                 let rows=native_sprite_perspective::NativePerspectiveReceipt::row_key(owner);
                 let (key,_)=api.graph_images.get_key_value(&rows).ok_or_else(||EthornellError::Other("native perspective row table absent".into()))?;
                 used.insert(key.as_str());
                 used.insert(perspective_blit::NATIVE_RCP_TEXTURE);
+                if let Some((secondary,_,_))=&receipt.source_mix{used.insert(secondary.as_str());}
+                if receipt.deformation.is_some(){
+                    let key=native_sprite_perspective::NativePerspectiveReceipt::deform_key(owner);
+                    let (key,_)=api.graph_images.get_key_value(&key).ok_or_else(||EthornellError::Other("native perspective row deformation absent".into()))?;
+                    used.insert(key.as_str());
+                }
             }
             if let Some(displacement)=api.native_backdst_draw(item){
                 for bitmap in [displacement.map,displacement.other].into_iter().flatten(){
@@ -689,11 +695,16 @@ fn compose_commands(
             let rows=native_sprite_perspective::NativePerspectiveReceipt::row_key(owner);
             let input=|key:&str|textures.get(key).map(|c|c.handle.id)
                 .ok_or_else(||EthornellError::Other("native perspective coefficient texture absent".into()));
+            let source_mix=receipt.source_mix.as_ref().map(|(key,_,mix)|
+                input(key).map(|secondary_texture|crate::render::shared::NativeRgbxSourceMix{secondary_texture,mix:*mix})).transpose()?;
+            let deform=receipt.deformation.map(|(virtual_extent,_)|
+                input(&native_sprite_perspective::NativePerspectiveReceipt::deform_key(owner))
+                    .map(|coefficient_texture|crate::render::shared::NativeRgbxRowDeform{coefficient_texture,virtual_extent})).transpose()?;
             let mut draw=texture_command(&item,texture,graph_render_z(flattened_z),api.native_rgbx_parameter(&item));
             let RenderCommand::DrawTexture{native_rgbx_perspective,linear_sampling,..}=&mut draw else{unreachable!()};
             *native_rgbx_perspective=Some(crate::render::shared::NativeRgbxPerspective{
                 rows_texture:input(&rows)?,reciprocal_texture:input(perspective_blit::NATIVE_RCP_TEXTURE)?,
-                extent:receipt.extent,source_format:receipt.source_format as u8});
+                extent:receipt.extent,source_format:receipt.source_format as u8,row_deform:deform,source_mix});
             *linear_sampling=false;
             commands.push(draw);continue;
         }

@@ -1638,7 +1638,17 @@ fn composite_native_mode6(api:&RuntimeTraceApi,out:&mut DecodedImage,src:&Decode
     if x0>=x1||y0>=y1{return true;}
     let (x0,y0,x1,y1)=(x0 as i32,y0 as i32,x1 as i32,y1 as i32);
     let r=receipt.region;
-    let image=super::perspective_blit::native_replace_capture(src,[r.x as u32,r.y as u32,r.width as u32,r.height as u32],receipt.source_format,receipt.extent,receipt.spans.as_ref());
+    let deformation=if let Some((extent,_))=receipt.deformation{
+        let owner=item.owner_object.expect("qualified perspective owner");
+        let Some(table)=api.graph_images.get(&super::native_sprite_perspective::NativePerspectiveReceipt::deform_key(owner))
+            else{record_raster_error("Native perspective deformation absent");return true;};
+        Some((extent,table))
+    }else{None};
+    let source_mix=if let Some((key,_,mix))=&receipt.source_mix{
+        let Some(secondary)=api.graph_images.get(key)else{record_raster_error("Native perspective secondary absent");return true;};
+        Some((*mix,secondary))
+    }else{None};
+    let image=super::perspective_blit::native_replace_capture(src,[r.x as u32,r.y as u32,r.width as u32,r.height as u32],receipt.source_format,receipt.extent,receipt.spans.as_ref(),deformation,source_mix);
     let Some(mut clipped)=new_raster((x1-x0) as u32,(y1-y0) as u32)else{return true;};
     for y in y0..y1{
         let i=((y-item.y as i32) as usize*image.width as usize+(x0-item.x as i32) as usize)*4;

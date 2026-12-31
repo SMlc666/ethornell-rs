@@ -236,8 +236,11 @@ impl RuntimeTraceApi {
             let key=format!("runtime:sprite-mode4:{object}:{role}");
             self.graph_images.remove(&key);self.graph_image_revisions.remove(&key);
         }
-        self.native_mode6_rasters.remove(&object);
+        let previous_mode6=self.native_mode6_rasters.remove(&object).is_some();
         self.evict_graph_image_if_unreferenced(&native_sprite_perspective::NativePerspectiveReceipt::row_key(object));
+        if previous_mode6{
+            self.evict_graph_image_if_unreferenced(&native_sprite_perspective::NativePerspectiveReceipt::deform_key(object));
+        }
         self.native_projection_mips.remove(&object);
         for role in ["primary","secondary"]{
             let key=format!("runtime:sprite-mode5-dual:{object}:{role}");
@@ -2420,7 +2423,7 @@ impl RuntimeTraceApi {
         let transformed=angle!=0||[scale_x,scale_y]!=[65536;2]||display_fraction!=[0;2]||dynamic.width_adjust_16_16!=0;
         let host_dual=if self.native_host_plan_enabled&&secondary!=-1{
             match self.bitmap_formats.get(&mode5.resource_id){
-                Some(1)=>Some((rebind,transformed)),
+                Some(1)=>Some(super::native_projected_source::HostProjectedDualRequest::Mode5Cache{force:rebind,transformed}),
                 Some(2) if transformed=>{
                     // 40D4A0 uses hardware-dependent RCPPS, not the
                     // portable rational cache formula. Do not label it

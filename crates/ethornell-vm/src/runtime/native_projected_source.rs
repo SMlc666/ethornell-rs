@@ -16,6 +16,14 @@ enum HostDualInputIdentity{
     Raw([(String,RuntimeClipRect,u64);2]),
     Mip{level:u32,epoch:u64},
 }
+/// Selection lifetime of an exact two-role projected source. Mode5's
+/// stored configure/mix cache is distinct from Mode6's current source
+/// selection and explicit retained mip invalidation.
+#[derive(Debug,Clone,Copy)]
+pub(super) enum HostProjectedDualRequest{
+    Mode5Cache{force:bool,transformed:bool},
+    Mode6Live,
+}
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub(crate) struct HostProjectedDual{
     pub level:u32,
@@ -273,7 +281,7 @@ impl RuntimeTraceApi {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_projected_source_with_dual(
         &mut self,object:i32,primary:i32,secondary:i32,transition:i32,scale:u32,
-        allow_geometry_only:bool,host_dual:Option<(bool,bool)>,
+        allow_geometry_only:bool,host_dual:Option<HostProjectedDualRequest>,
     )->Option<ProjectedSource>{
         if !self.projected_bindings_current(object) {
             return None;
@@ -358,7 +366,15 @@ impl RuntimeTraceApi {
         // Actual 42DF40 builds the mode5 dual cache on forced configuration
         // or when the stored mix differs in the transformed branch. A move
         // or stretch with the same mix keeps the cache's original mip level.
-        if let Some((force,transformed))=host_dual{
+        let live_mode6=matches!(host_dual,Some(HostProjectedDualRequest::Mode6Live));
+        // Mode6 level zero directly retains both raw roles. Its independent
+        // mip pyramids were still built at initial configuration, not
+        // reconstructed from a later in-place source edit on level change.
+        if let Some(request)=host_dual && (!live_mode6||level>0){
+            let (force,transformed)=match request{
+                HostProjectedDualRequest::Mode5Cache{force,transformed}=>(force,transformed),
+                HostProjectedDualRequest::Mode6Live=>(true,true),
+            };
             if format!=1||secondary==-1||!(0..=256).contains(&transition){return None;}
             let mix=transition as u16;
             let rebuild=force||cache.host_dual.is_none_or(|old|transformed&&old.mix!=mix);
@@ -415,7 +431,7 @@ impl RuntimeTraceApi {
         if allow_geometry_only && level == 0 && !needs_deformation {
             return Some(ProjectedSource { image: None, level, anchor_shift: 0, deformed: false, host_mip:None, host_deform:None,host_dual:None });
         }
-        if self.native_host_plan_enabled&&allow_geometry_only&&secondary==-1&&(level>0||needs_deformation) {
+        if self.native_host_plan_enabled&&allow_geometry_only&&(secondary==-1||live_mode6&&level==0)&&(level>0||needs_deformation) {
             let dimensions=if level>0{
                 let image=&cache.bindings[0].2[(level-1) as usize];
                 [image.width,image.height]

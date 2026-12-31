@@ -284,18 +284,20 @@ pub struct NativeRgbxPerspective{
     pub reciprocal_texture:TextureId,
     pub extent:[u32;2],
     pub source_format:u8,
+    pub row_deform:Option<NativeRgbxRowDeform>,
+    pub source_mix:Option<NativeRgbxSourceMix>,
 }
 /// Native intermediate sampling before the existing exact RGBX router.
 /// Source-qualified fixed16 inverse map at the actual clipped raster.
 /// Original nearest and signed two-stage Q4 bilinear are explicit, never
 /// generic UV filtering. The destination and integer increments are one
 /// validated owner/target receipt.
-#[derive(Debug,Clone,Copy,PartialEq)]
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub struct NativeRgbxRowDeform {
     pub coefficient_texture:TextureId,
     pub virtual_extent:[u32;2],
 }
-#[derive(Debug,Clone,Copy,PartialEq)]
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub struct NativeRgbxSourceMix {
     pub secondary_texture:TextureId,
     pub mix:u16,

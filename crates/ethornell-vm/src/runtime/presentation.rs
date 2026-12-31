@@ -23,9 +23,20 @@ struct SceneStamp {
     // BackML's owner marker is not a derived image. Its actual ordered
     // render receipts and immutable source revisions decide dirty/idle.
     backml: Vec<BackMlStamp>,
-    perspective: Vec<(i32,u64,i32,u32,[u32;2])>,
+    perspective: Vec<PerspectiveStamp>,
     text: Vec<TextStamp>,
     masks: Vec<(i32, i32, Vec<(i32, i32)>)>,
+}
+
+#[derive(PartialEq)]
+struct PerspectiveStamp{
+    owner:i32,
+    row_revision:u64,
+    source_format:i32,
+    level:u32,
+    extent:[u32;2],
+    deformation:Option<([u32;2],u64)>,
+    source_mix:Option<(String,u64,u16)>,
 }
 
 #[derive(PartialEq)]
@@ -75,7 +86,8 @@ impl SceneStamp {
         let perspective=items.iter().filter_map(|item|{
             let owner=item.owner_object?;
             let receipt=api.native_mode6_draw(item)?;
-            Some((owner,receipt.row_revision,receipt.source_format,receipt.level,receipt.extent))
+            Some(PerspectiveStamp{owner,row_revision:receipt.row_revision,source_format:receipt.source_format,
+                level:receipt.level,extent:receipt.extent,deformation:receipt.deformation,source_mix:receipt.source_mix.clone()})
         }).collect();
         let images = items
             .into_iter()

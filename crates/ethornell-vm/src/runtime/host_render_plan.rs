@@ -425,6 +425,25 @@ impl PacketPresenter {
                             return Err(error("invalid native projector coefficient ownership or geometry"));
                         }
                         used.insert(perspective.rows_texture);used.insert(perspective.reciprocal_texture);
+                        if let Some(deform)=perspective.row_deform{
+                            let input=self.sink.texture_info(deform.coefficient_texture).ok_or_else(||error("native perspective deformation absent"))?;
+                            let [vw,vh]=deform.virtual_extent;
+                            if input.width!=1||input.height!=vh||!(1..=8192).contains(&vw)||!(1..=8192).contains(&vh)
+                                ||u64::from(vw)*u64::from(vh)>16*1024*1024
+                                ||[texture,perspective.rows_texture,perspective.reciprocal_texture].contains(&deform.coefficient_texture){
+                                return Err(error("invalid native perspective deformation ownership or geometry"));
+                            }
+                            used.insert(deform.coefficient_texture);
+                        }
+                        if let Some(mix)=perspective.source_mix{
+                            let second=self.sink.texture_info(mix.secondary_texture).ok_or_else(||error("native perspective secondary absent"))?;
+                            if perspective.source_format!=1||mix.mix>256||second.width!=image.width||second.height!=image.height
+                                ||[perspective.rows_texture,perspective.reciprocal_texture].contains(&mix.secondary_texture)
+                                ||perspective.row_deform.is_some_and(|row|row.coefficient_texture==mix.secondary_texture){
+                                return Err(error("invalid native perspective RGB1 dual source"));
+                            }
+                            used.insert(mix.secondary_texture);
+                        }
                     }
                     if let Some(axis)=native_rgbx_fixed16_sample {
                         use crate::render::shared::NativeFixed16Kind;

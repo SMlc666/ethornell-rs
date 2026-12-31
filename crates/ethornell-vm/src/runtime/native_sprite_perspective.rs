@@ -6,7 +6,7 @@ use crate::runtime::perspective_blit::{self, PerspectiveBlit, Surface};
 pub(crate) struct Mode6Raster {
     args: Vec<i32>,
     bindings: Vec<(i32, u64)>,
-    revisions: Vec<u64>,
+    revisions: Vec<(String,u64)>,
     pub(super) host: Option<NativePerspectiveReceipt>,
 }
 #[derive(Debug,Clone)]
@@ -18,9 +18,14 @@ pub(super) struct NativePerspectiveReceipt{
     pub spans:Option<perspective_blit::Spans>,
     pub level:u32,
     pub row_revision:u64,
+    pub deformation:Option<([u32;2],u64)>,
+    pub source_mix:Option<(String,u64,u16)>,
 }
 impl NativePerspectiveReceipt{
     pub(super) fn row_key(owner:i32)->String{format!("runtime:sprite-mode6-rows:{owner}")}
+    // Shared projected source cache table (the same pre-projection
+    // 4293A0/418720 virtual bitmap used by the fixed16 renderer).
+    pub(super) fn deform_key(owner:i32)->String{format!("runtime:sprite-mode5-deform:{owner}")}
 }
 impl RuntimeTraceApi {
     pub(super) fn mode6_bindings_current(&self, object: i32) -> bool {
@@ -51,19 +56,38 @@ impl RuntimeTraceApi {
             let (key,region)=self.resource_image_region(state.args[4])?;
             if key!=host.key{return None;}region
         }else{
-            if !self.projected_host_mip_current(owner,host.level){return None;}
+            if let Some((_,_,mix))=host.source_mix.as_ref(){
+                let selected=super::native_projected_source::HostProjectedDual{level:host.level,mix:*mix,
+                    dimensions:[host.region.width as u32,host.region.height as u32]};
+                if !self.projected_host_dual_current(owner,selected)||host.key!=format!("runtime:sprite-mode5-dual:{owner}:primary"){return None;}
+            }else if !self.projected_host_mip_current(owner,host.level){return None;}
             let image=self.graph_images.get(&host.key)?;
             RuntimeClipRect{x:0.0,y:0.0,width:image.width as f32,height:image.height as f32}
         };
         if properties.format_resource!=Some(state.args[4])||properties.aux_resource.is_some()
             ||properties.properties.range(0x1100..=0x110f).any(|(_, &(v,_))|((v as u32>>8)&255)!=0)
             ||self.bitmap_formats.get(&state.args[4])!=Some(&host.source_format)
-            ||state.bindings.len()!=1||state.revisions[0]!=self.graph_image_revision(self.graph_resources.get(&state.args[4])?.key.as_str())
+            ||state.bindings.len()!=1+usize::from(host.source_mix.is_some())
+            ||state.bindings.iter().enumerate().any(|(i,(id,_))|self.graph_resources.get(id).is_none_or(|bitmap|
+                state.revisions[i].0!=bitmap.key||state.revisions[i].1!=self.graph_image_revision(&bitmap.key)))
+            ||host.source_mix.as_ref().is_some_and(|(key,revision,mix)|{
+                host.source_format!=1||*mix>256||self.bitmap_formats.get(&state.args[5])!=Some(&1)
+                    ||(if host.level==0{self.resource_image_region(state.args[5]).is_none_or(|(current,region)|current!=key||region!=host.region)}
+                        else{key!=&format!("runtime:sprite-mode5-dual:{owner}:secondary")})
+                    ||self.graph_image_revision(key)!=*revision||self.graph_images.get(key).is_none_or(|image|
+                        host.region.x!=0.0||host.region.y!=0.0||host.region.width!=image.width as f32||host.region.height!=image.height as f32)
+            })
             ||current_region!=host.region||host.key!=item.key
             ||layer.key!=host.key||layer.owner_object!=Some(owner)||layer.target_surface.is_some()||layer.opacity!=1.0
             ||layer.scale_x!=1.0||layer.scale_y!=1.0
             ||[item.width,item.height]!=host.extent.map(|v|v as f32)
             ||[item.src_x,item.src_y,item.src_width,item.src_height]!=[host.region.x,host.region.y,host.region.width,host.region.height]
+            ||host.deformation.is_some_and(|(extent,revision)|{
+                let key=NativePerspectiveReceipt::deform_key(owner);
+                extent[1]!=host.region.height as u32||extent[0]<host.region.width as u32
+                    ||self.graph_image_revision(&key)!=revision||self.graph_images.get(&key).is_none_or(|table|
+                        table.width!=1||table.height!=extent[1])
+            })
             ||self.graph_image_revision(&NativePerspectiveReceipt::row_key(owner))!=host.row_revision
             ||!self.graph_images.contains_key(perspective_blit::NATIVE_RCP_TEXTURE){return None;}
         self.native_rgbx_parameter(item).map(|_|host)
@@ -77,7 +101,7 @@ impl RuntimeTraceApi {
                 let changed = !self.mode6_bindings_current(object)
                     || state.bindings.iter().enumerate().any(|(i, (id, _))| {
                         self.graph_resources.get(id).is_some_and(|r| {
-                            self.graph_image_revision(&r.key) != state.revisions[i]
+                            r.key!=state.revisions[i].0||self.graph_image_revision(&r.key)!=state.revisions[i].1
                         })
                     });
                 changed.then(|| state.args.clone())
@@ -162,15 +186,26 @@ impl RuntimeTraceApi {
         ])
     }
 
+    fn retire_mode6_projected_roles(&mut self,object:i32){
+        self.graph_layers.remove(&object);
+        self.native_mode6_rasters.remove(&object);
+        self.evict_graph_image_if_unreferenced(&NativePerspectiveReceipt::row_key(object));
+        self.evict_graph_image_if_unreferenced(&NativePerspectiveReceipt::deform_key(object));
+        // The underlying source generation fence stays in the shared
+        // pyramid cache. Only the no-longer-presented selected images
+        // are retired; an accidental later setter cannot rebind stale IDs.
+        for role in ["primary","secondary"]{
+            self.evict_graph_image_if_unreferenced(&format!("runtime:sprite-mode5-dual:{object}:{role}"));
+        }
+    }
+
     pub(super) fn sync_mode6_raster(&mut self, a: &[i32]) -> bool {
         if a.len() != 20 {
             return false;
         }
         let object = a[0];
         if !self.mode6_bindings_current(object) {
-            self.graph_layers.remove(&object);
-            self.native_mode6_rasters.remove(&object);
-            self.evict_graph_image_if_unreferenced(&NativePerspectiveReceipt::row_key(object));
+            self.retire_mode6_projected_roles(object);
             return false;
         }
         let Some(properties) = self.graph_object_properties.get(&object) else {
@@ -193,22 +228,34 @@ impl RuntimeTraceApi {
         let strict=self.native_host_plan_enabled;
         let refuse=|api:&mut Self,message:&str|{
             if strict{snapshot::record_unsupported_raster(message);}
-            api.graph_layers.remove(&object);
-            api.native_mode6_rasters.remove(&object);
-            api.evict_graph_image_if_unreferenced(&NativePerspectiveReceipt::row_key(object));
+            api.retire_mode6_projected_roles(object);
             false
         };
-        if strict&&(!self.native_renderer_bgi_16562||a[5]!=-1||a[14]<0||!(0..=5).contains(&a[13])){
+        let scale=crate::runtime::native_projected_source::perspective_ratio(vector.position_z,a[14] as u32);
+        let live_dual=strict&&a[5]!=-1;
+        if strict&&(!self.native_renderer_bgi_16562||a[14]<0||!(0..=5).contains(&a[13])){
             return refuse(self,"Unqualified native Sprite mode6 reference or source roles");
         }
-        let Some(prepared) = self.prepare_projected_source(object,a[4],a[5],transition,crate::runtime::native_projected_source::perspective_ratio(vector.position_z,a[14] as u32),strict) else {
+        // Mode6 reprojects after actual source revisions (the 428E70
+        // path), unlike Mode5's separate retained mix-cache lifetime.
+        // Both raw roles or both explicitly invalidated selected mip
+        // snapshots feed the same exact Q8 input; no CPU mixed bitmap.
+        if live_dual&&(!(0..=256).contains(&transition)
+            ||self.bitmap_formats.get(&a[4])!=Some(&1)||self.bitmap_formats.get(&a[5])!=Some(&1)){
+            return refuse(self,"Unqualified native Sprite mode6 dual source profile");
+        }
+        let policy=live_dual.then_some(super::native_projected_source::HostProjectedDualRequest::Mode6Live);
+        let Some(mut prepared) = self.prepare_projected_source_with_dual(object,a[4],a[5],transition,scale,strict,policy) else {
             return refuse(self,"Unqualified native Sprite mode6 source");
         };
-        if strict&&(prepared.deformed||prepared.host_dual.is_some()||prepared.host_deform.is_some()||prepared.image.is_some()){
+        if strict&&((prepared.deformed!=prepared.host_deform.is_some())||!live_dual&&prepared.host_dual.is_some()||prepared.image.is_some()){
             return refuse(self,"Unqualified native Sprite mode6 virtual source");
         }
         let raw=if strict{
-            let (key,region)=if let Some([w,h])=prepared.host_mip{
+            let (key,region)=if let Some(dual)=prepared.host_dual{
+                let [w,h]=dual.dimensions;
+                (format!("runtime:sprite-mode5-dual:{object}:primary"),RuntimeClipRect{x:0.0,y:0.0,width:w as f32,height:h as f32})
+            }else if let Some([w,h])=prepared.host_mip{
                 (format!("runtime:sprite-mode5-mip:{object}"),RuntimeClipRect{x:0.0,y:0.0,width:w as f32,height:h as f32})
             }else if let Some((key,region))=self.resource_image_region(a[4]){(key.to_owned(),region)}
             else{return refuse(self,"Missing native Sprite mode6 source descriptor");};
@@ -222,7 +269,23 @@ impl RuntimeTraceApi {
             }
             Some((key,region,format))
         }else{None};
-        let source_dimensions=raw.as_ref().map(|(_,r,_)|[r.width as u32,r.height as u32])
+        let source_mix=if live_dual{
+            let Some((primary_key,primary_region,_))=raw.as_ref()else{return refuse(self,"Missing native Sprite mode6 primary");};
+            let (key,region)=if let Some(dual)=prepared.host_dual{
+                if dual.level!=prepared.level||dual.level==0||dual.mix!=transition as u16{return refuse(self,"Unqualified native Sprite mode6 selected dual mip");}
+                (format!("runtime:sprite-mode5-dual:{object}:secondary"),*primary_region)
+            }else if let Some((key,region))=self.resource_image_region(a[5]).map(|(key,region)|(key.to_owned(),region)){(key,region)}
+            else{return refuse(self,"Missing native Sprite mode6 secondary descriptor");};
+            self.ensure_graph_image_materialized(&key);
+            let full=|key:&str,region:RuntimeClipRect|self.graph_images.get(key).is_some_and(|image|
+                region.x==0.0&&region.y==0.0&&region.width==image.width as f32&&region.height==image.height as f32);
+            if (prepared.level>0)!=prepared.host_dual.is_some()||*primary_region!=region||!full(primary_key,*primary_region)||!full(&key,region){
+                return refuse(self,"Unqualified native Sprite mode6 dual source extent");
+            }
+            Some((key.clone(),self.graph_image_revision(&key),transition as u16))
+        }else{None};
+        let source_dimensions=prepared.host_deform.as_ref().map(|(extent,_)|*extent)
+            .or_else(||raw.as_ref().map(|(_,r,_)|[r.width as u32,r.height as u32]))
             .or_else(||prepared.image.as_ref().map(|s|[s.width,s.height]));
         let Some([source_width,source_height])=source_dimensions else{return false;};
         let offset_x=(offset_x >> prepared.level).wrapping_add(prepared.anchor_shift);
@@ -313,8 +376,18 @@ impl RuntimeTraceApi {
             if !self.graph_images.contains_key(perspective_blit::NATIVE_RCP_TEXTURE){
                 self.store_graph_image(perspective_blit::NATIVE_RCP_TEXTURE.into(),perspective_blit::native_reciprocal_texture());
             }
+            let deform_key=NativePerspectiveReceipt::deform_key(object);
+            let deformation=if let Some((virtual_extent,table))=prepared.host_deform.take(){
+                if self.graph_images.get(&deform_key).is_none_or(|old|old.rgba!=table.rgba||old.width!=table.width||old.height!=table.height){
+                    self.store_graph_image(deform_key.clone(),table);
+                }
+                Some((virtual_extent,self.graph_image_revision(&deform_key)))
+            }else{
+                self.evict_graph_image_if_unreferenced(&deform_key);
+                None
+            };
             let host=NativePerspectiveReceipt{key:key.clone(),region,source_format,extent,spans,level:prepared.level,
-                row_revision:self.graph_image_revision(&rows)};
+                row_revision:self.graph_image_revision(&rows),deformation,source_mix};
             (key,Some(host))
         }else{
             let Some(source)=prepared.image else{return false;};
@@ -379,7 +452,7 @@ impl RuntimeTraceApi {
             .collect::<Vec<_>>();
         let revisions = bindings
             .iter()
-            .map(|(id, _)| self.graph_image_revision(&self.graph_resources[id].key))
+            .map(|(id, _)| {let key=self.graph_resources[id].key.clone();let revision=self.graph_image_revision(&key);(key,revision)})
             .collect();
         self.native_mode6_rasters.insert(
             object,
@@ -473,6 +546,189 @@ mod tests {
             assert_eq!(snapshot::take_raster_error().as_deref(),Some("Unqualified native Sprite mode6 reference or source roles"));
             assert!(!api.graph_images.contains_key(&format!("runtime:sprite-mode6:{sprite}")));
         }
+    }
+
+    #[test]
+    fn strict_native_mode6_deforms_the_shared_virtual_source_before_projection(){
+        for format in [1,2]{
+            let manager=ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            let mut api=RuntimeTraceApi::new(manager);
+            api.native_host_plan_enabled=true;api.native_renderer_bgi_16562=true;api.screen_width=20;api.screen_height=20;
+            let call=|api:&mut RuntimeTraceApi,group,id,args:&[i32]|GraphApi::call_graph(api,&mut NativeCallFrame::new(
+                NativeOpcode{group,id},args.iter().copied().map(Value::Int).collect())).unwrap();
+            let source=DecodedImage{width:6,height:5,rgba:(0..30).flat_map(|i|[(17*i+5) as u8,(201-5*i) as u8,(11*i+3) as u8,(31*i+13) as u8]).collect()};
+            api.store_runtime_bitmap(1300,source.clone(),format);
+            let sprite=call(&mut api,0x90,0x50,&[]).as_i32();
+            let args=[sprite,-6*65536,-5*65536,0,1300,-1,0,-1,0,0,0,0,0,0,256,0,0,1,0,0];
+            call(&mut api,0x90,0x5d,&args);
+            // Actual native property setter plus documented rebuild.
+            call(&mut api,0x90,0x38,&[sprite,0x60,4<<16,32768]);
+            call(&mut api,0x90,0x38,&[sprite,0x41,0,0]);
+            call(&mut api,0x90,0x54,&[sprite,1]);api.sync_display_tree_from_runtime();
+            assert_eq!(snapshot::take_raster_error(),None);
+            let item=api.graph_draw_items().into_iter().find(|item|item.owner_object==Some(sprite)).unwrap();
+            let host=api.native_mode6_draw(&item).expect("shared virtual mode6 source");
+            assert_eq!(host.extent,[10,5]);assert_eq!([item.x,item.y],[2.0,5.0]);
+            assert_eq!(api.graph_images[&item.key],source);
+            let (extent,deform_revision)=host.deformation.unwrap();
+            let row_revision=host.row_revision;
+            assert_eq!(extent,[10,5]);
+            let key=NativePerspectiveReceipt::deform_key(sprite);
+            // The source calculation is authored integer 4-period sine:
+            // virtual width10, signed Q16 offsets [-2,-.5,-2,-3.5,-2].
+            let offsets=[-131072i32,-32768,-131072,-229376,-131072];
+            assert_eq!(api.graph_images[&key].rgba,offsets.into_iter().flat_map(i32::to_le_bytes).collect::<Vec<_>>());
+            let mut virtual_image=DecodedImage{width:10,height:5,rgba:vec![0;10*5*4]};
+            let raw=|x:i32,y:usize|-> [i32;4]{
+                if !(0..6).contains(&x){return [0;4];}
+                std::array::from_fn(|lane|i32::from(source.rgba[(y*6+x as usize)*4+lane]))
+            };
+            for (y,offset) in offsets.into_iter().enumerate(){for x in 0..10{
+                let left=x+(offset>>16);let fraction=(offset>>12)&15;
+                let a=raw(left,y);let b=raw(left+1,y);
+                let mut p:[u8;4]=std::array::from_fn(|lane|((a[lane]*(16-fraction)+b[lane]*fraction)>>4) as u8);
+                // Original native RGB1 virtual samples are promoted only
+                // in the projector's format1 branch; ARGB2 keeps row alpha.
+                if format==1{p[3]=255;}
+                let at=(y*10+x as usize)*4;virtual_image.rgba[at..at+4].copy_from_slice(&p);
+            }}
+            let mut expected=DecodedImage{width:20,height:20,rgba:[0,0,0,255].repeat(400)};
+            assert!(crate::runtime::bitmap_blend::blit_mode(&mut expected,1,&virtual_image,2,2,5,1,0));
+            for pixel in expected.rgba.chunks_exact_mut(4){pixel[3]=255;}
+            call(&mut api,0x90,0x11,&[1301,20,20,1]);
+            assert_eq!(call(&mut api,0x91,0x05,&[1301,0,0,32767]),Value::Int(0));
+            assert_eq!(api.graph_bitmap_pixels(1301).unwrap().rgba,expected.rgba);
+            call(&mut api,0x90,0x34,&[sprite,27]);
+            api.sync_display_tree_from_runtime();
+            assert_eq!(api.graph_image_revision(&key),deform_revision);
+            assert_eq!(api.graph_image_revision(&NativePerspectiveReceipt::row_key(sprite)),row_revision);
+            call(&mut api,0x90,0x38,&[sprite,0x43,0,25*65536]);
+            call(&mut api,0x90,0x35,&[sprite,0]);api.sync_display_tree_from_runtime();
+            assert_eq!(api.graph_image_revision(&key),deform_revision);
+            assert_ne!(api.graph_image_revision(&NativePerspectiveReceipt::row_key(sprite)),row_revision);
+            api.store_runtime_bitmap(1300,source.clone(),format);api.tick_mode6_rasters();
+            assert!(!api.graph_images.contains_key(&key));
+            assert!(!api.graph_images.contains_key(&NativePerspectiveReceipt::row_key(sprite)));
+        }
+    }
+
+    #[test]
+    fn strict_native_mode6_two_live_rgb_roles_and_immediate_capture(){
+        let manager=ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.native_renderer_bgi_16562=true;
+        api.screen_width=20;api.screen_height=20;
+        let call=|api:&mut RuntimeTraceApi,group,id,args:&[i32]|GraphApi::call_graph(api,&mut NativeCallFrame::new(
+            NativeOpcode{group,id},args.iter().copied().map(Value::Int).collect())).unwrap();
+        let primary=DecodedImage{width:6,height:5,rgba:(0..30).flat_map(|i|[(17*i+5) as u8,(201-5*i) as u8,(11*i+3) as u8,255]).collect()};
+        let secondary=DecodedImage{width:6,height:5,rgba:(0..30).flat_map(|i|[(193-7*i) as u8,(17+11*i) as u8,(220-5*i) as u8,255]).collect()};
+        let mutated=DecodedImage{width:6,height:5,rgba:[200,20,40,255].repeat(30)};
+        api.store_runtime_bitmap(1300,primary.clone(),1);api.store_runtime_bitmap(1302,secondary.clone(),1);
+        let sprite=call(&mut api,0x90,0x50,&[]).as_i32();
+        let mut args=[sprite,-6*65536,-5*65536,0,1300,1302,0,3,0,0,0,0,0,0,256,0,0,1,0,0];
+        call(&mut api,0x90,0x5d,&args);call(&mut api,0x90,0x54,&[sprite,1]);api.sync_display_tree_from_runtime();
+        assert_eq!(snapshot::take_raster_error(),None);
+        let rows=NativePerspectiveReceipt::row_key(sprite);
+        let row_revision=api.graph_image_revision(&rows);
+        call(&mut api,0x90,0x11,&[1301,20,20,1]);
+        // Independent exact signed Q8 source interpolation, optional Q4
+        // virtual row samples, then identity projective raster and opaque
+        // RGBX capture. No call to the production perspective sampler.
+        let expected=|peer:&DecodedImage,mix:i32,deform:bool|{
+            let mut result=[0,0,0,255].repeat(400);
+            let mixed:Vec<u8>=primary.rgba.iter().zip(&peer.rgba).map(|(&a,&b)|
+                ((i32::from(a)*(256-mix)+i32::from(b)*mix)>>8) as u8).collect();
+            let tap=|x:i32,y:usize,c:usize|if (0..6).contains(&x){i32::from(mixed[(y*6+x as usize)*4+c])}else{0};
+            let offsets=[-131072i32,-32768,-131072,-229376,-131072];
+            let width=if deform{10}else{6};let x0=if deform{2}else{4};
+            for y in 0..5{for x in 0..width{for c in 0..3{
+                let value=if deform{let n=offsets[y];let l=x as i32+(n>>16);let f=(n>>12)&15;
+                    (tap(l,y,c)*(16-f)+tap(l+1,y,c)*f)>>4
+                }else{tap(x as i32,y,c)};
+                result[((y+5)*20+x+x0)*4+c]=value as u8;
+            }}}
+            result
+        };
+        let capture=|api:&mut RuntimeTraceApi,peer:&DecodedImage,mix:i32,deform:bool|{
+            assert_eq!(call(api,0x91,0x05,&[1301,0,0,32767]),Value::Int(0));
+            assert_eq!(api.graph_bitmap_pixels(1301).unwrap().rgba,expected(peer,mix,deform));
+        };
+        for mix in [0,1,27,128,255,256]{
+            call(&mut api,0x90,0x35,&[sprite,mix]);api.sync_display_tree_from_runtime();
+            let item=api.graph_draw_items().into_iter().find(|item|item.owner_object==Some(sprite)).unwrap();
+            let receipt=api.native_mode6_draw(&item).expect("qualified live RGB1 pair");
+            assert_eq!(receipt.source_mix.as_ref().unwrap().2,mix as u16);assert_eq!(receipt.row_revision,row_revision);
+            assert_eq!(api.graph_images[&receipt.key],primary);assert_eq!(api.graph_images[&receipt.source_mix.as_ref().unwrap().0],secondary);
+            capture(&mut api,&secondary,mix,false);
+        }
+        call(&mut api,0x90,0x38,&[sprite,0x60,4<<16,32768]);
+        call(&mut api,0x90,0x38,&[sprite,0x41,0,0]);call(&mut api,0x90,0x35,&[sprite,128]);api.sync_display_tree_from_runtime();
+        capture(&mut api,&secondary,128,true);
+        let row_revision=api.graph_image_revision(&rows);
+        // Actual same-step mutation through Graph90 then Graph91, before
+        // the runtime's ordinary update phase, retains the source roles.
+        call(&mut api,0x90,0x13,&[1302,0x00c81428]);capture(&mut api,&mutated,128,true);
+        assert_eq!(api.graph_image_revision(&rows),row_revision);
+        args[5]=1300;args[6]=128;call(&mut api,0x90,0x5d,&args);call(&mut api,0x90,0x54,&[sprite,1]);api.sync_display_tree_from_runtime();
+        let item=api.graph_draw_items().into_iter().find(|item|item.owner_object==Some(sprite)).unwrap();
+        let receipt=api.native_mode6_draw(&item).unwrap();assert_eq!(receipt.source_mix.as_ref().unwrap().0,receipt.key);
+        let deformed=receipt.deformation.is_some();
+        capture(&mut api,&primary,128,deformed);
+        args[5]=1302;args[6]=27;call(&mut api,0x90,0x5d,&args);call(&mut api,0x90,0x54,&[sprite,1]);api.sync_display_tree_from_runtime();
+        api.store_runtime_bitmap(1302,secondary,1);api.tick_mode6_rasters();
+        assert!(!api.graph_layers.contains_key(&sprite));assert!(!api.graph_images.contains_key(&rows));
+        assert!(!api.graph_images.contains_key(&NativePerspectiveReceipt::deform_key(sprite)));
+    }
+
+    #[test]
+    fn strict_native_mode6_selected_dual_mip_retains_both_source_pyramids_until_actual_invalidation(){
+        let manager=ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.native_renderer_bgi_16562=true;
+        api.screen_width=20;api.screen_height=20;
+        let call=|api:&mut RuntimeTraceApi,group,id,args:&[i32]|GraphApi::call_graph(api,&mut NativeCallFrame::new(
+            NativeOpcode{group,id},args.iter().copied().map(Value::Int).collect())).unwrap();
+        let a=DecodedImage{width:6,height:5,rgba:(0..30).flat_map(|i|[(17*i+5) as u8,(201-5*i) as u8,(11*i+3) as u8,255]).collect()};
+        let b=DecodedImage{width:6,height:5,rgba:(0..30).flat_map(|i|[(193-7*i) as u8,(17+11*i) as u8,(220-5*i) as u8,255]).collect()};
+        let changed=DecodedImage{width:6,height:5,rgba:[200,20,40,255].repeat(30)};
+        api.store_runtime_bitmap(1300,a.clone(),1);api.store_runtime_bitmap(1302,b.clone(),1);
+        let sprite=call(&mut api,0x90,0x50,&[]).as_i32();
+        let args=[sprite,-6*65536,-5*65536,0,1300,1302,128,3,0,0,0,0,0,0,256,0,0,1,0,0];
+        call(&mut api,0x90,0x5d,&args);call(&mut api,0x90,0x54,&[sprite,1]);
+        call(&mut api,0x90,0x13,&[1302,0x00c81428]);
+        call(&mut api,0x91,0x33,&[sprite,-6*65536,-5*65536,256*65536]);
+        api.sync_display_tree_from_runtime();assert_eq!(snapshot::take_raster_error(),None);
+        let first_key=format!("runtime:sprite-mode5-dual:{sprite}:primary");let second_key=format!("runtime:sprite-mode5-dual:{sprite}:secondary");
+        let half=|raw:&DecodedImage|{
+            let mut bytes=Vec::new();for y in 0..3{for x in 0..3{for lane in 0..4{
+                let sample=|xx:usize,yy:usize|u16::from(raw.rgba[(yy*6+xx)*4+lane]);
+                let t=2*y;let d=(t+1).min(4);let l=2*x;let r=l+1;
+                let lv=(sample(l,t)+sample(l,d)+1)/2;let rv=(sample(r,t)+sample(r,d)+1)/2;
+                bytes.push(((lv+rv+1)/2) as u8);
+            }}}bytes
+        };
+        assert_eq!(api.graph_images[&first_key].rgba,half(&a));assert_eq!(api.graph_images[&second_key].rgba,half(&b));
+        let old_revision=api.graph_image_revision(&second_key);
+        call(&mut api,0x90,0x11,&[1301,20,20,1]);
+        let expected=|peer:&DecodedImage|{
+            let aa=half(&a);let bb=half(peer);let mut out=[0,0,0,255].repeat(400);
+            for y in 0..3{for x in 0..3{for lane in 0..3{
+                let i=(y*3+x)*4+lane;out[((y+5)*20+x+4)*4+lane]=((u16::from(aa[i])+u16::from(bb[i]))/2) as u8;
+            }}}out
+        };
+        assert_eq!(call(&mut api,0x91,0x05,&[1301,0,0,32767]),Value::Int(0));
+        assert_eq!(api.graph_bitmap_pixels(1301).unwrap().rgba,expected(&b));
+        // Same source generation, live raw change was deliberately not a
+        // mip edit; only the actual explicit 90:53 update advances it.
+        assert_eq!(api.graph_image_revision(&second_key),old_revision);
+        call(&mut api,0x90,0x53,&[sprite,0,0,6,5]);
+        assert_eq!(api.graph_images[&second_key].rgba,half(&changed));
+        assert_ne!(api.graph_image_revision(&second_key),old_revision);
+        assert_eq!(call(&mut api,0x91,0x05,&[1301,0,0,32767]),Value::Int(0));
+        assert_eq!(api.graph_bitmap_pixels(1301).unwrap().rgba,expected(&changed));
+        api.store_runtime_bitmap(1302,b,1);api.tick_mode6_rasters();
+        assert!(!api.graph_layers.contains_key(&sprite));assert!(!api.graph_images.contains_key(&first_key));assert!(!api.graph_images.contains_key(&second_key));
+        assert!(!api.projected_bindings_current(sprite)); // actual stale generation fence retained
     }
 
     #[test]

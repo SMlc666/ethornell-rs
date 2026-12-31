@@ -471,15 +471,30 @@ pub(crate) fn native_row_texture(spans:Option<&Spans>,extent:[u32;2])->Result<De
 /// Only actual script bitmap capture materializes the exact intermediate
 /// on CPU; ordinary display receives the bounded coefficients instead.
 pub(crate) fn native_replace_capture(source:&DecodedImage,region:[u32;4],source_format:i32,extent:[u32;2],
-    spans:Option<&Spans>)->DecodedImage{
+    spans:Option<&Spans>,deformation:Option<([u32;2],&DecodedImage)>,source_mix:Option<(u16,&DecodedImage)>)->DecodedImage{
     let [w,h]=extent;let [sx,sy,sw,sh]=region;
     let mut result=DecodedImage{width:w,height:h,rgba:vec![0;w as usize*h as usize*4]};
     let Some(spans)=spans else{return result;};
     let Some(first)=spans.rows.first() else{return result;};
-    let fetch=|x:i32,y:i32|{
+    let raw_fetch=|x:i32,y:i32|{
         if x<0||y<0||x>=sw as i32||y>=sh as i32{return [0;4];}
         let i=((sy as usize+y as usize)*source.width as usize+sx as usize+x as usize)*4;
-        let mut p:[i32;4]=std::array::from_fn(|c|i32::from(source.rgba[i+c]));
+        std::array::from_fn(|c|{
+            let primary=i32::from(source.rgba[i+c]);
+            if let Some((mix,secondary))=source_mix{
+                primary+(((i32::from(secondary.rgba[i+c])-primary)*i32::from(mix))>>8)
+            }else{primary}
+        })
+    };
+    let fetch=|x:i32,y:i32|{
+        let [vw,vh]=deformation.map_or([sw,sh],|(extent,_)|extent);
+        if x<0||y<0||x>=vw as i32||y>=vh as i32{return [0;4];}
+        let mut p=if let Some((_,table))=deformation{
+            let at=y as usize*4;let offset=i32::from_le_bytes(table.rgba[at..at+4].try_into().unwrap());
+            let left=x+(offset>>16);let fraction=(offset>>12)&15;
+            let a=raw_fetch(left,y);let b=raw_fetch(left+1,y);
+            std::array::from_fn(|c|a[c]+(((b[c]-a[c])*fraction)>>4))
+        }else{raw_fetch(x,y)};
         if source_format==1{p[3]=255;}
         p
     };
