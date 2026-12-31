@@ -464,6 +464,24 @@ api-set = "amachoco"
     }
 
     fn neutral_effector_program(background:bool,edge:Option<i32>,radius:i32)->Vec<u8>{
+        let effects=edge.map(|edge|vec![(edge,radius)]).unwrap_or_default();
+        gradient_effector_program(background,&effects)
+    }
+
+    fn gradient_effector_program(background:bool,effects:&[(i32,i32)])->Vec<u8>{
+        let effects=effects.iter().map(|&(edge,radius)|(0x66,vec![edge,radius])).collect::<Vec<_>>();
+        prefix_effector_program(background,&effects)
+    }
+
+    fn prefix_effector_program(background:bool,effects:&[(u8,Vec<i32>)])->Vec<u8>{
+        prefix_effector_program_tail(background,effects,&[])
+    }
+
+    fn prefix_effector_program_tail(background:bool,effects:&[(u8,Vec<i32>)],tail:&[(u8,u8,Vec<i32>)])->Vec<u8>{
+        prefix_effector_program_sections(background,effects,&[],tail)
+    }
+
+    fn prefix_effector_program_sections(background:bool,effects:&[(u8,Vec<i32>)],prelude:&[(u8,u8,Vec<i32>)],tail:&[(u8,u8,Vec<i32>)])->Vec<u8>{
         let mut bp=vec![];
         let mut call=|group:u8,id:u8,args:&[i32]|{
             for &v in args {
@@ -485,11 +503,15 @@ api-set = "amachoco"
             call(0x90,0x46,&[10,0,4]);
         }
         else { call(0x91,0x40,&[0,0,10,0,0,0,65536,65536,0]); }
-        if let Some(edge)=edge {
+        for (group,op,args) in prelude{call(*group,*op,args);}
+        for (index,(op,parameters)) in effects.iter().enumerate(){
             call(0x91,0x60,&[]);
-            call(0x91,0x66,&[0x91000000u32 as i32,edge,radius,100]);
+            let mut args=vec![(0x91000000u32+index as u32) as i32];args.extend(parameters);
+            args.push(100+index as i32);call(0x91,*op,&args);
         }
-        call(0x80,0x5f,&[]); call(0x80,0x5f,&[]);
+        call(0x80,0x5f,&[]);
+        for (group,op,args) in tail{call(*group,*op,args);}
+        call(0x80,0x5f,&[]);
         bp.push(0x17);bp
     }
 
@@ -525,6 +547,363 @@ api-set = "amachoco"
             assert_eq!(traces[0].1[0].0,if background{[800,600]}else{[3,2]});
         }}
         assert!(differences.is_empty(),"neutral effector replaced or changed a native prefix: {differences:?}");
+    }
+
+    #[test]
+    fn ordinary_current_nonzero_effector_retains_native_prefix_for_gpu_gradient(){
+        // A real generated normal raw BackGRD prefix requires current
+        // H0/1 gradient to consume the already-rendered target, not
+        // replace it with a precomposited CPU screen texture.
+        let version=Some((656,2,Some(72)));
+        let trace_plan=|effects:&[(i32,i32)]|{
+            let mut game=versioned_session(&gradient_effector_program(true,effects),version);
+            let trace=Rc::new(RefCell::new(Trace::default()));
+            game.enable_render_plan(Box::new(Sink(trace.clone()))).unwrap();
+            game.step(0).unwrap();game.step(16_000_000).unwrap();
+            let plan=game.take_render_plan().expect("ordinary current nonzero gradient plan");
+            assert!(game.take_frame().is_none());
+            let unsupported=plan.has_unrecovered_blend();
+            (plan.commands().to_vec(),unsupported,plan.textures().to_vec(),trace.borrow().next)
+        };
+        let (prefix,unsupported,textures,uploads)=trace_plan(&[]);assert!(!unsupported);
+        let mut failures=Vec::new();
+        for edge in [0,1]{for radius in [1,7,255,256]{
+            let (actual,unsupported,actual_textures,actual_uploads)=trace_plan(&[(edge,radius)]);
+            let retained=actual.get(..prefix.len())==Some(prefix.as_slice())&&actual_textures==textures&&actual_uploads==uploads;
+            // An effect must operate on the actual target at this
+            // sequence point; another DrawTexture would be the old
+            // CPU-generated full-screen bitmap and cannot prove that.
+            let target_local=actual.last().is_some_and(|command|
+                matches!(command.draw,ethornell_vm::render::RenderCommand::NativeRgbxPrefixGradient{radius:r,clamp_edges,..}
+                    if r==radius as u16&&clamp_edges==(edge==1))&&command.blend.is_none());
+            if unsupported||!retained||actual.len()!=prefix.len()+1||!target_local{
+                failures.push((edge,radius,unsupported,retained,target_local,actual.len(),prefix.len()));
+            }
+        }}
+        assert!(failures.is_empty(),"current ordinary nonzero gradient requires actual main GPU prefix: {failures:?}");
+        let (actual,unsupported,actual_textures,actual_uploads)=trace_plan(&[(1,7),(0,1)]);
+        assert!(!unsupported&&actual_textures==textures&&actual_uploads==uploads);
+        assert_eq!(actual.get(..prefix.len()),Some(prefix.as_slice()));
+        assert_eq!(actual.len(),prefix.len()+2);
+        assert!(matches!(actual[prefix.len()].draw,ethornell_vm::render::RenderCommand::NativeRgbxPrefixGradient{radius:7,clamp_edges:true,..}));
+        assert!(matches!(actual[prefix.len()+1].draw,ethornell_vm::render::RenderCommand::NativeRgbxPrefixGradient{radius:1,clamp_edges:false,..}));
+    }
+
+    #[test]
+    fn ordinary_current_affine_effector_requires_partition_stable_target_operation(){
+        let source=|params:&[(u8,Vec<i32>)]|{
+            let mut game=versioned_session(&prefix_effector_program(true,params),Some((656,2,Some(72))));
+            let trace=Rc::new(RefCell::new(Trace::default()));
+            game.enable_render_plan(Box::new(Sink(trace.clone()))).unwrap();
+            game.step(0).unwrap();game.step(16_000_000).unwrap();
+            assert!(game.take_frame().is_none());game.take_render_plan().expect("ordinary affine native plan")
+        };
+        let baseline=source(&[]);
+        for (anchor,scale,filter) in [(399<<16,65536,0),(400<<16,131072,1)] {
+            let actual=source(&[(0x68,vec![anchor,300<<16,0,65536,scale,filter,256])]);
+            assert_eq!(actual.textures(),baseline.textures());
+            assert_eq!(actual.commands().len(),baseline.commands().len()+1);
+            let ethornell_vm::render::RenderCommand::NativeRgbxPrefixAffine{axis,..}=actual.commands().last().unwrap().draw else{panic!("typed affine target op absent")};
+            assert_eq!(axis.destination,[0,0,800,600]);assert_eq!(axis.bilinear_q4,filter!=0);
+            assert_eq!(axis.start_q16,if scale==65536{[-65536,0]}else{[0,150*65536]});
+            assert_eq!(axis.step_x_q16,[65536,0]);assert_eq!(axis.step_y_q16,[0,if scale==65536{65536}else{32768}]);
+        }
+        // Native fully covered integral full-turn route is a true prefix identity.
+        for angle in [0,360<<16,-(360<<16)]{
+            let actual=source(&[(0x68,vec![400<<16,300<<16,angle,65536,65536,1,256])]);
+            assert_eq!(actual.commands(),baseline.commands());assert_eq!(actual.textures(),baseline.textures());
+        }
+        // The real current worker stripe start differs for this rotation;
+        // no global single-band approximation or falsely successful CPU raster.
+        for parameters in [vec![400<<16,300<<16,45<<16,65536,65536,1,256],
+            vec![400<<16,301<<16,-(360<<16),65536,65536,1,256]]{
+            let params=[(0x68,parameters)];
+            let mut game=versioned_session(&prefix_effector_program(true,&params),Some((656,2,Some(72))));
+            game.enable_render_plan(Box::new(Sink(Rc::new(RefCell::new(Trace::default()))))).unwrap();
+            let result=game.step(0).and_then(|()|game.step(16_000_000));
+            assert!(result.is_err());assert!(game.take_frame().is_none());
+        }
+    }
+
+    #[test]
+    fn ordinary_current_prefix_live_radius_changes_without_cpu_image_revision(){
+        let owner=0x91000000u32 as i32;
+        let tail=[(0x90,0x32,vec![owner,3]),(0x80,0x5f,vec![]),
+            (0x90,0x32,vec![owner,3]),(0x80,0x5f,vec![]),
+            (0x90,0x32,vec![owner,1]),(0x80,0x5f,vec![])];
+        let bp=prefix_effector_program_tail(true,&[(0x66,vec![1,7])],&tail);
+        let trace=Rc::new(RefCell::new(Trace::default()));
+        let mut game=versioned_session(&bp,Some((656,2,Some(72))));
+        game.enable_render_plan(Box::new(Sink(trace.clone()))).unwrap();
+        let mut radii=Vec::new();
+        for time in [0,16_000_000,32_000_000,48_000_000,64_000_000,80_000_000,96_000_000]{
+            game.step(time).unwrap();
+            if let Some(plan)=game.take_render_plan(){
+                assert_eq!(plan.textures().len(),1);
+                for c in plan.commands(){if let ethornell_vm::render::RenderCommand::NativeRgbxPrefixGradient{radius,..}=c.draw{radii.push(radius);}}
+            }
+            assert!(game.take_frame().is_none());
+        }
+        assert_eq!(radii,[7,3,1],"actual ordinary radius changes must update same typed prefix");
+    }
+
+    #[test]
+    fn ordinary_current_prefix_live_affine_progress_preserves_source_owner(){
+        let owner=0x91000000u32 as i32;
+        let tail=[(0x90,0x38,vec![owner,0x82,65536,0]),(0x80,0x5f,vec![]),
+            (0x90,0x35,vec![owner,256]),(0x80,0x5f,vec![]),
+            (0x90,0x35,vec![owner,256]),(0x80,0x5f,vec![]),
+            (0x90,0x35,vec![owner,0]),(0x80,0x5f,vec![])];
+        let bp=prefix_effector_program_tail(true,&[(0x68,vec![399<<16,300<<16,0,65536,65536,0,256])],&tail);
+        let trace=Rc::new(RefCell::new(Trace::default()));
+        let mut game=versioned_session(&bp,Some((656,2,Some(72))));
+        game.enable_render_plan(Box::new(Sink(trace.clone()))).unwrap();
+        let mut axes=Vec::new();
+        for time in [0,16_000_000,32_000_000,48_000_000,64_000_000,80_000_000,96_000_000,112_000_000]{
+            game.step(time).unwrap();
+            if let Some(plan)=game.take_render_plan(){
+                assert_eq!(plan.textures().len(),1);
+                for c in plan.commands(){if let ethornell_vm::render::RenderCommand::NativeRgbxPrefixAffine{axis,..}=c.draw{axes.push(axis.step_x_q16);}}
+            }
+            assert!(game.take_frame().is_none());
+        }
+        assert_eq!(axes,[[65536,0],[32768,0],[65536,0]],"actual native coefficient only changes on the existing progress setter");
+    }
+
+    fn prefix_displacement_prelude(second_w:i32,second_h:i32)->Vec<(u8,u8,Vec<i32>)>{
+        vec![(0x90,0x11,vec![30,804,603,4]),(0x91,0x10,vec![30,2,-1,804,603]),
+            (0x90,0x11,vec![31,second_w,second_h,4]),(0x91,0x10,vec![31,-3,2,second_w,second_h])]
+    }
+
+    #[test]
+    fn ordinary_current_displacement_prefix_retains_exact_larger_native_maps(){
+        use ethornell_vm::render::RenderCommand;
+        let selected=|dual:bool,level:i32,linear:bool,extent:[i32;2]|{
+            let prelude=prefix_displacement_prelude(extent[0],extent[1]);
+            let parameters=[(0x65,vec![30,if dual{31}else{-1},level,i32::from(linear)])];
+            let bp=prefix_effector_program_sections(true,&parameters,&prelude,&[]);
+            let trace=Rc::new(RefCell::new(Trace::default()));
+            let mut game=versioned_session(&bp,Some((656,2,Some(72))));
+            game.enable_render_plan(Box::new(Sink(trace.clone()))).unwrap();
+            game.step(0).unwrap();game.step(16_000_000).unwrap();
+            let plan=game.take_render_plan().expect("actual current displacement typed plan");
+            assert!(!plan.has_unrecovered_blend()&&game.take_frame().is_none());
+            let identity=(!dual&&level==0)||(dual&&extent!=[804,603]);
+            if identity {
+                assert_eq!(plan.textures().len(),1);
+                assert!(!plan.commands().iter().any(|c|matches!(c.draw,RenderCommand::NativeRgbxPrefixDisplacement{..})));
+                return;
+            }
+            let RenderCommand::NativeRgbxPrefixDisplacement{displacement,..}=plan.commands().last().unwrap().draw else{panic!("native main map receipt absent")};
+            let mixed=dual&&level>0&&level<256;
+            assert_eq!(plan.textures().len(),if mixed{3}else{2});
+            assert_eq!(displacement.level,if dual&&level==0{256}else{level as u16});
+            assert_eq!(displacement.bilinear,linear);assert_eq!(displacement.second_texture.is_some(),mixed);
+            let trace=trace.borrow();
+            for (id,expected) in std::iter::once((displacement.map_texture,if dual&&level==256{[208,255,32,0]}else{[32,0,240,255]}))
+                .chain(displacement.second_texture.map(|id|(id,[208,255,32,0]))) {
+                let map=&trace.textures[&id].1;
+                assert_eq!([map.width,map.height],[804,603]);
+                assert!(map.rgba.chunks_exact(4).all(|p|p==expected),"actual raw map generation and operand order");
+            }
+        };
+        for dual in [false,true]{for linear in [false,true]{for level in [0,1,128,256]{
+            selected(dual,level,linear,[804,603]);
+            if dual{selected(dual,level,linear,[805,603]);}
+        }}}
+    }
+
+    #[test]
+    fn ordinary_current_displacement_prefix_live_map_generation_and_endpoint_owner(){
+        use ethornell_vm::render::RenderCommand;
+        let owner=0x91000000u32 as i32;
+        let prelude=prefix_displacement_prelude(804,603);
+        let tail=[(0x91,0x10,vec![31,4,0,804,603]),(0x80,0x5f,vec![]),
+            (0x91,0x10,vec![30,3,-2,804,603]),(0x80,0x5f,vec![]),
+            (0x90,0x12,vec![31]),(0x80,0x5f,vec![]),
+            (0x90,0x11,vec![31,804,603,4]),(0x91,0x10,vec![31,0,1,804,603]),(0x80,0x5f,vec![]),
+            (0x91,0x65,vec![owner,30,31,0,0,100]),(0x80,0x5f,vec![])];
+        let bp=prefix_effector_program_sections(true,&[(0x65,vec![30,31,0,0])],&prelude,&tail);
+        let trace=Rc::new(RefCell::new(Trace::default()));
+        let mut game=versioned_session(&bp,Some((656,2,Some(72))));
+        game.enable_render_plan(Box::new(Sink(trace.clone()))).unwrap();
+        let mut seen=Vec::new();
+        for i in 0..14{
+            game.step(i*16_000_000).unwrap();
+            if let Some(plan)=game.take_render_plan(){
+                let selected=plan.commands().iter().find_map(|c|if let RenderCommand::NativeRgbxPrefixDisplacement{displacement,..}=c.draw{
+                    assert_eq!(displacement.level,256);assert!(displacement.second_texture.is_none());
+                    Some(trace.borrow().textures[&displacement.map_texture].1.rgba[..4].to_vec())
+                }else{None});
+                assert_eq!(plan.textures().len(),if selected.is_some(){2}else{1});
+                if seen.last()!=Some(&selected){seen.push(selected);}
+            }
+            assert!(game.take_frame().is_none());
+        }
+        assert_eq!(seen,[Some(vec![32,0,240,255]),Some(vec![48,0,224,255]),None,Some(vec![48,0,224,255])],
+            "selected map mutation, stale unselected allocation, explicit rebinding");
+    }
+
+    #[test]
+    fn ordinary_current_displacement_qualifies_selected_generation_and_dual_alias(){
+        use ethornell_vm::render::RenderCommand;
+        let cases=[(vec![30,30,128,1],None,true),
+            (vec![30,31,0,0],Some(31),true),
+            (vec![30,-1,0,0],Some(30),true),
+            (vec![30,-1,128,0],Some(30),false),
+            (vec![30,31,256,0],Some(31),false),
+            (vec![30,31,128,1],Some(31),false)];
+        for (parameters,unqualified,accepted) in cases{
+            let mut prelude=prefix_displacement_prelude(804,603);
+            if let Some(map)=unqualified{prelude.push((0x91,0x11,vec![map,2]));}
+            let bp=prefix_effector_program_sections(true,&[(0x65,parameters.clone())],&prelude,&[]);
+            let mut game=versioned_session(&bp,Some((656,2,Some(72))));
+            game.enable_render_plan(Box::new(Sink(Rc::new(RefCell::new(Trace::default()))))).unwrap();
+            let result=game.step(0).and_then(|()|game.step(16_000_000));
+            assert_eq!(result.is_ok(),accepted,"only selected exact map generator admits raw displacement: {parameters:?}");
+            assert!(game.take_frame().is_none());
+            if accepted&&parameters[0]==parameters[1]{
+                let plan=game.take_render_plan().unwrap();
+                let RenderCommand::NativeRgbxPrefixDisplacement{displacement,..}=plan.commands().last().unwrap().draw else{panic!("dual alias must remain two-operand arithmetic")};
+                assert_eq!(displacement.second_texture,Some(displacement.map_texture));assert_eq!(plan.textures().len(),2);
+            }else if !accepted{assert!(game.take_render_plan().is_none());}
+        }
+    }
+
+    fn prefix_ripple_prelude(quarter:i32,map_mode:i32)->Vec<(u8,u8,Vec<i32>)>{
+        let mut calls=vec![(0x90,0x11,vec![30,800,600,6]),(0x92,0x00,vec![0,quarter,16,1,600])];
+        if map_mode==-1{calls.push((0x92,0x10,vec![30,1,400,300,16]));}
+        else if map_mode==-2{calls.push((0x92,0x10,vec![30,0,40000,0,16]));}
+        else{calls.push((0x92,0x11,vec![30,map_mode]));}
+        calls
+    }
+
+    #[test]
+    fn ordinary_current_ripple_prefix_uses_actual_owned_vector_and_wave_inputs(){
+        use ethornell_vm::render::RenderCommand;
+        let owner=0x91000000u32 as i32;
+        for (mode,filter,clip) in [(0,false,false),(0,true,true),(2,false,true),(3,true,false),(-1,true,true)]{
+            let prelude=prefix_ripple_prelude(4,mode);
+            // count 800 covers every observed format6 phase of the 800x600 allocation.
+            let tail=[(0x91,0x60,vec![]),(0x91,0x67,vec![owner,30,800,0,256,100]),
+                (0x90,0x38,vec![owner,255,i32::from(filter),0]),(0x91,0x0a,vec![0x80111600u32 as i32,i32::from(clip)]),
+                (0x80,0x5f,vec![])];
+            let bp=prefix_effector_program_sections(true,&[],&prelude,&tail);
+            let trace=Rc::new(RefCell::new(Trace::default()));
+            let mut game=versioned_session(&bp,Some((656,2,Some(72))));
+            game.enable_render_plan(Box::new(Sink(trace.clone()))).unwrap();
+            let mut observed=false;
+            for i in 0..5{
+                game.step(i*16_000_000).unwrap();
+                if let Some(plan)=game.take_render_plan(){
+                    if let Some(vector)=plan.commands().iter().find_map(|c|if let RenderCommand::NativeRgbxPrefixRipple{vector,..}=c.draw{Some(vector)}else{None}){
+                        observed=true;assert_eq!(plan.textures().len(),3);
+                        let bg=vector.background.unwrap();assert_eq!(bg.map_extent,[800,600]);assert_eq!(bg.source_translation,[0,0]);assert_eq!(bg.bilinear,filter);
+                        assert_eq!(vector.clip_xy,clip);assert_eq!(vector.wave_count,3200);
+                        let trace=trace.borrow();let map=&trace.textures[&vector.map_texture].1;let waves=&trace.textures[&vector.wave_texture].1;
+                        assert_eq!([map.width,map.height],[8192,118]);assert_eq!([waves.width,waves.height],[256,13]);
+                        let expected_map=if mode==-1{
+                            let mut bytes=Vec::new();bytes.extend((-19660i16).to_le_bytes());bytes.extend((-26213i16).to_le_bytes());bytes.extend([16,0,0,0]);bytes
+                        }else if mode==3{vec![0,0,255,127,0,0,0,0]}else{vec![255,127,0,0,0,0,0,0]};
+                        assert_eq!(&map.rgba[..8],expected_map.as_slice());
+                        let wave:Vec<_>=waves.rgba.chunks_exact(4).take(16).map(|p|i16::from_le_bytes([p[0],p[1]])).collect();
+                        assert_eq!(wave,[0,6,11,14,16,14,11,6,0,-6,-11,-14,-16,-14,-11,-6]);
+                    }
+                }
+                assert!(game.take_frame().is_none());
+            }
+            assert!(observed,"actual ordinary typed ripple absent");
+        }
+    }
+
+    #[test]
+    fn ordinary_current_ripple_owns_live_wave_window_and_map_generation(){
+        use ethornell_vm::render::RenderCommand;
+        let owner=0x91000000u32 as i32;
+        let prelude=prefix_ripple_prelude(4,0);
+        let tail=[(0x91,0x60,vec![]),(0x91,0x67,vec![owner,30,800,0,256,100]),(0x90,0x38,vec![owner,255,1,0]),(0x80,0x5f,vec![]),
+            (0x92,0x00,vec![0,4,28,1,600]),(0x80,0x5f,vec![]),
+            (0x90,0x38,vec![owner,256,1,128]),(0x80,0x5f,vec![]),
+            (0x91,0x0a,vec![0x80111600u32 as i32,1]),(0x80,0x5f,vec![]),
+            (0x92,0x11,vec![30,3]),(0x80,0x5f,vec![]),
+            (0x90,0x12,vec![30]),(0x80,0x5f,vec![]),
+            (0x90,0x11,vec![30,800,600,6]),(0x92,0x11,vec![30,3]),(0x80,0x5f,vec![]),
+            (0x91,0x67,vec![owner,30,800,0,256,100]),(0x80,0x5f,vec![])];
+        let bp=prefix_effector_program_sections(true,&[],&prelude,&tail);
+        let trace=Rc::new(RefCell::new(Trace::default()));
+        let mut game=versioned_session(&bp,Some((656,2,Some(72))));
+        game.enable_render_plan(Box::new(Sink(trace.clone()))).unwrap();
+        let mut seen=Vec::new();
+        for i in 0..22{
+            game.step(i*16_000_000).unwrap();
+            if let Some(plan)=game.take_render_plan(){
+                let visible=plan.commands().iter().find_map(|c|if let RenderCommand::NativeRgbxPrefixRipple{vector,..}=c.draw{
+                    assert_eq!(plan.textures().len(),3);assert!(vector.background.unwrap().bilinear);
+                    let trace=trace.borrow();let map=&trace.textures[&vector.map_texture].1;let waves=&trace.textures[&vector.wave_texture].1;
+                    let words:Vec<_>=waves.rgba.chunks_exact(4).take(4).map(|p|i16::from_le_bytes([p[0],p[1]])).collect();
+                    Some((vector.clip_xy,map.rgba[..4].to_vec(),words))
+                }else{None});
+                if seen.last()!=Some(&visible){seen.push(visible);}
+            }
+            assert!(game.take_frame().is_none());
+        }
+        let x=vec![255,127,0,0];let y=vec![0,0,255,127];let initial=vec![0,6,11,14];let changed=vec![-14,-13,-10,-5];
+        assert_eq!(seen,[None,Some((false,x.clone(),initial)),Some((false,x.clone(),changed.clone())),
+            Some((true,x,changed.clone())),Some((true,y.clone(),changed)),None,Some((true,y,vec![0,10,19,25]))],
+            "ordinary private owned wave refills, clip toggle, live map, stale no-write and rebinding");
+    }
+
+    #[test]
+    fn ordinary_current_ripple_refuses_unqualified_wave_or_filter(){
+        let owner=0x91000000u32 as i32;
+        for (quarter,filter,map_mode,count,expected) in [(4,None,0,800,false),(33,Some(1),0,800,false),
+            (4,Some(1),-2,800,false),(4,Some(1),0,1,false),(4,Some(1),0,800,true)]{
+            let prelude=prefix_ripple_prelude(quarter,map_mode);
+            let mut tail=vec![(0x91,0x60,vec![]),(0x91,0x67,vec![owner,30,count,0,256,100])];
+            if let Some(filter)=filter{tail.push((0x90,0x38,vec![owner,255,filter,0]));}
+            tail.push((0x80,0x5f,vec![]));
+            let bp=prefix_effector_program_sections(true,&[],&prelude,&tail);
+            let mut game=versioned_session(&bp,Some((656,2,Some(72))));
+            game.enable_render_plan(Box::new(Sink(Rc::new(RefCell::new(Trace::default()))))).unwrap();
+            let result=(0..5).try_for_each(|i|game.step(i*16_000_000));
+            assert_eq!(result.is_ok(),expected);
+            assert!(game.take_frame().is_none());
+        }
+    }
+
+    #[test]
+    fn ordinary_current_feedback_owner_epoch_and_retained_draw_cadence(){
+        use ethornell_vm::render::RenderCommand;
+        let owner=0x91000000u32 as i32;
+        let tail=[(0x91,0x00,vec![1]),(0x80,0x5f,vec![]),
+            (0x90,0x32,vec![owner,64]),(0x80,0x5f,vec![]),
+            (0x91,0x64,vec![owner,0]),(0x80,0x5f,vec![]),
+            (0x91,0x64,vec![owner,1]),(0x80,0x5f,vec![]),
+            (0x91,0x69,vec![owner,128,100]),(0x80,0x5f,vec![]),
+            (0x91,0x61,vec![owner]),(0x80,0x5f,vec![]),
+            (0x91,0x60,vec![]),(0x91,0x69,vec![owner,256,100]),(0x80,0x5f,vec![])];
+        let bp=prefix_effector_program_tail(true,&[(0x69,vec![128])],&tail);
+        let mut game=versioned_session(&bp,Some((656,2,Some(72))));
+        game.enable_render_plan(Box::new(Sink(Rc::new(RefCell::new(Trace::default()))))).unwrap();
+        let mut seen=Vec::new();let mut prior_scene=None;let mut retained=0;
+        for i in 0..20{
+            game.step(i*16_000_000).unwrap();
+            if let Some(plan)=game.take_render_plan(){
+                assert_eq!(plan.textures().len(),1);
+                let feedback=plan.commands().iter().find_map(|c|if let RenderCommand::NativeRgbxPrefixFeedback{owner:o,epoch,alpha,..}=c.draw{
+                    assert_eq!(o,owner);Some((epoch,alpha))
+                }else{None});
+                let roster=plan.feedback_owners().first().map(|&(o,epoch)|{assert_eq!(o,owner);epoch});
+                if plan.retained_scene(){assert_eq!(prior_scene,Some(plan.scene_sequence()));retained+=1;}
+                else{assert_eq!(plan.scene_sequence(),plan.sequence());prior_scene=Some(plan.scene_sequence());}
+                let state=(roster,feedback);
+                if seen.last()!=Some(&state){seen.push(state);}
+            }
+            assert!(game.take_frame().is_none());
+        }
+        assert!(retained>=1,"Graph91 retained present is not another feedback draw");
+        assert_eq!(seen,[(Some(1),Some((1,128))),(Some(1),Some((1,64))),(Some(1),None),(Some(1),Some((1,64))),
+            (Some(2),Some((2,128))),(None,None),(Some(3),Some((3,256)))]);
     }
 
     fn authored_rain_program(mask:Option<(i32,i32,i32)>,mutate:bool) -> Vec<u8> {

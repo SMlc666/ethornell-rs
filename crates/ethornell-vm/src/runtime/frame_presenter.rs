@@ -180,6 +180,13 @@ fn prepare_scene_frame(
     api.materialize_active_draw_images();
     let mut items = api.graph_output_draw_items();
     if api.native_host_plan_enabled {
+        let current_effect=api.native_renderer_bgi_16562&&items.iter().any(|item|
+            item.owner_object.is_some_and(|owner|api.native_effector_rasters.contains_key(&owner)));
+        if current_effect&&items.iter().any(|item|api.destination_reading_effect(item)&&
+            api.native_effector_main_gradient(item).is_none()&&api.native_effector_main_affine(item).is_none()
+            &&api.native_effector_main_displacement(item).is_none()&&api.native_effector_main_ripple(item).is_none()&&api.native_effector_main_feedback(item).is_none()){
+            return Err(EthornellError::UnsupportedFormat("unqualified native main Effector prefix or mixed destination-reading effects".into()));
+        }
         for item in &items {
             if api.current_rain_draw(item)&&api.native_rain_rgbx_parameter(item).is_none(){
                 return Err(EthornellError::UnsupportedFormat("unqualified native retained Rain screen".into()));
@@ -245,6 +252,15 @@ fn prepare_scene_frame(
     }
     items.extend(api.native_control_draw_items());
     for item in &items {
+        if api.native_effector_main_gradient(item).is_some_and(|(r,_)|r>0)||api.native_effector_main_affine(item).is_some()||api.native_effector_main_feedback(item).is_some(){continue;}
+        if let Some(displacement)=api.native_effector_main_displacement(item){
+            api.prepare_native_displacement_sources(displacement).ok_or_else(||EthornellError::UnsupportedFormat("native main displacement source absent".into()))?;
+            continue;
+        }
+        if let Some(ripple)=api.native_effector_main_ripple(item){
+            api.prepare_native_effector_ripple_inputs(ripple).ok_or_else(||EthornellError::UnsupportedFormat("native main ripple source or wave phase absent".into()))?;
+            continue;
+        }
         if !api.graph_images.contains_key(&item.key) {
             api.ensure_graph_image_materialized(&item.key);
         }
@@ -356,6 +372,25 @@ fn prepare_scene_frame(
     let image_for = |key: &str| planes.get(key).or_else(|| api.graph_images.get(key));
     let mut used = BTreeSet::new();
     for item in &items {
+        if api.native_effector_main_gradient(item).is_some_and(|(r,_)|r>0)||api.native_effector_main_affine(item).is_some()||api.native_effector_main_feedback(item).is_some(){continue;}
+        if let Some(displacement)=api.native_effector_main_displacement(item){
+            for bitmap in [displacement.map,displacement.other].into_iter().flatten(){
+                let (key,_)=api.graph_images.get_key_value(&RuntimeTraceApi::native_displacement_key(bitmap))
+                    .ok_or_else(||EthornellError::Other("native main displacement table absent".into()))?;
+                used.insert(key.as_str());
+            }
+            continue;
+        }
+        if let Some(ripple)=api.native_effector_main_ripple(item){
+            if let native_effector::NativeRippleSources::Draw{owner,..}=ripple{
+                for role in ["map","waves"]{
+                    let (key,_)=api.graph_images.get_key_value(&api.native_vector_input_key(owner,role))
+                        .ok_or_else(||EthornellError::Other("native main ripple table absent".into()))?;
+                    used.insert(key.as_str());
+                }
+            }
+            continue;
+        }
         if let Some(layers)=item.owner_object.and_then(|owner|backml.get(&owner)){
             if layers.clear_base{used.insert(item.key.as_str());}
             for layer in &layers.layers{used.insert(layer.key.as_str());}
@@ -567,6 +602,49 @@ fn compose_commands(
     }];
     let mut flattened_z = i32::MIN;
     for mut item in items {
+        if let Some((radius,clamp_edges))=api.native_effector_main_gradient(&item){
+            flattened_z=item.z.max(flattened_z);
+            if radius!=0{
+                commands.push(RenderCommand::NativeRgbxPrefixGradient{
+                    radius,clamp_edges,z:graph_render_z(flattened_z),
+                });
+            }
+            continue;
+        }
+        if let Some(axis)=api.native_effector_main_affine(&item){
+            flattened_z=item.z.max(flattened_z);
+            commands.push(RenderCommand::NativeRgbxPrefixAffine{axis,z:graph_render_z(flattened_z)});
+            continue;
+        }
+        if let Some(displacement)=api.native_effector_main_displacement(&item){
+            flattened_z=item.z.max(flattened_z);
+            let input=|id|textures.get(&RuntimeTraceApi::native_displacement_key(id)).map(|cached|cached.handle.id)
+                .ok_or_else(||EthornellError::Other("native main displacement texture absent".into()));
+            if let Some(map)=displacement.map{
+                commands.push(RenderCommand::NativeRgbxPrefixDisplacement{
+                    displacement:crate::render::shared::NativeRgbxDisplacement{map_texture:input(map)?,
+                        second_texture:displacement.other.map(input).transpose()?,level:displacement.level,bilinear:displacement.bilinear},
+                    z:graph_render_z(flattened_z),
+                });
+            }
+            continue;
+        }
+        if let Some(ripple)=api.native_effector_main_ripple(&item){
+            flattened_z=item.z.max(flattened_z);
+            if let native_effector::NativeRippleSources::Draw{owner,extent,wave_count,clip_xy,bilinear,..}=ripple{
+                let input=|role|textures.get(&api.native_vector_input_key(owner,role)).map(|cached|cached.handle.id)
+                    .ok_or_else(||EthornellError::Other("native main ripple texture absent".into()));
+                commands.push(RenderCommand::NativeRgbxPrefixRipple{vector:crate::render::shared::NativeRgbxVectorSample{
+                    map_texture:input("map")?,wave_texture:input("waves")?,wave_count,clip_xy,
+                    background:Some(crate::render::shared::NativeRgbxBackgroundVector{source_translation:[0,0],map_extent:extent,bilinear})},z:graph_render_z(flattened_z)});
+            }
+            continue;
+        }
+        if let Some((owner,epoch,alpha))=api.native_effector_main_feedback(&item){
+            flattened_z=item.z.max(flattened_z);
+            commands.push(RenderCommand::NativeRgbxPrefixFeedback{owner,epoch,alpha,z:graph_render_z(flattened_z)});
+            continue;
+        }
         if let Some(layers)=item.owner_object.and_then(|owner|backml.get(&owner)){
             flattened_z=item.z.max(flattened_z);
             let z=graph_render_z(flattened_z);

@@ -136,6 +136,9 @@ const GRAPH91_LANDSCAPE_SLOTS: u32 = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Graph91EffectorState {
+    /// Current native property255 explicitly sets the independent ripple filter.
+    pub ripple_filter:Option<bool>,
+    pub feedback_epoch:u64,
     pub enabled: bool,
     pub mode: i32,
     pub vector_maps: [i32; 2],
@@ -146,6 +149,8 @@ pub(super) struct Graph91EffectorState {
 impl Default for Graph91EffectorState {
     fn default() -> Self {
         Self {
+            ripple_filter:None,
+            feedback_epoch:0,
             enabled: true,
             mode: -1,
             vector_maps: [-1, -1],

@@ -109,13 +109,29 @@ impl NativeFixed16Raster {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn native_fixed16_inverse(dest:[i32;4],pivot_q16:[i32;2],offset:[f64;2],rotation:i32,scales:[u32;2],
     bilinear_q4:bool,source_format:u8,direct_alpha:bool,background_copy:bool)->Option<crate::render::shared::NativeRgbxFixed16Sample>{
+    native_fixed16_inverse_impl(dest,pivot_q16,offset,rotation,scales,bilinear_q4,source_format,direct_alpha,background_copy,false)
+}
+
+/// Current full-target inverse coefficients are worker-independent only
+/// if a fresh native band start agrees with the global fixed16 recurrence
+/// at every possible integer stripe boundary. Source dispatcher varies
+/// with the configured worker count; do not infer it from the host.
+pub(super) fn native_fixed16_partition_invariant(dest:[i32;4],pivot_q16:[i32;2],offset:[f64;2],rotation:i32,scales:[u32;2],
+    bilinear_q4:bool)->Option<crate::render::shared::NativeRgbxFixed16Sample>{
+    native_fixed16_inverse_impl(dest,pivot_q16,offset,rotation,scales,bilinear_q4,1,false,true,true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn native_fixed16_inverse_impl(dest:[i32;4],pivot_q16:[i32;2],offset:[f64;2],rotation:i32,scales:[u32;2],
+    bilinear_q4:bool,source_format:u8,direct_alpha:bool,background_copy:bool,partition_invariant:bool)->Option<crate::render::shared::NativeRgbxFixed16Sample>{
     if scales.contains(&0){return None;}
     let theta=-(f64::from(rotation)*std::f64::consts::PI/11_796_480.0);
     let cos=libm::cos(theta);let sin=libm::sin(theta);
     let inverse_x=65536.0/f64::from(scales[0]);let inverse_y=65536.0/f64::from(scales[1]);
     let [dx,dy]=offset;
-    let start=[(f64::from(pivot_q16[0])/65536.0+(dx*cos+dy*sin)*inverse_x)*65536.0,
+    let compile_start=|dy:f64|[(f64::from(pivot_q16[0])/65536.0+(dx*cos+dy*sin)*inverse_x)*65536.0,
         (f64::from(pivot_q16[1])/65536.0-(dx*sin-dy*cos)*inverse_y)*65536.0];
+    let start=compile_start(dy);
     let step_x=[inverse_x*cos*65536.0,inverse_y*sin*(-65536.0)];
     let perpendicular=theta+std::f64::consts::FRAC_PI_2;
     let step_y=[inverse_x*libm::cos(perpendicular)*(-65536.0),inverse_y*libm::sin(perpendicular)*65536.0];
@@ -127,8 +143,106 @@ pub(crate) fn native_fixed16_inverse(dest:[i32;4],pivot_q16:[i32;2],offset:[f64;
         let (a,b)=(i64::from(step_x[c])*x,i64::from(step_y[c])*y);let s=i64::from(start[c])+a;let q=s+b;
         if [a,b,s,q,q+32768].iter().any(|v|i32::try_from(*v).is_err()){return None;}
     }}}
+    // Actual current dispatcher never creates bands below 0xa00 pixels.
+    // Above that domain a worker may begin on any row; compare the
+    // source's freshly rounded origin using the same trig/scale state.
+    if partition_invariant&&i64::from(dest[2])*i64::from(dest[3])>=0xa00{
+        // A fully covered integral stripe can take the native raw copy
+        // fast path even when the whole translated target is clipped.
+        // Its integral copy origin must agree with the generic Q16
+        // coefficients too. Negative full turns can differ by one word.
+        if rotation.rem_euclid(360<<16)==0&&scales==[65536;2]
+            &&pivot_q16.iter().all(|v|v&65535==0){
+            let integer_start=[i64::from(pivot_q16[0])+(dx*65536.0) as i64,
+                i64::from(pivot_q16[1])+(dy*65536.0) as i64];
+            if integer_start[0]==0&&integer_start[1].unsigned_abs()<dest[3] as u64*65536
+                &&(start.map(i64::from)!=integer_start||step_x!=[65536,0]||step_y!=[0,65536]){
+                return None;
+            }
+        }
+        for row in 1..dest[3]{
+            let local=map(compile_start(dy+f64::from(row)))?;
+            if (0..2).any(|c|i64::from(local[c])!=i64::from(start[c])+i64::from(step_y[c])*i64::from(row)){return None;}
+        }
+    }
     Some(crate::render::shared::NativeRgbxFixed16Sample{destination:dest,start_q16:start,step_x_q16:step_x,step_y_q16:step_y,
         bilinear_q4,source_format,direct_alpha,kind:if background_copy{crate::render::shared::NativeFixed16Kind::BackgroundCopy}else{crate::render::shared::NativeFixed16Kind::Sprite},row_deform:None,source_mix:None,color_filters:None})
+}
+
+#[cfg(test)]
+#[test]
+fn native_current_prefix_affine_only_admits_exact_worker_independent_words(){
+    // Independent current native pure inverse callbacks on generated
+    // dimensions/transforms, including every possible native band start.
+    // No installed game or raw game assets supplied to this test.
+    let rows=[
+        (7u32,5u32,[31488, 51036, 5898240, 65536, -1],[162560, 51032, 0, 1, -65536, 0],true),
+        (801u32,601u32,[26349904, 19465278, 2949120, 98304, 98304],[23260507, -2160498, 30893, 30893, -30893, 30893],false),
+        (800u32,600u32,[26375948, 19543716, 2949120, 131072, 65536],[24058900, -12894949, 23170, 46340, -23170, 46340],false),
+        (127u32,79u32,[3936115, 2658668, 2949120, 98304, 131072],[3194659, 295279, 30893, 23170, -30893, 23170],false),
+        (800u32,600u32,[26195405, 19761434, -5898240, 131072, 98304],[16365005, 37237700, 0, -43690, 32768, 0],true),
+        (7u32,5u32,[331519, 126346, 0, 131072, 32768],[233215, -135798, 32768, 0, 0, 131072],true),
+        (7u32,5u32,[362723, 313785, 0, 98304, 131072],[231651, 248249, 43690, 0, 0, 32768],true),
+        (65u32,49u32,[2237998, 1516487, 11058735, 98304, -1],[3813895, 1516504, -42850, 0, -8528, 0],false),
+        (801u32,601u32,[26310052, 19789467, 0, -1, 65536],[26309651, 128667, 1, 0, 0, 65536],true),
+        (801u32,601u32,[26329343, 19844696, 0, 131072, 65536],[13222143, 183896, 32768, 0, 0, 65536],true),
+        (127u32,79u32,[4229171, 2609621, 9934527, 131072, -1],[6652955, 2609625, -28821, 0, -15590, 0],false),
+        (127u32,79u32,[4136937, 2413791, 0, 32768, -1],[-4120599, 2413751, 131072, 0, 0, 1],false),
+        (801u32,601u32,[26068227, 19482979, -7096559, 131072, -1],[20846462, 19483452, -10280, 0, 31113, 0],false),
+        (801u32,601u32,[26197170, 19558317, -4273150, 32768, 131072],[-31487782, 27334135, 54971, -29746, 118987, 13742],false),
+        (7u32,5u32,[216641, 69025, -5898240, 65536, 98304],[85569, 200097, 0, -43690, 65536, 0],true),
+        (7u32,5u32,[263133, 146019, -5898240, -1, 131072],[263130, 244323, 0, -32768, 1, 0],true),
+        (800u32,600u32,[26084377, 19471693, 5065946, 131072, 32768],[32792756, -40319022, 7203, 127865, -31966, 28815],false),
+        (65u32,49u32,[1918550, 1733545, 2949120, 32768, -1],[1177094, 1733505, 92681, 0, -92681, 0],false),
+        (7u32,5u32,[12495, -21482, 0, 98304, 131072],[-118577, -87018, 43690, 0, 0, 32768],true),
+        (800u32,600u32,[26082830, 19480240, 2949120, 32768, 131072],[16814639, 3260907, 92681, 23170, -92681, 23170],false),
+        (801u32,601u32,[26294265, 19542794, 2949120, 32768, 65536],[17026074, -12895871, 92681, 46340, -92681, 46340],false),
+        (127u32,79u32,[4215743, 2688176, 5898240, -1, 131072],[4215782, 623792, 0, 32768, -1, 0],false),
+        (801u32,601u32,[26294683, 19600210, 2949120, 98304, 98304],[23205286, -2025566, 30893, 30893, -30893, 30893],false),
+        (800u32,600u32,[26225049, 19695185, 0, 131072, -1],[13117849, 19694884, 32768, 0, 0, 1],false),
+        (65u32,49u32,[2105261, 1442326, 0, 98304, -1],[707159, 1442301, 43690, 0, 0, 1],false),
+        (801u32,601u32,[26123042, 19634225, 2949120, 98304, 32768],[23033645, -45243105, 30893, 92681, -30893, 92681],false),
+        (800u32,600u32,[26182987, 19760921, -5898240, -1, 131072],[26182686, 32868121, 0, -32768, 1, 0],false),
+        (800u32,600u32,[26244201, 19622251, -5898240, 65536, -1],[6583401, 19622651, 0, -1, 65536, 0],false),
+        (800u32,600u32,[26372434, 19483009, 0, -1, -1],[26372033, 19482708, 1, 0, 0, 1],false),
+        (65u32,49u32,[2069853, 1694334, -4765999, 98304, 32768],[653370, 4765164, 12975, -125158, 41719, 38926],false),
+        (801u32,601u32,[26300754, 19493612, 0, 65536, 98304],[86354, 6386412, 65536, 0, 0, 43690],false),
+        (800u32,600u32,[26198279, 19654517, 5898240, 65536, -1],[45859079, 19654116, 0, 1, -65536, 0],false),
+        (7u32,5u32,[155815, -23798, 5898240, 131072, 131072],[221351, -122102, 0, 32768, -32768, 0],true),
+        (65u32,49u32,[1903821, 1563853, 0, 98304, 98304],[505719, 515277, 43690, 0, 0, 43690],false),
+        (800u32,600u32,[26198376, 19813965, -5898240, 131072, 32768],[16367976, 72242765, 0, -131072, 32768, 0],true),
+        (800u32,600u32,[26245989, 19561996, -10291008, 98304, 32768],[37220923, 76227016, -40225, -51154, 17051, -120677],false),
+        (65u32,49u32,[1973341, 1408750, 5898240, -1, 131072],[1973365, 360174, 0, 32768, -1, 0],false),
+        (7u32,5u32,[157486, 283793, 5898240, 98304, -1],[244867, 283789, 0, 1, -43690, 0],true),
+        (127u32,79u32,[4291844, 2557777, -5898240, 98304, -1],[2587908, 2557840, 0, -1, 43690, 0],false),
+        (65u32,49u32,[1981428, 1699902, -5898240, 65536, 98304],[408563, 3098003, 0, -43690, 65536, 0],false),
+        (127u32,79u32,[4169661, 2497494, 0, 131072, 98304],[2105277, 793558, 32768, 0, 0, 43690],false),
+        (800u32,600u32,[26131383, 19798400, -5898240, 98304, -1],[13024183, 19798800, 0, -1, 43690, 0],false),
+        (801u32,601u32,[26089522, 19758387, 2949120, -1, 32768],[26089451, -45118943, 0, 92681, 0, 92681],false),
+        (800u32,600u32,[26395325, 19551258, 0, 65536, -1],[180925, 19550957, 65536, 0, 0, 1],false),
+        (800u32,600u32,[26244728, 19630741, 8079995, 98304, 32768],[46793519, -2610929, -23981, 109562, -36520, -71944],false),
+        (7u32,5u32,[174244, 249033, -5898240, 131072, 98304],[108708, 380105, 0, -43690, 32768, 0],true),
+        (801u32,601u32,[26054265, 19692187, -5898240, 32768, 98304],[-13267335, 37168453, 0, -43690, 131072, 0],false),
+        (127u32,79u32,[4172671, 2571765, 0, 65536, 65536],[43903, 15861, 65536, 0, 0, 65536],true),
+    ];
+    for (w,h,t,expected,stable) in rows{
+        let dest=[0,0,w as i32,h as i32];let pivot=[t[0],t[1]];
+        let offset=[-f64::from(w&!1)*0.5,-f64::from(h&!1)*0.5];
+        let scales=[t[3] as u32,t[4] as u32];
+        let a=native_fixed16_inverse(dest,pivot,offset,t[2],scales,true,1,false,true).unwrap();
+        let actual=[a.start_q16[0],a.start_q16[1],a.step_x_q16[0],a.step_x_q16[1],a.step_y_q16[0],a.step_y_q16[1]];
+        assert_eq!(actual,expected,"native inverse words {w}x{h} {t:?}");
+        assert_eq!(native_fixed16_partition_invariant(dest,pivot,offset,t[2],scales,true).is_some(),stable,
+            "native stripe independence {w}x{h} {t:?}");
+    }
+    // Native fully covered per-band fast-copy has integral Y=1, but
+    // the generic negative full-turn Q4 origin is 65535. Word stability
+    // alone would admit this real wrong frame.
+    let dest=[0,0,65,49];let pivot=[32<<16,25<<16];let offset=[-32.0,-24.0];
+    let axis=native_fixed16_inverse(dest,pivot,offset,-(360<<16),[65536;2],true,1,false,true).unwrap();
+    assert_eq!(axis.start_q16,[0,65535]);
+    assert!(native_fixed16_partition_invariant(dest,pivot,offset,-(360<<16),[65536;2],true).is_none());
+    assert!(native_fixed16_partition_invariant(dest,pivot,offset,0,[65536;2],true).is_some());
 }
 
 #[cfg(test)]

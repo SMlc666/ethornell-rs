@@ -96,6 +96,9 @@ pub struct HostRenderPlan {
     sequence: u64,
     size: [u32; 2],
     forced: bool,
+    retained_scene:bool,
+    scene_sequence:u64,
+    feedback_owners:Arc<[(i32,u64)]>,
     raster_wait: bool,
     commands: Arc<[HostPlanCommand]>,
     textures: Arc<[HostPlanTexture]>,
@@ -114,6 +117,10 @@ impl HostRenderPlan {
     pub fn forced(&self) -> bool {
         self.forced
     }
+    pub fn retained_scene(&self)->bool{self.retained_scene}
+    pub fn scene_sequence(&self)->u64{self.scene_sequence}
+    /// Complete configured feedback owner roster, including hidden owners.
+    pub fn feedback_owners(&self)->&[(i32,u64)]{&self.feedback_owners}
     pub fn raster_wait(&self) -> bool {
         self.raster_wait
     }
@@ -305,6 +312,10 @@ impl PacketPresenter {
         sequence: u64,
     ) -> Result<Option<HostRenderPlan>> {
         self.forced = false;
+        let feedback_owners=api.native_feedback_owners();
+        if !feedback_owners.is_empty()&&api.active_global_movie_handle().is_some_and(|handle|api.graph_effects.state(handle)==0){
+            return Err(error("native feedback history with global movie requires independent owner synchronization"));
+        }
         let size = [
             api.screen_width.max(1) as u32,
             api.screen_height.max(1) as u32,
@@ -320,7 +331,7 @@ impl PacketPresenter {
             &mut self.scene,
         )?;
         let packet = if let Some(commands) = commands {
-            self.lower_commands(commands, font, fallback, size, sequence)?
+            self.lower_commands(commands, font, fallback, size, sequence,feedback_owners)?
         } else if self.forced {
             // Graph91:00 may present the already retained scene without
             // consuming a scene refresh. Do not fabricate a texture revision.
@@ -333,6 +344,7 @@ impl PacketPresenter {
             }
             packet.sequence = sequence;
             packet.forced = true;
+            packet.retained_scene=true;
             packet.raster_wait = self.raster_wait;
             packet
         } else {
@@ -349,6 +361,7 @@ impl PacketPresenter {
         fallback: &FontFallback,
         size: [u32; 2],
         sequence: u64,
+        feedback_owners:Vec<(i32,u64)>,
     ) -> Result<HostRenderPlan> {
         let active_text = commands
             .iter()
@@ -385,9 +398,55 @@ impl PacketPresenter {
         }
         let mut lowered = Vec::with_capacity(commands.len());
         let mut used = BTreeSet::new();
+        let mut used_feedback=BTreeSet::new();
         for cmd in commands {
             let (draw, blend, rasterized_text) = match cmd {
                 RenderCommand::Clear { .. } => (cmd, None, false),
+                RenderCommand::NativeRgbxPrefixGradient{radius,..} if (1..=256).contains(&radius)=>(cmd,None,false),
+                RenderCommand::NativeRgbxPrefixGradient{..}=>return Err(error("invalid native prefix gradient radius")),
+                RenderCommand::NativeRgbxPrefixAffine{axis,..}=>{
+                    if axis.destination!=[0,0,size[0] as i32,size[1] as i32]||axis.source_format!=1||axis.direct_alpha
+                        ||axis.kind!=crate::render::shared::NativeFixed16Kind::BackgroundCopy||axis.row_deform.is_some()||axis.source_mix.is_some()||axis.color_filters.is_some(){
+                        return Err(error("invalid native prefix affine source geometry"));
+                    }
+                    (cmd,None,false)
+                },
+                RenderCommand::NativeRgbxPrefixDisplacement{displacement,..}=>{
+                    let map=self.sink.texture_info(displacement.map_texture).ok_or_else(||error("native main displacement map absent"))?;
+                    if !(1..=256).contains(&displacement.level)||map.width<size[0]||map.height<size[1]{
+                        return Err(error("invalid native main displacement target extent"));
+                    }
+                    used.insert(displacement.map_texture);
+                    if let Some(second)=displacement.second_texture{
+                        let other=self.sink.texture_info(second).ok_or_else(||error("native main second displacement map absent"))?;
+                        if displacement.level==256||map.width!=other.width||map.height!=other.height{
+                            return Err(error("invalid native main dual displacement geometry"));
+                        }
+                        used.insert(second);
+                    }
+                    (cmd,None,false)
+                },
+                RenderCommand::NativeRgbxPrefixRipple{vector,..}=>{
+                    let map=self.sink.texture_info(vector.map_texture).ok_or_else(||error("native main ripple map absent"))?;
+                    let waves=self.sink.texture_info(vector.wave_texture).ok_or_else(||error("native main ripple waves absent"))?;
+                    let pixels=u64::from(size[0])*u64::from(size[1])*2;
+                    let map_width=pixels.min(8192);
+                    let wave_width=vector.wave_count.min(256);
+                    if vector.background.is_none_or(|bg|bg.source_translation!=[0,0]||bg.map_extent!=size)
+                        ||vector.map_texture==vector.wave_texture||!(1..=65536).contains(&vector.wave_count)
+                        ||map_width==0||u64::from(map.width)!=map_width||u64::from(map.height)!=pixels.div_ceil(map_width)
+                        ||waves.width!=wave_width||waves.height!=vector.wave_count.div_ceil(wave_width){
+                        return Err(error("invalid current native main ripple input geometry"));
+                    }
+                    used.insert(vector.map_texture);used.insert(vector.wave_texture);
+                    (cmd,None,false)
+                },
+                RenderCommand::NativeRgbxPrefixFeedback{owner,epoch,alpha,..}=>{
+                    if alpha>256||epoch==0||!feedback_owners.contains(&(owner,epoch))||!used_feedback.insert(owner){
+                        return Err(error("invalid current native feedback owner or reset epoch"));
+                    }
+                    (cmd,None,false)
+                },
                 RenderCommand::DrawTexture {
                     texture,
                     opacity,
@@ -812,6 +871,7 @@ impl PacketPresenter {
             };
             let finite = match &draw {
                 RenderCommand::Clear { color } => color.iter().all(|v| v.is_finite()),
+                RenderCommand::NativeRgbxPrefixGradient{..}|RenderCommand::NativeRgbxPrefixAffine{..}|RenderCommand::NativeRgbxPrefixDisplacement{..}|RenderCommand::NativeRgbxPrefixRipple{..}|RenderCommand::NativeRgbxPrefixFeedback{..}=>true,
                 RenderCommand::DrawTexture {
                     x,
                     y,
@@ -863,7 +923,7 @@ impl PacketPresenter {
         // display-chain order and text shadow/ruby ordering.
         lowered.sort_by_key(|command| match command.draw {
             RenderCommand::Clear { .. } => i32::MIN,
-            RenderCommand::DrawTexture { z, .. } => z,
+            RenderCommand::DrawTexture { z, .. }|RenderCommand::NativeRgbxPrefixGradient{z,..}|RenderCommand::NativeRgbxPrefixAffine{z,..}|RenderCommand::NativeRgbxPrefixDisplacement{z,..}|RenderCommand::NativeRgbxPrefixRipple{z,..}|RenderCommand::NativeRgbxPrefixFeedback{z,..}=>z,
             RenderCommand::DrawText { .. } => unreachable!("text was lowered"),
         });
         let textures = used
@@ -888,6 +948,7 @@ impl PacketPresenter {
             sequence,
             size,
             forced: self.forced,
+            retained_scene:false,scene_sequence:sequence,feedback_owners:feedback_owners.into(),
             raster_wait: self.raster_wait,
             commands: lowered.into(),
             textures: textures.into(),

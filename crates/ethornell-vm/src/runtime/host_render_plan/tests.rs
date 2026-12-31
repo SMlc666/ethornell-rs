@@ -173,7 +173,7 @@ fn typed_plan_preserves_order_revisions_and_unrecovered_blend() {
     .unwrap();
     let commands = draws(handle.id);
     let first = presenter
-        .lower_commands(commands.clone(), &font, &fallback, [64, 64], 1)
+        .lower_commands(commands.clone(), &font, &fallback, [64, 64], 1, Vec::new())
         .unwrap();
     assert_eq!(first.textures().len(), 2);
     assert!(!first.has_unrecovered_blend());
@@ -197,7 +197,7 @@ fn typed_plan_preserves_order_revisions_and_unrecovered_blend() {
             .all(|c| !matches!(c.draw, RenderCommand::DrawText { .. }))
     );
     let repeat = presenter
-        .lower_commands(commands.clone(), &font, &fallback, [64, 64], 2)
+        .lower_commands(commands.clone(), &font, &fallback, [64, 64], 2, Vec::new())
         .unwrap();
     assert_eq!(first.textures(), repeat.textures());
     let mut unknown = commands.clone();
@@ -205,7 +205,7 @@ fn typed_plan_preserves_order_revisions_and_unrecovered_blend() {
         *blend_mode = 777;
     }
     let unknown = presenter
-        .lower_commands(unknown, &font, &fallback, [64, 64], 3)
+        .lower_commands(unknown, &font, &fallback, [64, 64], 3, Vec::new())
         .unwrap();
     assert!(unknown.has_unrecovered_blend());
     assert_eq!(
@@ -218,7 +218,7 @@ fn typed_plan_preserves_order_revisions_and_unrecovered_blend() {
     }
     assert!(
         presenter
-            .lower_commands(bad, &font, &fallback, [64, 64], 4)
+            .lower_commands(bad, &font, &fallback, [64, 64], 4, Vec::new())
             .is_err()
     );
     assert!(checked_texture_bytes(16385, 1).is_err());
@@ -395,6 +395,7 @@ fn wgpu_original_commands_and_lowered_texture_plan_match_real_pixels() {
                 &fallback,
                 [64, 64],
                 case_index as u64 + 1,
+                Vec::new(),
             )
             .unwrap();
         assert!(!plan.has_unrecovered_blend());

@@ -2076,7 +2076,7 @@ impl RuntimeTraceApi {
             // it; redefining the global wave table is not a live edit.
             let waves=if refresh_waves{Some(self.effects.vm_wave_samples(slot,count,offset,alpha)
                 .ok_or("VM wave slot is absent or too short")?)}else{None};
-            let prepared=self.prepare_native_sprite_vector(object,vector,
+            let prepared=self.prepare_native_vector_inputs(object,vector,
                 [vector_info.width,vector_info.height],waves.as_deref())?;
             if background {
                 let saved=self.graph_object_properties[&object].background;
@@ -2119,17 +2119,19 @@ impl RuntimeTraceApi {
     }
 
     pub(super) fn native_vector_input_key(&self,object:i32,role:&str)->String{
-        if self.graph90_background_class(object)==Some(NativeBackgroundClass::BackRpl){
+        if self.display_tree.kind(object)==Some(NativeDisplayKind::Effector){
+            format!("runtime:effector-vector:{object}:{role}")
+        }else if self.graph90_background_class(object)==Some(NativeBackgroundClass::BackRpl){
             format!("runtime:backrpl:{object}:{role}")
         }else{format!("runtime:sprite-mode4:{object}:{role}")}
     }
 
-    fn prepare_native_sprite_vector(&mut self,object:i32,vector:i32,extent:[u32;2],waves:Option<&[i16]>)->std::result::Result<bool,String>{
+    pub(super) fn prepare_native_vector_inputs(&mut self,object:i32,vector:i32,extent:[u32;2],waves:Option<&[i16]>)->std::result::Result<bool,String>{
         let revision=self.effects.native_vector_revision(vector).ok_or("missing VM vector pixels")?;
         let prior=self.native_sprite_vectors.get(&object).copied();
         let wave_count=waves.map(|w|w.len().min(65536)).or_else(||prior.map(|s|s.wave_count as usize))
             .ok_or("native Sprite wave descriptor absent")?;
-        let mut state=if let Some(state)=prior.filter(|state|state.map_revision==revision&&state.extent==extent){state}
+        let mut state=if let Some(state)=prior.filter(|state|state.map_revision==revision&&state.extent==extent&&self.graph_images.contains_key(&self.native_vector_input_key(object,"map"))){state}
         else{
             let (map,max_phase)=self.effects.native_vector_table(vector).ok_or("unsupported native vector allocation")?;
             if usize::from(max_phase)>=wave_count{return Err("native vector phase exceeds wave descriptor".into());}

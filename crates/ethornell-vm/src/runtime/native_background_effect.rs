@@ -10,6 +10,16 @@ pub(super) struct NativeDisplacementSources{
     pub bilinear:bool,
 }
 
+/// Source endpoint selection shared by BackDST and current main Effector.
+pub(super) fn native_displacement_selection(level:u16,first:i32,second:Option<i32>,bilinear:bool)->NativeDisplacementSources{
+    let (level,map,other)=match (level,second){
+        (0,None)=>(0,None,None), (0,Some(_))=>(256,Some(first),None),
+        (256,Some(second))=>(256,Some(second),None),
+        (level,second)=>(level,Some(first),second),
+    };
+    NativeDisplacementSources{level,map,other,bilinear}
+}
+
 #[derive(Debug,Clone,Copy,PartialEq)]
 pub(super) enum NativeAffineBackground{
     NoDraw,
@@ -306,18 +316,17 @@ impl RuntimeTraceApi {
         let level=p.transparency_parameter() as u16;
         let first=state.args[1];
         let second=(state.args[2]!=-1).then_some(state.args[2]);
-        let (level,map,other)=match (level,second){
-            (0,None)=>(0,None,None), (0,Some(_))=>(256,Some(first),None),
-            (256,Some(second))=>(256,Some(second),None),
-            (level,second)=>(level,Some(first),second),
-        };
-        Some(NativeDisplacementSources{level,map,other,bilinear:state.args[4]!=0})
+        Some(native_displacement_selection(level,first,second,state.args[4]!=0))
     }
 
     pub(super) fn native_displacement_key(bitmap:i32)->String{format!("runtime:displacement-map:{bitmap}")}
 
     fn prepare_native_displacement_inputs(&mut self,object:i32)->Option<Vec<u64>>{
         let sources=self.native_backdst_parameters(object)?;
+        self.prepare_native_displacement_sources(sources)
+    }
+
+    pub(super) fn prepare_native_displacement_sources(&mut self,sources:NativeDisplacementSources)->Option<Vec<u64>>{
         let mut receipt=vec![u64::from(sources.level),u64::from(sources.bilinear)];
         for bitmap in [sources.map,sources.other].into_iter().flatten(){
             let key=Self::native_displacement_key(bitmap);

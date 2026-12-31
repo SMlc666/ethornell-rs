@@ -28,7 +28,7 @@ impl RuntimeTraceApi {
                 // native reverse-pop order, which configure_compact_wave_table
                 // consumes directly.
                 let args = pop_args(stack, 5);
-                if !self.effects.configure_compact_wave_table(&args) {
+                if !self.effects.configure_compact_wave_table(&args,self.native_renderer_bgi_16562) {
                     return Some(Err(crate::VmError::Runtime(format!(
                         "無効な波紋番号 [ {} ] が指定されました",
                         args.last().map(value_to_i32).unwrap_or_default()
@@ -39,7 +39,7 @@ impl RuntimeTraceApi {
             0x01 => {
                 // sub_486050 -> sub_462450 -> sub_409C50.
                 let args = pop_args(stack, 7);
-                if !self.effects.configure_wave_table(&args) {
+                if !self.effects.configure_wave_table(&args,self.native_renderer_bgi_16562) {
                     return Some(Err(crate::VmError::Runtime(format!(
                         "無効な波紋番号 [ {} ] が指定されました",
                         args.last().map(value_to_i32).unwrap_or_default()

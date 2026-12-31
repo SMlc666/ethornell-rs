@@ -1016,6 +1016,9 @@ impl<'w> Renderer<'w> {
         hidpi_text: bool,
     ) -> Result<()> {
         self.check_gpu()?;
+        if self.commands.iter().any(|c|matches!(c,RenderCommand::NativeRgbxPrefixGradient{..}|RenderCommand::NativeRgbxPrefixAffine{..}|RenderCommand::NativeRgbxPrefixDisplacement{..}|RenderCommand::NativeRgbxPrefixRipple{..}|RenderCommand::NativeRgbxPrefixFeedback{..})){
+            return Err(EthornellError::UnsupportedFormat("native prefix gradient requires the shared hosted target executor".into()));
+        }
         let mut draw_items = Vec::new();
         let mut frame_vertices = Vec::<Vertex>::new();
         let mut active_text_keys = BTreeSet::new();
@@ -1025,7 +1028,7 @@ impl<'w> Renderer<'w> {
             .filter_map(|command| match command {
                 RenderCommand::DrawTexture { z, .. } => Some((*z, command.clone())),
                 RenderCommand::DrawText { z, .. } => Some((*z, command.clone())),
-                RenderCommand::Clear { .. } => None,
+                RenderCommand::Clear { .. }|RenderCommand::NativeRgbxPrefixGradient{..}|RenderCommand::NativeRgbxPrefixAffine{..}|RenderCommand::NativeRgbxPrefixDisplacement{..}|RenderCommand::NativeRgbxPrefixRipple{..}|RenderCommand::NativeRgbxPrefixFeedback{..}=>None,
             })
             .collect();
         draw_commands.sort_by_key(|(z, _)| *z);
@@ -1156,6 +1159,7 @@ impl<'w> Renderer<'w> {
                     )
                 }
                 RenderCommand::Clear { .. } => continue,
+                RenderCommand::NativeRgbxPrefixGradient{..}|RenderCommand::NativeRgbxPrefixAffine{..}|RenderCommand::NativeRgbxPrefixDisplacement{..}|RenderCommand::NativeRgbxPrefixRipple{..}|RenderCommand::NativeRgbxPrefixFeedback{..}=>unreachable!("preflight rejected hosted target op"),
             };
             let surface_destination_quad = destination_quad.map(|quad| {
                 let (scale_x, scale_y, offset_x, offset_y) = self.viewport();

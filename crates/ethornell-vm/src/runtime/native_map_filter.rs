@@ -396,9 +396,29 @@ impl RuntimeTraceApi {
         self.store_graph_image(key.clone(), blank(w, h));
         self.install_native_map_filter_layer(object, key, w, h);
         self.set_graph_object_draw_enabled_raw(object, true);
-        self.refresh_native_filters();
+        self.refresh_native_filters_for_display();
         Ok(())
     }
+    pub(super) fn destination_reading_effect(&self,item:&RuntimeGraphDrawItem)->bool {
+        item.owner_object.is_some_and(|object|self.native_filters.contains_key(&object)
+            ||self.native_effector_rasters.contains_key(&object))||item.key.starts_with("runtime:landscape:")
+    }
+
+    /// The current hosted Effector route must read the actual target in
+    /// display order. Never manufacture a CPU presentation prefix for it.
+    /// Script-visible capture still explicitly refreshes its own bitmap
+    /// path. Unqualified/mixed current effects refuse in the host plan.
+    pub(super) fn refresh_native_filters_for_display(&mut self) {
+        if self.native_host_plan_enabled&&self.native_renderer_bgi_16562&&!self.native_effector_rasters.is_empty(){
+            self.flush_native_backml();
+            if self.graph_output_draw_items().iter().any(|item|
+                item.owner_object.is_some_and(|object|self.native_effector_rasters.contains_key(&object))){
+                return;
+            }
+        }
+        self.refresh_native_filters();
+    }
+
     /// Rebuild each filter from precisely the prefix preceding it. Later
     /// filters see earlier filters' results, never their own previous raster.
     pub(super) fn refresh_native_filters(&mut self) {

@@ -92,6 +92,7 @@ mod native_display;
 mod native_effect;
 mod native_rain;
 mod native_effector;
+mod native_wave_profile;
 mod native_graph;
 mod native_graph_ext;
 mod native_graph_resource;
@@ -1383,6 +1384,7 @@ struct RuntimeTraceApi {
     native_landscapes: BTreeMap<i32, native_landscape::LandscapeRaster>,
     native_landscape_next_layer: i32,
     native_effector_rasters: BTreeMap<i32, native_effector::EffectorRaster>,
+    native_feedback_serial:u64,
     native_maps: BTreeMap<i32, native_map_filter::NativeMap>,
     native_filters: BTreeMap<i32, native_map_filter::NativeFilter>,
     native_filter_cache: Option<native_map_filter::FilterCacheSignature>,
@@ -1911,6 +1913,7 @@ impl RuntimeTraceApi {
             native_landscapes: BTreeMap::new(),
             native_landscape_next_layer: -0x31000000,
             native_effector_rasters: BTreeMap::new(),
+            native_feedback_serial:0,
             native_maps: BTreeMap::new(),
             native_filters: BTreeMap::new(),
             native_filter_cache: None,
@@ -4876,9 +4879,11 @@ impl RuntimeTraceApi {
         let (width, height) = self.display_mode_size();
         self.object_cache_budget_size = (width, height);
         if width > 0 && height > 0 {
+            let changed=(self.screen_width,self.screen_height)!=(width,height);
             self.screen_width = width;
             self.screen_height = height;
             self.graph90_refresh_background_screen_layout();
+            if changed{self.resize_native_current_feedback_owners();}
         }
     }
 
@@ -5078,6 +5083,8 @@ impl RuntimeTraceApi {
             format!("runtime:filter:{object}"),
             format!("runtime:map:{object}"),
             format!("runtime:effector:{object}"),
+            format!("runtime:effector-vector:{object}:map"),
+            format!("runtime:effector-vector:{object}:waves"),
             format!("runtime:sprite-filter:{object}"),
             format!("runtime:sprite-mask:{object}"),
             format!("runtime:sprite-mask-source:{object}"),
@@ -12236,7 +12243,7 @@ impl RuntimeEngine {
         self.api.refresh_aux_masked_mode5_sprites();
         self.api.refresh_linked_sprite_masks();
         self.api.refresh_native_sprite_filters();
-        self.api.refresh_native_filters();
+        self.api.refresh_native_filters_for_display();
         self.api.sweep_unreferenced_archive_images();
         report
     }
@@ -14675,7 +14682,7 @@ mod input_tests {
         store_test_bitmap(&mut api, 8, "test:legacy-vector", [0; 4]);
         api.bitmap_formats.insert(8, 6);
         api.effects.create_vector_map(8, 4, 3);
-        assert!(api.effects.configure_compact_wave_table(&[2, 1, 4, 1, 0].map(Value::Int)));
+        assert!(api.effects.configure_compact_wave_table(&[2, 1, 4, 1, 0].map(Value::Int),false));
         let mut fill = vec![Value::Int(window), Value::Int(0)];
         call_graph(&mut api, 0x92, 0x8a, &mut fill).unwrap();
         let mut vm = Vm::new();

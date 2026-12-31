@@ -28,6 +28,7 @@ struct SceneStamp {
     fixed16_filters:Vec<(i32,Vec<(i32,i32)>)>,
     mode3:Vec<(native_sprite_mask::NativeSpriteMaskDraw,u64)>,
     fixed16_dual:Vec<(i32,native_projected_source::HostProjectedDual,u64)>,
+    current_prefix_effects: Vec<native_effector::CurrentPrefixEffectStamp>,
     text: Vec<TextStamp>,
     masks: Vec<(i32, i32, Vec<(i32, i32)>)>,
 }
@@ -141,13 +142,18 @@ impl SceneStamp {
             let key=format!("runtime:sprite-mode5-dual:{owner}:secondary");
             Some((owner,receipt,api.graph_image_revision(&key)))
         }).collect();
+        let mut current_prefix_effects=Vec::new();
         let images = items
             .into_iter()
             .map(|item| {
-                let revision = api
-                    .graph_images
-                    .contains_key(&item.key)
-                    .then(|| api.graph_image_revision(&item.key));
+                let revision=if let Some(receipt)=api.native_effector_current_prefix_stamp(&item){
+                    // Main target operators own state and the real preceding
+                    // GPU pixels, never the obsolete CPU effect plane.
+                    current_prefix_effects.push(receipt);
+                    None
+                }else{
+                    api.graph_images.contains_key(&item.key).then(||api.graph_image_revision(&item.key))
+                };
                 (item, revision)
             })
             .collect();
@@ -185,6 +191,7 @@ impl SceneStamp {
             fixed16_filters,
             mode3,
             fixed16_dual,
+            current_prefix_effects,
             text,
             masks,
         }

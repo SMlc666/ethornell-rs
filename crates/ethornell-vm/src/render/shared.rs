@@ -367,6 +367,40 @@ pub enum RenderCommand {
     Clear {
         color: [f32; 4],
     },
+    /// Version-qualified BGI 1.656.2 RGBX main-target operation. Read
+    /// the completed prefix at this order point through an immutable GPU
+    /// snapshot, then write the same target; no source texture is exported.
+    NativeRgbxPrefixGradient {
+        radius: u16,
+        clamp_edges: bool,
+        z: i32,
+    },
+    /// Current same-format main prefix affine with proven worker-band
+    /// invariant coefficients. Same snapshot and shared fixed16 sampler.
+    NativeRgbxPrefixAffine {
+        axis: NativeRgbxFixed16Sample,
+        z: i32,
+    },
+    /// Current main prefix displacement consumes exact selected
+    /// immutable format4 map(s), separate from the GPU scratch.
+    NativeRgbxPrefixDisplacement {
+        displacement: NativeRgbxDisplacement,
+        z: i32,
+    },
+    /// Exact current owned format6 map plus private wave buffer, consuming
+    /// the actual target snapshot rather than uploading a CPU screen.
+    NativeRgbxPrefixRipple {
+        vector: NativeRgbxVectorSample,
+        z: i32,
+    },
+    /// The exact private previous native framebuffer region, retained on
+    /// the shared GPU owner. Each genuine draw updates this epoch once.
+    NativeRgbxPrefixFeedback {
+        owner:i32,
+        epoch:u64,
+        alpha:u16,
+        z:i32,
+    },
     DrawTexture {
         texture: TextureId,
         x: f32,

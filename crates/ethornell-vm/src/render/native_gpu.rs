@@ -359,6 +359,9 @@ impl Renderer<'_> {
     /// Switch and PS Vita always rasterize text at game resolution.
     pub fn render(&mut self, hidpi_text: bool) -> Result<()> {
         let mut commands = self.commands.clone();
+        if commands.iter().any(|c|matches!(c,RenderCommand::NativeRgbxPrefixGradient{..}|RenderCommand::NativeRgbxPrefixAffine{..}|RenderCommand::NativeRgbxPrefixDisplacement{..}|RenderCommand::NativeRgbxPrefixRipple{..}|RenderCommand::NativeRgbxPrefixFeedback{..})){
+            return Err(EthornellError::UnsupportedFormat("native prefix gradient requires the shared hosted target executor".into()));
+        }
         if let Some(notice) = self.notice.clone() {
             let background = match self.notice_texture.clone() {
                 Some(t) => t,
@@ -480,7 +483,7 @@ impl Renderer<'_> {
             }
         }
         commands.sort_by_key(|c| match c {
-            RenderCommand::DrawTexture { z, .. } | RenderCommand::DrawText { z, .. } => *z,
+            RenderCommand::DrawTexture { z, .. }|RenderCommand::DrawText { z, .. }|RenderCommand::NativeRgbxPrefixGradient{z,..}|RenderCommand::NativeRgbxPrefixAffine{z,..}|RenderCommand::NativeRgbxPrefixDisplacement{z,..}=>*z,
             RenderCommand::Clear { .. } => i32::MIN,
         });
         // Upload before beginning the scene; a Vita texture write waits for the
