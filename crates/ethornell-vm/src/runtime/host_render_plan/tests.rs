@@ -512,7 +512,7 @@ fn write_generated_oracle(
                 HostPlanBlend::Replace=>"replace", HostPlanBlend::SourceOver=>"source_over",
                 HostPlanBlend::Additive=>"additive",HostPlanBlend::Subtractive=>"subtractive",
                 HostPlanBlend::ConstantInterpolation=>"constant_interpolation",
-                HostPlanBlend::LegacyRgbAlpha7 | HostPlanBlend::LegacyRgbxArithmetic | HostPlanBlend::LegacyRgbxCopyInterpolation | HostPlanBlend::LegacyRgbxFade | HostPlanBlend::LegacyRgbxMaskChannel | HostPlanBlend::LegacyRgbxTransition | HostPlanBlend::LegacyRgbxMasked | HostPlanBlend::LegacyRgbxSpriteMask=>panic!("legacy RGBX oracle requires separate integer reference"),
+                HostPlanBlend::LegacyRgbAlpha7 | HostPlanBlend::LegacyRgbxArithmetic | HostPlanBlend::LegacyRgbxCopyInterpolation | HostPlanBlend::LegacyRgbxFade | HostPlanBlend::LegacyRgbxMaskChannel | HostPlanBlend::LegacyRgbxTransition | HostPlanBlend::LegacyRgbxMasked | HostPlanBlend::LegacyRgbxSpriteMask | HostPlanBlend::LegacyRgbxBinaryArgbGate=>panic!("legacy RGBX oracle requires separate integer reference"),
                 HostPlanBlend::Unrecovered(_)=>panic!("test fixture must use recovered blends"),
             };
             let desc = state.textures[texture].0;
