@@ -484,6 +484,7 @@ impl Renderer<'_> {
         }
         commands.sort_by_key(|c| match c {
             RenderCommand::DrawTexture { z, .. }|RenderCommand::DrawText { z, .. }|RenderCommand::NativeRgbxPrefixGradient{z,..}|RenderCommand::NativeRgbxPrefixAffine{z,..}|RenderCommand::NativeRgbxPrefixDisplacement{z,..}=>*z,
+            RenderCommand::NativeRgbxPrefixRipple{z,..}|RenderCommand::NativeRgbxPrefixFeedback{z,..}=>*z,
             RenderCommand::Clear { .. } => i32::MIN,
         });
         // Upload before beginning the scene; a Vita texture write waits for the
