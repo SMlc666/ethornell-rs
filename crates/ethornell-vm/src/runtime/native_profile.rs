@@ -143,6 +143,12 @@ impl NativeVersion {
         self.engine == Some([1, 656, 2, 0]) && self.compatibility == Some([1, 72])
     }
 
+    // BackML's signed reciprocal interpolation followed by unsigned
+    // inverse-scale interpretation is qualified by the 1.622 reference.
+    fn backml_signed_scale_1622(self) -> bool {
+        self.engine == Some([1, 622, 0, 0]) && self.compatibility == Some([1, 72])
+    }
+
     fn getchar_layout(self) -> Option<GetcharLayout> {
         self.engine.map(|version| {
             if version >= [1, 654, 0, 0] {
@@ -1444,6 +1450,7 @@ pub(super) fn apply(
         ExecutableCapabilities::Unavailable { version, .. } => *version,
     };
     profile.native_renderer_bgi_16562 = version.renderer_bgi_16562();
+    profile.native_backml_signed_scale_1622 = version.backml_signed_scale_1622();
     if let Some(layout) = version.getchar_layout() {
         profile.known_getchar_layout = Some(layout);
     }
@@ -1640,6 +1647,20 @@ mod tests {
         assert!(!NativeVersion::default().renderer_bgi_16562());
         assert!(NativeVersion::read(Some([1,656,3,0]),Some("Version : 1.656.2 - Compatibility : 1.72")).is_err());
     }
+    #[test]
+    fn backml_signed_scale_requires_exact_1622_identity() {
+        for (version,compatibility,expected) in [
+            ("1.622","1.72",true), ("1.622.1","1.72",false), ("1.622","1.71",false),
+            ("1.621","1.72",false), ("1.656.2","1.72",false),
+        ] {
+            let text=format!("Version : {version} - Compatibility : {compatibility}");
+            assert_eq!(NativeVersion::read(None,Some(&text)).unwrap().backml_signed_scale_1622(),expected);
+        }
+        assert!(!NativeVersion::read(Some([1,622,0,0]),None).unwrap().backml_signed_scale_1622());
+        assert!(!NativeVersion::default().backml_signed_scale_1622());
+        assert!(NativeVersion::read(Some([1,622,1,0]),Some("Version : 1.622 - Compatibility : 1.72")).is_err());
+    }
+
     #[test]
     fn wrapped_legacy_dispatch_needs_version_and_table_evidence() {
         let version = NativeVersion::read(

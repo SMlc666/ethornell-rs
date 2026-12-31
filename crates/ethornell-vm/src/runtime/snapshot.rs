@@ -796,7 +796,7 @@ fn draw_runtime_region(
         // Script-visible Graph91:05 and the CPU RGBX display use the
         // same source operation on demand. Ordinary strict GPU presentation
         // never enters this CPU snapshot path or materializes a faded copy.
-        if composite_native_backml(api,out,&item,origin)||composite_direct_backf_mask(api,out,src,&item,origin)||composite_direct_backf_sentinel(api,out,src,&item,origin)
+        if composite_current_native_rain(api,out,src,&item,origin)||composite_native_backml(api,out,&item,origin)||composite_direct_backf_mask(api,out,src,&item,origin)||composite_direct_backf_sentinel(api,out,src,&item,origin)
             ||composite_native_horizontal_filter(api,out,src,&item,origin)||composite_native_mosaic(api,out,src,&item,origin)||composite_native_displacement(api,out,src,&item,origin)
             ||composite_native_affine_background(api,out,src,&item)
             ||composite_native_mode1(api,out,src,&item,origin)||composite_native_sprite_mask(api,out,src,&item,origin)||composite_native_sprite_vector(api,out,src,&item,origin)||composite_native_mode6(api,out,src,&item,origin)||composite_native_fixed16_sprite(api,out,src,&item,origin) {continue;}
@@ -1124,6 +1124,42 @@ fn composite_direct_backf_mask(api:&RuntimeTraceApi,out:&mut DecodedImage,src:&D
                 out.rgba[dst+c]=(d+(((s-d)*w)>>12)).clamp(0,255) as u8;
             }
         }
+    }
+    true
+}
+
+/// Rain's retained plane is a native ARGB bitmap. A script-requested
+/// RGBX capture consumes the same clipped integer command as the normal GPU.
+fn composite_current_native_rain(
+    api:&RuntimeTraceApi,out:&mut DecodedImage,src:&DecodedImage,
+    item:&RuntimeGraphDrawItem,origin:[i32;2],
+)->bool{
+    if !api.current_rain_draw(item){return false;}
+    let Some(parameter)=api.native_rain_rgbx_parameter(item) else{
+        record_raster_error("Unqualified native retained Rain capture");return true;
+    };
+    let mask=api.native_rain_mask_sources(item);
+    let item=translated_item(item.clone(),origin);
+    let(mut x0,mut y0,mut x1,mut y1)=(item.x.max(0.0),item.y.max(0.0),
+        (item.x+item.width).min(out.width as f32),(item.y+item.height).min(out.height as f32));
+    if let Some(c)=item.clip{x0=x0.max(c.x);y0=y0.max(c.y);x1=x1.min(c.x+c.width);y1=y1.min(c.y+c.height);}
+    if x0>=x1||y0>=y1{return true;}
+    let region=RuntimeClipRect{x:item.src_x+x0-item.x,y:item.src_y+y0-item.y,width:x1-x0,height:y1-y0};
+    let pixels=if region.x==0.0&&region.y==0.0&&region.width==src.width as f32&&region.height==src.height as f32{
+        std::borrow::Cow::Borrowed(src)
+    }else{std::borrow::Cow::Owned(super::graph::crop_decoded_image(src,region))};
+    let ok=if let Some(mask)=mask{
+        let image=&api.graph_images[&mask.key];
+        let origin=[(mask.region.x+region.x)as u32,(mask.region.y+region.y)as u32];
+        super::bitmap_blend::blit_bgi16562_binary_argb_gate_rgbx(out,&pixels,image,origin,x0 as i32,y0 as i32,item.blend_mode,i32::from(parameter))
+    }else{
+        super::bitmap_blend::blit_bgi16562_argb_rgbx(out,&pixels,x0 as i32,y0 as i32,item.blend_mode,i32::from(parameter))
+    };
+    if !ok{record_raster_error("Unsupported native retained Rain capture selector");return true;}
+    // Normalized RGBX readback does not promise the unused fourth byte.
+    for y in y0 as usize..y1 as usize{
+        let row=(y*out.width as usize+x0 as usize)*4;
+        for p in out.rgba[row..row+(x1-x0)as usize*4].as_chunks_mut::<4>().0{p[3]=255;}
     }
     true
 }

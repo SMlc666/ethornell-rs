@@ -11,6 +11,7 @@ pub(super) struct NativeEffectState {
     particle_interpolation_mode: i32,
     splines: BTreeMap<i32, NativeSpline>,
     next_spline_handle: i32,
+    pub(super) rain: native_rain::NativeRainState,
 }
 
 #[derive(Debug, Clone)]
@@ -280,6 +281,7 @@ impl RuntimeTraceApi {
         for handle in due {
             self.render_native_particle_screen(&mut state, handle, now, false);
         }
+        if self.native_renderer_bgi_16562 {self.tick_current_native_rain(&mut state.rain);}
         self.native_effect = state;
         self.effects.tick(elapsed_ms);
     }
@@ -829,6 +831,7 @@ impl RuntimeTraceApi {
                     _ => unreachable!(),
                 };
                 let args = pop_args(stack, count);
+                if self.native_renderer_bgi_16562 {return Some(self.dispatch_current_native_rain(id,&args));}
                 if let Err(error) = self.check_rain_call(id, &args) {
                     return Some(Err(error));
                 }

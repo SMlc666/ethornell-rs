@@ -44,3 +44,23 @@ extern int curve_fixed16(int curve, int progress8_24);
 static int source_curve_offset(int delta, int curve, int progress8_24) {
     return (int)((int64_t)delta * curve_fixed16(curve,progress8_24) >> 16);
 }
+
+
+/* BGI 1.656.2 / Compatibility 1.72 separately audited BackML scale.
+ * The actual current draw converts signed base and base+delta dwords to
+ * f64, computes the existing reciprocal interpolation (curve/65536),
+ * and truncates back to a signed 32-bit word. The inverse sampler
+ * reconstructs the unsigned value by adding 2^32 for a set sign bit
+ * before dividing 65536 by it. This is not geometric mirroring.
+ *
+ * Isolated original arithmetic, wholly synthetic data, under masked
+ * default SSE state: 20,360 scale computations agreed exactly with the
+ * independent model; 20,306 nonzero inverse words agreed bitwise.
+ * Included 5,734 ordinary same-sign negative and 5,780 finite cross-sign
+ * outputs. The native invalid-conversion word equals INT_MIN, which is
+ * also a legitimate representable signed result. Do not conflate them.
+ * The checked strict host accepts only nonzero endpoints without overflow
+ * and finite representable nonzero output; unknown zero/wrapping/indefinite
+ * outer draw and floating-environment contracts retain refusal. This scope
+ * does not expand the older 1.622 same-sign-only qualification.
+ */

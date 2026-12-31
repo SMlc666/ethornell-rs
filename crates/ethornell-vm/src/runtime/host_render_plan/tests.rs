@@ -97,6 +97,7 @@ fn draws(texture: TextureId) -> Vec<RenderCommand> {
         ignore_source_alpha: opaque,
         blend_mode: mode,
         native_rgbx_parameter: None,
+        native_rgbx_raw_profile: None,
         native_rgbx_transition: None,
         native_rgbx_mask: None,
         native_rgbx_fixed16_sample: None,

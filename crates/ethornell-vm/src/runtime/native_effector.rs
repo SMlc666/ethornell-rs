@@ -247,6 +247,40 @@ impl RuntimeTraceApi {
             _ => None,
         }
     }
+    /// The audited current gradient radius-zero branch copies the already
+    /// drawn main RGBX prefix into its equal-format scratch and straight back.
+    /// It has no feedback side effect. Do not regenerate that prefix via the
+    /// generic CPU compositor: native raw GPU draws may not have a CPU image.
+    /// Other effect modes, placements, owners and formats remain separate.
+    pub(super) fn native_effector_main_identity(&self,item:&RuntimeGraphDrawItem)->bool {
+        if !self.native_host_plan_enabled||!self.native_renderer_bgi_16562
+            ||self.bitmap_formats.get(&NATIVE_SCREEN_BITMAP).copied().unwrap_or(1)!=1{return false;}
+        let Some(owner)=item.owner_object else{return false;};
+        if self.display_tree.kind(owner)!=Some(NativeDisplayKind::Effector)
+            ||self.display_tree.parent(owner).is_some()||self.graph_links.parent(owner).is_some()
+            ||self.graph_native_owners.contains_key(&owner){return false;}
+        let Some(state)=self.graph91_effectors.get(&owner)else{return false;};
+        if state.mode!=1||!matches!(state.parameters[0],0|1){return false;}
+        let Some(raster)=self.native_effector_rasters.get(&owner)else{return false;};
+        let Some(p)=self.graph_object_properties.get(&owner)else{return false;};
+        // The original 0x80 alpha branch returns the stored radius. Scope
+        // this elision to the default raw-copy owner, not inferred opacity.
+        if p.blend_mode!=0x80||p.native.blend_mode!=0x80||p.alpha_parameter()!=0
+            ||p.mask_alpha!=0||p.alpha_multiplier!=256{return false;}
+        let Some(layer)=self.graph_layers.get(&owner)else{return false;};
+        let (width,height)=snapshot::runtime_frame_size(self);
+        layer.owner_object==Some(owner)&&layer.hit_id==owner&&item.hit_id==owner
+            &&layer.target_surface.is_none()&&layer.key==item.key
+            &&layer.key==format!("runtime:effector:{owner}")
+            &&[layer.x,layer.y,layer.src_x,layer.src_y,layer.transform_x,layer.transform_y,layer.rotation_degrees]==[0.0;7]
+            &&[layer.width,layer.height]==[width as f32,height as f32]
+            &&[layer.scale_x,layer.scale_y,layer.opacity]==[1.0;3]&&layer.clip.is_none()
+            &&[item.x,item.y,item.src_x,item.src_y,item.rotation_degrees]==[0.0;5]
+            &&[item.width,item.height,item.src_width,item.src_height]==[width as f32,height as f32,width as f32,height as f32]
+            &&item.clip.is_none()&&item.destination_quad.is_none()&&item.opacity==1.0&&item.blend_mode==0x80
+            &&raster.feedback.width==width&&raster.feedback.height==height
+    }
+
     /// Pure effectors (modes 0..=3) depend only on the display prefix and
     /// their parameters/bindings, so they can be cached across frames. Mode 4
     /// (feedback) mutates its private trail buffer on every tick and returns None.
@@ -955,6 +989,105 @@ mod tests {
         ] { assert_eq!(channel(&modern_gradient_blur(&source, 1, mode)), expected, "mode {mode}"); }
         assert_eq!(modern_gradient_blur(&source, 0, 5), source);
         assert_eq!(modern_gradient_blur(&source, 256, 5), modern_gradient_blur(&source, 255, 5));
+    }
+
+    #[test]
+    fn current_neutral_gradient_preserves_raw_prefix_and_live_owner() {
+        let manager=ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;
+        api.native_renderer_bgi_16562=true;
+        api.screen_width=5;api.screen_height=3;
+        let call=|api:&mut RuntimeTraceApi,g,id,args:&[i32]|GraphApi::call_graph(api,
+            &mut NativeCallFrame::new(NativeOpcode{group:g,id},args.iter().copied().map(Value::Int).collect())).unwrap();
+        let pixels:Vec<u8>=[[40,70,120,17],[238,19,52,18],[10,88,111,19],[200,117,77,20],
+            [38,55,16,21],[34,100,88,22]].into_iter().flatten().collect();
+        api.store_runtime_bitmap(100,DecodedImage{width:3,height:2,rgba:pixels},1);
+        call(&mut api,0x90,0x4c,&[1,1]);
+        call(&mut api,0x91,0x40,&[0,0,100,0,0,0,65536,65536,0]);
+        let capture=|api:&mut RuntimeTraceApi,ox,oy,w,h| {
+            call(api,0x90,0x11,&[102,w,h,1]);
+            assert_eq!(call(api,0x91,0x05,&[102,ox,oy,32767]),Value::Int(0));
+            api.graph_bitmap_pixels(102).unwrap().rgba.clone()
+        };
+        let extents=[(0,0,5,3),(1,-1,5,3),(-1,1,4,2)];
+        let baseline:Vec<_>=extents.iter().map(|&(x,y,w,h)|capture(&mut api,x,y,w,h)).collect();
+        assert!(baseline[0].chunks_exact(4).any(|p|p[..3]!=[0,0,0]));
+        let effector=call(&mut api,0x91,0x60,&[]).as_i32();
+        for edge in [0,1] {
+            call(&mut api,0x91,0x66,&[effector,edge,0,100]);
+            let raw=api.graph_draw_items().into_iter().find(|i|i.owner_object==Some(effector)).unwrap();
+            assert!(api.native_effector_main_identity(&raw));
+            assert!(api.graph_output_draw_items().iter().all(|i|i.owner_object!=Some(effector)));
+            assert!(api.native_filter_base.is_none(),"neutral mode must not build a CPU prefix");
+            assert!(api.native_filter_cache.is_none());
+            let revision=api.graph_image_revision(&raw.key);
+            for (n,(x,y,w,h)) in extents.into_iter().enumerate(){
+                assert_eq!(capture(&mut api,x,y,w,h),baseline[n]);
+            }
+            api.refresh_native_filters();
+            assert_eq!(api.graph_image_revision(&raw.key),revision);
+            assert!(api.graph91_effectors.contains_key(&effector));
+            assert!(api.graph_layers.contains_key(&effector));
+        }
+        // The same live owner can still be animated/reconfigured. A
+        // nonzero radius is not silently relabeled as identity.
+        call(&mut api,0x90,0x32,&[effector,1]);
+        api.refresh_native_filters();
+        let raw=api.graph_draw_items().into_iter().find(|i|i.owner_object==Some(effector)).unwrap();
+        assert!(!api.native_effector_main_identity(&raw));
+        assert!(api.graph_output_draw_items().iter().any(|i|i.owner_object==Some(effector)));
+        assert!(api.native_filter_base.is_some());
+        call(&mut api,0x90,0x32,&[effector,0]);
+        assert!(api.graph_output_draw_items().iter().all(|i|i.owner_object!=Some(effector)));
+        call(&mut api,0x90,0x32,&[effector,1]);
+        assert!(api.graph_output_draw_items().iter().any(|i|i.owner_object==Some(effector)));
+        call(&mut api,0x91,0x64,&[effector,0]);
+        assert!(api.graph_output_draw_items().iter().all(|i|i.owner_object!=Some(effector)));
+        call(&mut api,0x91,0x64,&[effector,1]);
+        assert!(api.graph_output_draw_items().iter().any(|i|i.owner_object==Some(effector)));
+        call(&mut api,0x91,0x61,&[effector]);
+        assert!(!api.graph91_effectors.contains_key(&effector));
+        assert!(!api.graph_layers.contains_key(&effector));
+    }
+
+    #[test]
+    fn current_neutral_gradient_identity_is_not_foreign_target_or_other_mode() {
+        let manager=ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;
+        api.native_renderer_bgi_16562=true;
+        api.screen_width=5;api.screen_height=3;
+        let call=|api:&mut RuntimeTraceApi,g,id,args:&[i32]|GraphApi::call_graph(api,
+            &mut NativeCallFrame::new(NativeOpcode{group:g,id},args.iter().copied().map(Value::Int).collect())).unwrap();
+        let effector=call(&mut api,0x91,0x60,&[]).as_i32();
+        call(&mut api,0x91,0x66,&[effector,0,0,100]);
+        let raw=api.graph_draw_items().into_iter().find(|i|i.owner_object==Some(effector)).unwrap();
+        assert!(api.native_effector_main_identity(&raw));
+        api.native_renderer_bgi_16562=false;
+        assert!(!api.native_effector_main_identity(&raw));
+        api.native_renderer_bgi_16562=true;
+        api.bitmap_formats.insert(NATIVE_SCREEN_BITMAP,2);
+        assert!(!api.native_effector_main_identity(&raw));
+        api.bitmap_formats.insert(NATIVE_SCREEN_BITMAP,1);
+        call(&mut api,0x90,0x33,&[effector,1,0]);
+        let moved=api.graph_draw_items().into_iter().find(|i|i.owner_object==Some(effector)).unwrap();
+        assert!(!api.native_effector_main_identity(&moved));
+        call(&mut api,0x90,0x33,&[effector,0,0]);
+        api.graph_layers.get_mut(&effector).unwrap().target_surface=Some(42);
+        assert!(!api.native_effector_main_identity(&raw));
+        api.graph_layers.get_mut(&effector).unwrap().target_surface=None;
+        api.graph_object_properties.get_mut(&effector).unwrap().mask_alpha=64;
+        assert!(!api.native_effector_main_identity(&raw));
+        api.graph_object_properties.get_mut(&effector).unwrap().mask_alpha=0;
+        api.screen_width=6;
+        assert!(!api.native_effector_main_identity(&raw));
+        api.screen_width=5;
+        assert!(api.native_effector_main_identity(&raw));
+        call(&mut api,0x91,0x69,&[effector,0,100]);
+        let feedback=api.graph_draw_items().into_iter().find(|i|i.owner_object==Some(effector)).unwrap();
+        assert!(!api.native_effector_main_identity(&feedback),"live feedback remains a real stateful effect");
+        assert!(api.graph_output_draw_items().iter().any(|i|i.owner_object==Some(effector)));
     }
 
     #[test]

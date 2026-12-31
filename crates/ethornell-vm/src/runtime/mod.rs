@@ -90,6 +90,7 @@ mod native_backml;
 mod native_bitmap_transforms;
 mod native_display;
 mod native_effect;
+mod native_rain;
 mod native_effector;
 mod native_graph;
 mod native_graph_ext;
@@ -316,6 +317,7 @@ struct NativeRuntimeProfile {
     archive_enumeration_success_status: Option<i32>,
     extended_icon_item_draw_disable: Option<bool>,
     native_renderer_bgi_16562: bool,
+    native_backml_signed_scale_1622: bool,
     abi: NativeAbi,
     se_channels: usize,
     modern_gradient_blur: bool,
@@ -333,6 +335,7 @@ impl Default for NativeRuntimeProfile {
             archive_enumeration_success_status: None,
             extended_icon_item_draw_disable: None,
             native_renderer_bgi_16562: false,
+            native_backml_signed_scale_1622: false,
             abi: crate::NativeAbiProfile::Tayutama.into(),
             se_channels: 64,
             modern_gradient_blur: false,
@@ -375,6 +378,7 @@ impl NativeRuntimeProfile {
         api.modern_gradient_blur = self.modern_gradient_blur;
         api.extended_icon_item_draw_disable = self.extended_icon_item_draw_disable;
         api.native_renderer_bgi_16562 = self.native_renderer_bgi_16562;
+        api.native_backml_signed_scale_1622 = self.native_backml_signed_scale_1622;
         use crate::NativeAbiProfile::{Modern, ModernFused};
         let modes = self.display_modes.or_else(|| {
             matches!(self.abi.system, Modern | ModernFused).then_some(MODERN_DISPLAY_MODES)
@@ -515,6 +519,7 @@ fn resolve_native_profile(
             resolution.profile.extended_icon_item_draw_disable.or(selected.extended_icon_item_draw_disable);
         selected.known_getchar_layout = resolution.profile.known_getchar_layout.or(selected.known_getchar_layout);
         selected.native_renderer_bgi_16562 = resolution.profile.native_renderer_bgi_16562;
+        selected.native_backml_signed_scale_1622 = resolution.profile.native_backml_signed_scale_1622;
         selected.display_modes = resolution.profile.display_modes;
         selected.raster_wait = resolution.profile.raster_wait;
         if let Some(legacy) = legacy {
@@ -1730,6 +1735,7 @@ struct RuntimeTraceApi {
     /// None uses the default (draw enabled); compact DCIPIcon never consults it.
     extended_icon_item_draw_disable: Option<bool>,
     native_renderer_bgi_16562: bool,
+    native_backml_signed_scale_1622: bool,
     native_additive_coverage: bool,
     pending_transition_destination: Option<i32>,
     portable_window_identity: u64,
@@ -2167,6 +2173,7 @@ impl RuntimeTraceApi {
             modern_gradient_blur: false,
             extended_icon_item_draw_disable: None,
             native_renderer_bgi_16562: false,
+            native_backml_signed_scale_1622: false,
             native_additive_coverage: false,
             pending_transition_destination: None,
             portable_window_identity: 0,
@@ -4998,7 +5005,8 @@ impl RuntimeTraceApi {
         self.layer_animations.clear_object(object);
         self.graph_links.unlink(object);
         self.display_tree.remove(object);
-        let mut removed = self.graph_object_enabled.remove(&object).is_some();
+        let mut removed = self.native_effect.rain.remove(object);
+        removed |= self.graph_object_enabled.remove(&object).is_some();
         removed |= self.graph_object_draw_enabled.remove(&object).is_some();
         removed |= self.graph91_object_transforms.remove(&object).is_some();
         removed |= self.graph91_effectors.remove(&object).is_some();
@@ -9678,6 +9686,7 @@ impl RuntimeTraceApi {
     fn native_rgbx_parameter_draw(&self, item: &RuntimeGraphDrawItem) -> Option<u16> {
         // Source1/p0 is precisely the existing fast opaque replace draw;
         // only ARGB→RGBX raw80 needs destination-independent integer Q7.
+        if self.current_rain_draw(item){return self.native_rain_rgbx_parameter(item);}
         if self.native_mode6_draw(item).is_some(){return self.native_rgbx_parameter(item);}
         if self.direct_background_copy_source_format(item)==Some(2){return Some(0);}
         if !self.is_legacy_rgbx_draw(item) {return None;}
@@ -10670,6 +10679,7 @@ impl RuntimeTraceApi {
             .graph_draw_items()
             .into_iter()
             .filter(|item| {
+                if self.native_effector_main_identity(item)||self.native_rain_stale_mask(item){return false;}
                 let Some(owner) = item.owner_object else {
                     return true;
                 };
@@ -36833,6 +36843,7 @@ fn push_fit_texture_command(
         ignore_source_alpha: false,
         blend_mode: 128,
         native_rgbx_parameter: None,
+        native_rgbx_raw_profile: None,
         native_rgbx_transition: None,
         native_rgbx_mask: None,
         native_rgbx_fixed16_sample: None,

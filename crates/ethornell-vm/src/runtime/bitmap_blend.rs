@@ -1099,6 +1099,95 @@ pub(crate) fn blit_mode(
     }
 }
 
+/// Current BGI 1.656.2 ordinary raw format-2 -> RGBX router. The
+/// original initialized global Q7 table saturates entries127 and128 to
+/// 128. Do not apply this to local mask lookup, traditional transformed
+/// cache callbacks, or older source profiles.
+pub(crate) fn blit_bgi16562_argb_rgbx(
+    destination:&mut DecodedImage,source:&DecodedImage,x:i32,y:i32,mode:i32,p:i32,
+)->bool{
+    if !(0..=256).contains(&p){return false;}
+    // Native C1 accepts equal formats only; ARGB→RGBX is a true no-op.
+    if mode==0xc1{return true;}
+    let global_weight=|alpha:u8|if alpha>=254{128}else{i32::from(alpha>>1)};
+    if mode==0||matches!(mode,1|0x20)&&p==0||mode==0xff&&p>=4 {
+        for_each_pixel(destination,source,x,y,|s,d|{
+            let k=global_weight(s[3]);
+            for c in 0..3{d[c]=lerp7(d[c],s[c],k);}
+        });return true;
+    }
+    if mode==0x80||matches!(mode,5|0xc0|0xf0)&&p==0 {
+        for_each_pixel(destination,source,x,y,|s,d|{
+            let k=global_weight(s[3]);
+            for c in 0..3{d[c]=((i32::from(s[c])*k)>>7)as u8;}
+        });return true;
+    }
+    if matches!(mode,5|0xc0){
+        for_each_pixel(destination,source,x,y,|s,d|{
+            let k=global_weight(s[3]);
+            for c in 0..3{let faded=((i32::from(s[c])*(256-p))>>8)as u8;d[c]=lerp7(d[c],faded,k);}
+        });return true;
+    }
+    if matches!(mode,6|0x24|8|0x26|9|0x27){
+        let intensity=if mode>=0x20{256-p}else{p};
+        let k_mode=match mode{0x24=>6,0x26=>8,0x27=>9,_=>mode};
+        for_each_pixel(destination,source,x,y,|s,d|{
+            let alpha=i32::from(s[3]);
+            for c in 0..3{
+                let (sv,dv)=(i32::from(s[c]),i32::from(d[c]));
+                let output=if k_mode==6{
+                    let weighted=(sv*((alpha*intensity)>>8))>>8;
+                    dv+weighted-((dv*weighted)>>8)
+                }else{
+                    let low=(sv*dv)>>7;
+                    let high=2*(sv+dv)-255-low;
+                    let selector=if k_mode==8{dv}else{sv};
+                    let overlay=if selector>127{high}else{low};
+                    dv+(((overlay-dv)*((alpha*intensity)>>4))>>12)
+                };
+                d[c]=clamp_u8(output);
+            }
+        });return true;
+    }
+    blit_mode(destination,1,source,2,x,y,mode,p)
+}
+
+/// Source-qualified current native binary mask over an already clipped
+/// ARGB descriptor. This is the script-visible bitmap capture operation,
+/// never the ordinary final GPU frame. Direct modes use the independent
+/// local Q7 table; other raw modes observe an exact zero-word temporary.
+pub(crate) fn blit_bgi16562_binary_argb_gate_rgbx(
+    destination:&mut DecodedImage,source:&DecodedImage,mask:&DecodedImage,mask_xy:[u32;2],
+    x:i32,y:i32,mode:i32,p:i32,
+)->bool{
+    let [mx,my]=mask_xy;
+    if !(0..=256).contains(&p)||x<0||y<0
+        ||(x as u32).checked_add(source.width).is_none_or(|end|end>destination.width)
+        ||(y as u32).checked_add(source.height).is_none_or(|end|end>destination.height)
+        ||mx.checked_add(source.width).is_none_or(|end|end>mask.width)
+        ||my.checked_add(source.height).is_none_or(|end|end>mask.height){return false;}
+    let (mx,my)=(mx as usize,my as usize);let (w,h)=(source.width as usize,source.height as usize);
+    if matches!(mode,0|1|0x20){
+        let p=if mode==0{0}else{p};
+        for yy in 0..h{for xx in 0..w{
+            let gate=mask.rgba[((my+yy)*mask.width as usize+mx+xx)*4];
+            let src=(yy*w+xx)*4;let dst=((yy+y as usize)*destination.width as usize+xx+x as usize)*4;
+            if gate!=0 {
+                let k=(i32::from(source.rgba[src+3]>>1)*(256-p))>>8;
+                for c in 0..3{let d=destination.rgba[dst+c];destination.rgba[dst+c]=lerp7(d,source.rgba[src+c],k);}
+            }
+        }}
+        return true;
+    }
+    let mut pixels=source.clone();
+    for yy in 0..h{for xx in 0..w{
+        if mask.rgba[((my+yy)*mask.width as usize+mx+xx)*4]==0{
+            pixels.rgba[(yy*w+xx)*4..(yy*w+xx)*4+4].fill(0);
+        }
+    }}
+    blit_bgi16562_argb_rgbx(destination,&pixels,x,y,mode,p)
+}
+
 /// sub_40C0F0: the Sprite mode-5/6 two-bitmap cache at sprite+0x220,
 /// `primary` faded towards `secondary` by `transition` (0..=256). Both
 /// bitmaps must have the cache format, 1 or 2; the result covers their

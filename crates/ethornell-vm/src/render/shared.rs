@@ -193,6 +193,8 @@ pub enum HostPlanBlend {
     LegacyRgbxMasked,
     /// Exact native Sprite mode3 direct mask composition.
     LegacyRgbxSpriteMask,
+    /// Exact direct binary format-3 gate of an ARGB source into native RGBX.
+    LegacyRgbxBinaryArgbGate,
     Unrecovered(i32),
 }
 
@@ -226,10 +228,18 @@ pub struct NativeRgbxMask {
     pub kind:NativeRgbxMaskKind,
 }
 
+/// Qualified ordinary current-version raw format2→RGBX router. Distinct
+/// from transformed BackML and the direct binary mask's local coefficient table.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum NativeRgbxRawProfile{ Bgi16562ArgbToRgbx }
+
 #[derive(Debug,Clone,Copy,PartialEq)]
 pub enum NativeRgbxMaskKind{
     Backf{coefficient_texture:TextureId},
     Sprite{source_format:u8,threshold:u16,shift:u8,direct:bool},
+    /// Binary source selection (not a graded Sprite mask). For non-direct
+    /// selectors the virtual ARGB temporary precedes the native raw router.
+    BinaryArgbGate{direct:bool},
 }
 
 /// Native mode4 same-format source sampling, before the plain RGBX
@@ -374,6 +384,7 @@ pub enum RenderCommand {
         /// sprite operation, with the authoritative mode-specific integer parameter;
         /// never inferred from the selector number or rounded host opacity.
         native_rgbx_parameter: Option<u16>,
+        native_rgbx_raw_profile: Option<NativeRgbxRawProfile>,
         /// Two actual immutable source textures for the native direct branch.
         native_rgbx_transition: Option<NativeRgbxTransition>,
         native_rgbx_mask: Option<NativeRgbxMask>,

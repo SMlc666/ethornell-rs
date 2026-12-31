@@ -42,7 +42,10 @@ impl RuntimeTraceApi {
             if ![region.x,region.y,region.width,region.height].iter().all(|v|v.is_finite()&&v.fract()==0.0)
                 ||region.width<=0.0||region.height<=0.0{return None;}
             let parameter=u16::try_from(record.blend_parameter).ok().filter(|p|*p<=256)?;
-            let (pivot,rotation,scales)=native_backml_transform(record,progress,true)?;
+            let scale_domain=if self.native_renderer_bgi_16562{BackMlScaleDomain::Signed16562}
+                else if self.native_backml_signed_scale_1622{BackMlScaleDomain::Signed1622}
+                else{BackMlScaleDomain::Positive};
+            let (pivot,rotation,scales)=native_backml_transform(record,progress,scale_domain)?;
             let direct=index!=0&&matches!(record.blend_mode,0|1|0x20);
             // Direct alpha and the same-format virtual temporary reach
             // different kernels. The latter is source-version-qualified.
@@ -176,9 +179,17 @@ fn native_backml_full_crop(record:native_graph_sys91::Graph91MultiLayerRecord,pi
     Some([i32::try_from(x*65536).ok()?,i32::try_from(y*65536).ok()?])
 }
 
-/// Use the existing original source-motion curve and reciprocal scale
-/// interpolation; narrow the strict kernel to finite, positive scales.
-fn native_backml_transform(record:native_graph_sys91::Graph91MultiLayerRecord,progress:i32,strict:bool)->Option<([i32;2],i32,[i32;2])>{
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum BackMlScaleDomain { Portable, Positive, Signed1622, Signed16562 }
+
+/// Use the original source-motion curve and reciprocal scale interpolation.
+/// 1.622 qualifies same-sign signed endpoints. The separately verified
+/// 1.656.2 current draw converts both endpoints as signed dwords and its
+/// unsigned inverse sampler consumes the resulting bits, including finite
+/// sign crossings. Neither case is a mirror. Keep zero/overflow/indefinite
+/// conversions refused until their outer draw contract is qualified.
+fn native_backml_transform(record:native_graph_sys91::Graph91MultiLayerRecord,progress:i32,domain:BackMlScaleDomain)->Option<([i32;2],i32,[i32;2])>{
+    let strict=domain!=BackMlScaleDomain::Portable;
     let advance=|delta:i32| match record.source_curve {
         Some(curve)=>{let weight=if (1..=15).contains(&curve){animation::target_curve_fixed_16(curve,progress)}else{progress/256};
             ((i64::from(delta)*i64::from(weight))>>16) as i32},
@@ -189,10 +200,14 @@ fn native_backml_transform(record:native_graph_sys91::Graph91MultiLayerRecord,pr
     let curve=f64::from(animation::target_curve_fixed_16(record.auxiliary_b,progress))/65536.0;
     let scale=|base:i32,delta:i32|->Option<i32>{
         let end=if strict{base.checked_add(delta)?}else{base.wrapping_add(delta)};
-        if strict&&(base<=0||end<=0){return None;}
+        if strict&&(base==0||end==0){return None;}
+        if domain==BackMlScaleDomain::Positive&&(base<0||end<0){return None;}
+        if domain==BackMlScaleDomain::Signed1622&&base.is_negative()!=end.is_negative(){return None;}
         let (a,b)=(65536.0/f64::from(base),65536.0/f64::from(end));
         let v=65536.0/(a+(b-a)*curve);
-        if strict&&(!v.is_finite()||v.trunc()<1.0||v.trunc()>f64::from(i32::MAX)){return None;}
+        if strict&&(!v.is_finite()||v.trunc()==0.0
+            ||(domain!=BackMlScaleDomain::Signed16562&&v.is_sign_negative()!=base.is_negative())
+            ||v.trunc()<f64::from(i32::MIN)||v.trunc()>f64::from(i32::MAX)){return None;}
         Some(v as i64 as i32)
     };
     Some((pivot,angle,[scale(record.scale_x,record.scale_delta_x)?,scale(record.scale_y,record.scale_delta_y)?]))
@@ -307,7 +322,7 @@ impl RuntimeTraceApi {
             }
             // Both portable and strict host presentation consume the same
             // authored curve, pivot, rotation and reciprocal scale state.
-            let Some(([source_x,source_y],angle,[sx,sy]))=native_backml_transform(record,progress,false)else{continue;};
+            let Some(([source_x,source_y],angle,[sx,sy]))=native_backml_transform(record,progress,BackMlScaleDomain::Portable)else{continue;};
             if sx == 0 || sy == 0 {
                 continue;
             }
@@ -593,6 +608,182 @@ mod tests {
         assert_ne!(layers[0].index,layers[1].index);
         call(&mut api,0x91,0x44,&[1,8]);assert!(api.native_backml_layers(owner,[5,3],[0,0]).is_none());
     }
+    fn signed_backml_clipped_capture_reference(current:bool,cases:&[([i32;2],[i32;2],&[i32])])->usize {
+        let manager=ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;
+        api.native_backml_signed_scale_1622=!current;
+        api.native_renderer_bgi_16562=current;
+        api.screen_width=5;api.screen_height=3;
+        let call=|api:&mut RuntimeTraceApi,g,id,args:&[i32]|GraphApi::call_graph(api,
+            &mut NativeCallFrame::new(NativeOpcode{group:g,id},args.iter().copied().map(Value::Int).collect())).unwrap();
+        let source:Vec<u8>=[[10,70,240],[240,5,20],[40,120,185],[193,255,10],[87,20,100],[180,65,255]]
+            .into_iter().flat_map(|[r,g,b]|[r,g,b,17]).collect();
+        api.store_runtime_bitmap(100,DecodedImage{width:3,height:2,rgba:source.clone()},1);
+        call(&mut api,0x90,0x4c,&[1,1]);
+        let tap=|x:i32,y:i32,c:usize|if (0..3).contains(&x)&&(0..2).contains(&y){
+            i32::from(source[(y as usize*3+x as usize)*4+c])
+        }else{0};
+        let mut frames=0;
+        for &(base,delta,weights) in cases {for q4 in [0,1] {for &progress in weights {
+            // Author a stationary subpixel pivot and moved destination. The
+            // reference uses a rational harmonic mean, independent of the
+            // production floating reciprocal interpolation. Selected values
+            // avoid unqualified out-of-range and rounding-boundary cases.
+            let dest=[65536,-32768];let pivot=[32767,16384];
+            call(&mut api,0x91,0x40,&[dest[0],dest[1],100,pivot[0],pivot[1],0,base[0],base[1],q4]);
+            call(&mut api,0x91,0x48,&[0,0,0]);
+            call(&mut api,0x91,0x4a,&[0,0,delta[0],delta[1]]);
+            call(&mut api,0x90,0x35,&[0,progress]);
+            let raw:[i128;2]=std::array::from_fn(|i|{
+                let a=i128::from(base[i]);let b=a+i128::from(delta[i]);let t=i128::from(progress);
+                let interpolated=(256*a*b)/(b*(256-t)+a*t);
+                i128::from(interpolated as i32 as u32)
+            });
+            for (ox,oy,w,h) in [(0,0,5,3),(1,-1,5,3),(-1,1,4,2),(2,1,1,1)] {
+                let origin=[ox,oy];
+                let start:[i32;2]=std::array::from_fn(|i|
+                    ((i128::from(pivot[i])*raw[i]+(i128::from(origin[i])*65536-i128::from(dest[i]))*65536)/raw[i]) as i32);
+                let steps:[i32;2]=std::array::from_fn(|i|(4294967296i128/raw[i]) as i32);
+                let mut expected=Vec::new();
+                for y in 0..h {for x in 0..w {
+                    let (qx,qy)=(start[0]+x*steps[0],start[1]+y*steps[1]);
+                    for c in 0..3 {
+                        let value=if q4==0 {tap((qx+32768)>>16,(qy+32768)>>16,c)}else{
+                            let (xx,yy)=(qx>>16,qy>>16);
+                            let (fx,fy)=((qx>>12)&15,(qy>>12)&15);
+                            let weighted=|v0,v1,f:i32|(v0*(16-f)+v1*f)>>4;
+                            weighted(weighted(tap(xx,yy,c),tap(xx+1,yy,c),fx),
+                                weighted(tap(xx,yy+1,c),tap(xx+1,yy+1,c),fx),fy)
+                        };
+                        expected.push(value as u8);
+                    }
+                    expected.push(255);
+                }}
+                call(&mut api,0x90,0x11,&[102,w,h,1]);
+                assert_eq!(call(&mut api,0x91,0x05,&[102,ox,oy,32767]),Value::Int(0));
+                assert_eq!(api.graph_bitmap_pixels(102).unwrap().rgba,expected,
+                    "signed BackML {base:?} {delta:?} p{progress} filter{q4} crop {origin:?} {w}x{h}");
+                let owner=api.graph91_multilayer_background.owner.unwrap();
+                let plan=api.native_backml_layers(owner,[w as u32,h as u32],origin).unwrap();
+                assert_eq!(plan.layers.len(),1);
+                assert_eq!(plan.layers[0].axis.start_q16,start);
+                assert_eq!(plan.layers[0].axis.step_x_q16,[steps[0],0]);
+                assert_eq!(plan.layers[0].axis.step_y_q16,[0,steps[1]]);
+                frames+=1;
+            }
+        }}}
+        assert_eq!(api.graph_bitmap_pixels(100).unwrap().rgba,source);
+        let owner=api.graph91_multilayer_background.owner.unwrap();
+        api.native_backml_signed_scale_1622=false;
+        api.native_renderer_bgi_16562=false;
+        assert!(api.native_backml_layers(owner,[5,3],[0,0]).is_none());
+        frames
+    }
+
+    #[test]
+    fn bgi1622_signed_backml_clipped_capture_matches_independent_integer_reference() {
+        let weights=&[0,64,128,192,256];
+        assert_eq!(signed_backml_clipped_capture_reference(false,&[
+            ([-65536,65536],[-65536,32768],weights),
+            ([65536,-131072],[32768,65536],weights),
+            ([-65536,-131072],[-65536,65536],weights),
+            ([-1073741824,-65536],[0,-65536],weights),
+        ]),160);
+    }
+
+    #[test]
+    fn bgi16562_finite_signed_and_cross_sign_clipped_capture_matches_integer_reference() {
+        let weights=&[0,64,128,192,256];
+        let crossing=&[0,64,192,256];
+        // Both directions and both axes; cover each side of an unequal
+        // reciprocal singularity without accepting the indefinite result.
+        // The last case is a legitimate representable INT_MIN, not the
+        // x86 indefinite conversion of an out-of-range/NaN result.
+        assert_eq!(signed_backml_clipped_capture_reference(true,&[
+            ([-65536,65536],[-65536,32768],weights),
+            ([65536,-131072],[32768,65536],weights),
+            ([-65536,-131072],[-65536,65536],weights),
+            ([-1073741824,-65536],[0,-65536],weights),
+            ([-65536,65536],[131072,0],crossing),
+            ([65536,-65536],[0,131072],crossing),
+            ([65536,65536],[-131072,-131072],crossing),
+            ([-131072,65536],[196608,0],&[0,64,85,86,192,256]),
+            ([i32::MIN,65536],[0,0],&[128]),
+        ]),312);
+    }
+
+    #[test]
+    fn bgi1622_signed_backml_later_direct_layers_keep_format_specific_coverage() {
+        let manager=ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;
+        api.native_backml_signed_scale_1622=true;
+        api.screen_width=5;api.screen_height=3;
+        let call=|api:&mut RuntimeTraceApi,g,id,args:&[i32]|GraphApi::call_graph(api,
+            &mut NativeCallFrame::new(NativeOpcode{group:g,id},args.iter().copied().map(Value::Int).collect())).unwrap();
+        let back=[100u8,80,60,17];
+        api.store_runtime_bitmap(100,DecodedImage{width:5,height:3,rgba:back.repeat(15)},1);
+        call(&mut api,0x90,0x4c,&[1,1]);
+        call(&mut api,0x91,0x40,&[0,0,100,0,0,0,65536,65536,0]);
+        call(&mut api,0x91,0x42,&[1,1]);
+        let source:Vec<u8>=[[10,70,240,254],[240,5,20,27],[40,120,185,255],
+            [193,255,10,1],[87,20,100,128],[180,65,255,0]].into_iter().flatten().collect();
+        for format in [1,2] {
+            api.store_runtime_bitmap(101,DecodedImage{width:3,height:2,rgba:source.clone()},format);
+            call(&mut api,0x91,0x46,&[1,101,32767,16384]);
+            call(&mut api,0x91,0x43,&[1,65536,-32768]);
+            let tap=|x:i32,y:i32,c:usize|if (0..3).contains(&x)&&(0..2).contains(&y){
+                i32::from(source[(y as usize*3+x as usize)*4+c])
+            }else{0};
+            for q4 in [0,1] {for parameter in [0,27,128,255,256] {
+                call(&mut api,0x91,0x47,&[1,0,-65536,65536,q4]);
+                call(&mut api,0x91,0x44,&[1,1]);
+                call(&mut api,0x91,0x45,&[1,parameter]);
+                call(&mut api,0x90,0x11,&[102,5,3,1]);
+                assert_eq!(call(&mut api,0x91,0x05,&[102,0,0,32767]),Value::Int(0));
+                let mut expected=Vec::new();
+                for y in 0..3 {for x in 0..5 {
+                    // -65536 as unsigned 4294901760 => x q16 step 1,
+                    // not a mirrored 65536 step. Y is ordinary identity.
+                    let qx=32765+x;
+                    let qy=49152+y*65536;
+                    let sample=|c:usize|if q4==0{tap((qx+32768)>>16,(qy+32768)>>16,c)}else{
+                        let (xx,yy)=(qx>>16,qy>>16);
+                        let (fx,fy)=((qx>>12)&15,(qy>>12)&15);
+                        let mix=|a,b,f:i32|(a*(16-f)+b*f)>>4;
+                        mix(mix(tap(xx,yy,c),tap(xx+1,yy,c),fx),
+                            mix(tap(xx,yy+1,c),tap(xx+1,yy+1,c),fx),fy)
+                    };
+                    for c in 0..3 {
+                        let (d,s)=(i32::from(back[c]),sample(c));
+                        let a=sample(3);
+                        let value=if parameter==256 {d}
+                            else if format==1 {
+                                let odd_outside=q4==0&&x==4&&((qy+32768)>>16>=2)&&parameter>0;
+                                if odd_outside{0}else{s+(((d-s)*(parameter>>1))>>7)}
+                            }else {
+                                let weight=(if a>=254{128}else{a>>1})*(256-parameter)>>8;
+                                d+(((s-d)*weight)>>7)
+                            };
+                        expected.push(value as u8);
+                    }
+                    expected.push(255);
+                }}
+                assert_eq!(api.graph_bitmap_pixels(102).unwrap().rgba,expected,
+                    "signed later direct layer format{format} p{parameter} filter{q4}");
+                let owner=api.graph91_multilayer_background.owner.unwrap();
+                let plan=api.native_backml_layers(owner,[5,3],[0,0]).unwrap();
+                if parameter==256{assert_eq!(plan.layers.len(),1);}
+                else{
+                    assert_eq!(plan.layers.len(),2);
+                    assert_eq!(plan.layers[1].axis.kind,if format==1{NativeFixed16Kind::BackgroundDirectLayer}else{NativeFixed16Kind::BackgroundDirectArgbScaled});
+                    assert_eq!(plan.layers[1].axis.step_x_q16,[1,0]);
+                }
+            }}
+        }
+    }
+
     #[test]
     fn strict_backml_argb_direct_full_pairs_and_scaled_lut_are_distinct(){
         let manager=ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();

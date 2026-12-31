@@ -181,6 +181,9 @@ fn prepare_scene_frame(
     let mut items = api.graph_output_draw_items();
     if api.native_host_plan_enabled {
         for item in &items {
+            if api.current_rain_draw(item)&&api.native_rain_rgbx_parameter(item).is_none(){
+                return Err(EthornellError::UnsupportedFormat("unqualified native retained Rain screen".into()));
+            }
             if item.owner_object.is_some_and(|owner|matches!(api.display_tree.kind(owner),Some(NativeDisplayKind::BackN|NativeDisplayKind::BackS|NativeDisplayKind::BackD)))
                 && item.key!=native_background::BACK_INACTIVE_FILL_KEY&&api.direct_background_copy_source_format(item).is_none() {
                 return Err(EthornellError::UnsupportedFormat("unqualified native direct background copy source".into()));
@@ -395,6 +398,10 @@ fn prepare_scene_frame(
                         .ok_or_else(||EthornellError::Other("native Sprite vector input absent".into()))?;
                     used.insert(key.as_str());
                 }
+            }
+            if let Some(mask)=api.native_rain_mask_sources(item){
+                let (key,_)=api.graph_images.get_key_value(&mask.key).ok_or_else(||EthornellError::Other("native Rain mask absent".into()))?;
+                used.insert(key.as_str());
             }
             if let Some(mask)=api.native_sprite_mask_draw(item){
                 let (key,_)=api.graph_images.get_key_value(&format!("runtime:sprite-mask-source:{}",mask.owner))
@@ -696,6 +703,17 @@ fn compose_commands(
             *linear_sampling=false;
             commands.push(draw);continue;
         }
+        if let Some(mask)=api.native_rain_mask_sources(&item){
+            let retained=&textures.get(&mask.key).ok_or_else(||EthornellError::Other("native Rain mask absent".into()))?.handle;
+            let parameter=api.native_rain_rgbx_parameter(&item).ok_or_else(||EthornellError::UnsupportedFormat("unqualified native Rain mask".into()))?;
+            let mut draw=texture_command(&item,texture,graph_render_z(flattened_z),Some(parameter));
+            let RenderCommand::DrawTexture{native_rgbx_mask,native_rgbx_raw_profile,linear_sampling,..}=&mut draw else{unreachable!()};
+            if !mask.direct{*native_rgbx_raw_profile=Some(crate::render::shared::NativeRgbxRawProfile::Bgi16562ArgbToRgbx);}
+            *native_rgbx_mask=Some(crate::render::shared::NativeRgbxMask{mask_texture:retained.id,
+                mask_src:[mask.region.x/retained.width as f32,mask.region.y/retained.height as f32,mask.region.width/retained.width as f32,mask.region.height/retained.height as f32],
+                kind:crate::render::shared::NativeRgbxMaskKind::BinaryArgbGate{direct:mask.direct}});
+            *linear_sampling=false;commands.push(draw);continue;
+        }
         if let Some(mask)=api.native_sprite_mask_draw(&item){
             let retained=&textures.get(&format!("runtime:sprite-mask-source:{}",mask.owner))
                 .ok_or_else(||EthornellError::Other("native Sprite retained mask absent".into()))?.handle;
@@ -752,6 +770,10 @@ fn compose_commands(
                 item.blend_mode,commands.len())));
         }
         let mut draw=texture_command(&item,texture,graph_render_z(flattened_z),native_parameter);
+        if api.current_rain_draw(&item){
+            let RenderCommand::DrawTexture{native_rgbx_raw_profile,linear_sampling,..}=&mut draw else{unreachable!()};
+            *native_rgbx_raw_profile=Some(crate::render::shared::NativeRgbxRawProfile::Bgi16562ArgbToRgbx);*linear_sampling=false;
+        }
         if let Some(mut sample)=affine_sample{
             if let Some(packet)=item.owner_object.and_then(|owner|native_sprite_filters::NativeColorFilterPacket::new(&api.native_sprite_color_filters(owner))){
                 let coefficients=&textures.get(&packet.key).ok_or_else(||EthornellError::Other("native fixed16 color filter coefficients absent".into()))?.handle;
@@ -989,6 +1011,7 @@ fn texture_command(
         ignore_source_alpha: item.ignore_source_alpha,
         blend_mode: item.blend_mode,
         native_rgbx_parameter,
+        native_rgbx_raw_profile: None,
         native_rgbx_transition: None,
         native_rgbx_mask: None,
         native_rgbx_fixed16_sample: None,

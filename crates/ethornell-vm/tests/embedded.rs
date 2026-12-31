@@ -243,6 +243,432 @@ mod texture_test {
         }
     }
 
+
+    // Data-only generated version resource; there is no executable code or
+    // commercial game material in this ordinary resource-provider fixture.
+    fn version_resource(minor: u16, build: u16, compatibility: Option<u16>) -> Vec<u8> {
+        fn word(b: &mut [u8], n: usize, v: u16) { b[n..n+2].copy_from_slice(&v.to_le_bytes()); }
+        fn dword(b: &mut [u8], n: usize, v: u32) { b[n..n+4].copy_from_slice(&v.to_le_bytes()); }
+        fn wide(s: &str) -> Vec<u8> { s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect() }
+        fn align(b: &mut Vec<u8>) { while b.len()%4 != 0 { b.push(0); } }
+        fn block(key: &str, value: &[u8], len: u16, ty: u16, children: &[Vec<u8>]) -> Vec<u8> {
+            let mut b=vec![0;6]; b.extend(wide(key)); align(&mut b); b.extend(value);
+            for child in children { align(&mut b); b.extend(child); }
+            let size=b.len() as u16; word(&mut b,0,size); word(&mut b,2,len); word(&mut b,4,ty); b
+        }
+        let name=wide("Ethornell");
+        let mut text=if build==0 { format!("Version : 1.{minor}") } else { format!("Version : 1.{minor}.{build}") };
+        if let Some(c)=compatibility { text.push_str(&format!(" - Compatibility : 1.{c}")); }
+        let version=wide(&text);
+        let strings=block("StringFileInfo",&[],0,1,&[block("040904B0",&[],0,1,&[
+            block("InternalName",&name,(name.len()/2) as u16,1,&[]),
+            block("FileVersion",&version,(version.len()/2) as u16,1,&[]),
+        ])]);
+        let translation=block("VarFileInfo",&[],0,1,&[block("Translation",&[9,4,0xb0,4],4,0,&[])]);
+        let mut fixed=vec![0;52];
+        for (pos,v) in [(0,0xfeef04bd),(4,0x10000),(8,0x10000|u32::from(minor)),(12,u32::from(build)<<16),
+            (16,0x10000|u32::from(minor)),(20,u32::from(build)<<16),(24,0x3f),(32,0x40004),(36,1)] { dword(&mut fixed,pos,v); }
+        let info=block("VS_VERSION_INFO",&fixed,52,0,&[strings,translation]);
+        let mut pe=vec![0;2048]; pe[..2].copy_from_slice(b"MZ"); dword(&mut pe,0x3c,0x80);
+        pe[0x80..0x82].copy_from_slice(b"PE");
+        for (pos,v) in [(0x84,0x14c),(0x86,1),(0x94,224),(0x96,0x102)] { word(&mut pe,pos,v); }
+        let opt=0x98;
+        for (off,v) in [(0,0x10b),(40,4),(48,4),(68,2)] { word(&mut pe,opt+off,v); }
+        for (off,v) in [(8,1536),(28,0x400000),(32,0x1000),(36,0x200),(56,0x2000),(60,0x200),
+            (72,0x100000),(76,0x1000),(80,0x100000),(84,0x1000),(92,16),(112,0x1000),(116,(88+info.len()) as u32)] {
+            dword(&mut pe,opt+off,v);
+        }
+        let section=opt+224; let raw=512;
+        pe[section..section+5].copy_from_slice(b".rsrc");
+        for (off,v) in [(8,(88+info.len()) as u32),(12,0x1000),(16,1536),(20,raw as u32),(36,0x40000040)] { dword(&mut pe,section+off,v); }
+        for off in [14,38,62] { word(&mut pe,raw+off,1); }
+        for (off,v) in [(16,16),(20,0x80000018),(40,1),(44,0x80000030),(64,1033),(68,72),
+            (72,0x1000+88),(76,info.len() as u32),(80,1200)] { dword(&mut pe,raw+off,v); }
+        pe[raw+88..raw+88+info.len()].copy_from_slice(&info);
+        pe
+    }
+
+    struct VersionedFiles(BTreeMap<String, Arc<[u8]>>);
+    impl ResourceFiles for VersionedFiles {
+        fn list(&self) -> Vec<(String,u64)> {
+            self.0.iter().map(|(n,b)|(n.clone(),b.len() as u64)).collect()
+        }
+        fn open(&self, path: &str) -> io::Result<Box<dyn ArchiveSource>> {
+            self.0.get(path).map(|b|Box::new(Bytes(Cursor::new(b.clone()))) as Box<dyn ArchiveSource>)
+                .ok_or_else(||io::Error::from(io::ErrorKind::NotFound))
+        }
+    }
+    fn versioned_session(bp:&[u8], version:Option<(u16,u16,Option<u16>)>) -> HostRuntime {
+        let mut arc=b"BURIKO ARC20".to_vec(); arc.extend_from_slice(&1u32.to_le_bytes());
+        let mut entry=[0;128];
+        entry[..7].copy_from_slice(b"ipl._bp");
+        entry[100..104].copy_from_slice(&(bp.len() as u32).to_le_bytes());
+        arc.extend(entry); arc.extend(bp);
+        let mut files=BTreeMap::from([("system.arc".into(),Arc::<[u8]>::from(arc)),
+            ("config.toml".into(),Arc::<[u8]>::from(&br#"[game]
+api-set = "amachoco"
+"#[..]))]);
+        if let Some((minor,build,compat))=version {
+            files.insert("fixture.exe".into(),version_resource(minor,build,compat).into());
+        }
+        HostRuntime::create_with_storage(HostConfig::new("game","user"),"system.arc:ipl._bp",
+            Arc::new(VersionedFiles(files)),Arc::new(Saves::default()),vec![]).unwrap()
+    }
+
+    fn backml_signed_program(scales:[i32;2], delta:[i32;2], progress:i32, q4:bool) -> Vec<u8> {
+        let mut bp=vec![];
+        let mut call=|group:u8,id:u8,args:&[i32]|{
+            for &v in args {
+                if let Ok(v)=i8::try_from(v) {bp.extend([0,v as u8]);}
+                else if let Ok(v)=i16::try_from(v) {bp.push(1);bp.extend(v.to_le_bytes());}
+                else {bp.push(2);bp.extend(v.to_le_bytes());}
+            }
+            bp.extend([group,id]);
+        };
+        call(0x80,0x60,&[2,0,0]);
+        call(0x90,0x11,&[10,3,2,1]); call(0x90,0x13,&[10,0x00284464]);
+        call(0x90,0x4c,&[1,1]);
+        // Fractional source and destination anchors expose independently
+        // truncated inverse coordinates, not a geometric reflection.
+        call(0x91,0x40,&[65536,-32768,10,32767,16384,0,scales[0],scales[1],i32::from(q4)]);
+        call(0x91,0x48,&[0,0,0]);
+        call(0x91,0x4a,&[0,0,delta[0],delta[1]]);
+        call(0x90,0x35,&[0,progress]);
+        call(0x80,0x5f,&[]); call(0x80,0x5f,&[]);
+        bp.push(0x17); bp
+    }
+    #[test]
+    fn ordinary_backml_signed_scale_requires_exact_1622_and_unsigned_inverse() {
+        use ethornell_vm::render::RenderCommand;
+        let cases=[
+            ([-65536,65536],[-65536,32768],0,false),
+            ([-65536,65536],[-65536,32768],128,true),
+            ([65536,-131072],[0,65536],256,false),
+            ([-65536,-131072],[-65536,65536],128,true),
+            ([-1073741824,-65536],[0,-65536],256,false),
+        ];
+        // Independent 1.622 zero-rotation source arithmetic: the harmonic
+        // interpolation is signed; inverse sampling reads its u32 bits.
+        // Integer weight cases are exact dyadic fractions.
+        for (scales,delta,progress,q4) in cases {
+            let mut game=versioned_session(&backml_signed_program(scales,delta,progress,q4),Some((622,0,Some(72))));
+            let trace=Rc::new(RefCell::new(Trace::default()));
+            game.enable_render_plan(Box::new(Sink(trace.clone()))).unwrap();
+            game.step(0).unwrap();
+            game.step(16_000_000).unwrap();
+            let plan=game.take_render_plan().expect("ordinary strict BackML plan");
+            assert!(!plan.has_unrecovered_blend()); assert!(game.take_frame().is_none());
+            let mut count=0;
+            for command in plan.commands() {
+                if let RenderCommand::DrawTexture{native_rgbx_fixed16_sample:Some(axis),texture,..}=&command.draw {
+                    count+=1;
+                    let inverse:[f64;2]=std::array::from_fn(|i|{
+                        let (a,b)=(f64::from(scales[i]), f64::from(scales[i]+delta[i]));
+                        let t=f64::from(progress)/256.0;
+                        let raw=(a*b/(b*(1.0-t)+a*t)).trunc() as i32 as u32;
+                        65536.0/f64::from(raw)
+                    });
+                    assert_eq!(axis.start_q16,[(32767.0-inverse[0]*65536.0).trunc() as i32,
+                        (16384.0+inverse[1]*32768.0).trunc() as i32]);
+                    assert_eq!(axis.step_x_q16,[(inverse[0]*65536.0).trunc() as i32,0]);
+                    assert_eq!(axis.step_y_q16,[0,(inverse[1]*65536.0).trunc() as i32]);
+                    assert_eq!(axis.bilinear_q4,q4);
+                    let trace=trace.borrow();
+                    let (descriptor,image)=&trace.textures[texture];
+                    assert_eq!([descriptor.width,descriptor.height],[3,2]); assert_eq!(image.rgba.len(),24);
+                }
+            }
+            assert_eq!(count,1);
+        }
+        let invalid=[
+            (Some((622,1,Some(72))),[-65536,65536],[0,0]),
+            (Some((656,3,Some(72))),[-65536,65536],[0,0]),
+            (Some((622,0,Some(71))),[-65536,65536],[0,0]),
+            (Some((622,0,None)),[-65536,65536],[0,0]),
+            (None,[-65536,65536],[0,0]),
+            (Some((622,0,Some(72))),[-65536,65536],[131072,0]),
+            (Some((622,0,Some(72))),[-65536,65536],[65536,0]),
+            (Some((622,0,Some(72))),[i32::MIN,65536],[-1,0]),
+        ];
+        for (version,scales,delta) in invalid {
+            let mut game=versioned_session(&backml_signed_program(scales,delta,128,false),version);
+            game.enable_render_plan(Box::new(Sink(Rc::new(RefCell::new(Trace::default()))))).unwrap();
+            let result=game.step(0).and_then(|()|game.step(16_000_000));
+            assert!(result.is_err(),"unsupported signed domain must refuse: {version:?} {scales:?} {delta:?}");
+            assert!(game.take_frame().is_none());
+        }
+        // A finite crossing is still unqualified on the older 1.622
+        // profile, not merely refused at its singular midpoint.
+        let mut game=versioned_session(&backml_signed_program([-65536,65536],[131072,0],64,false),Some((622,0,Some(72))));
+        game.enable_render_plan(Box::new(Sink(Rc::new(RefCell::new(Trace::default()))))).unwrap();
+        assert!(game.step(0).and_then(|()|game.step(16_000_000)).is_err());
+    }
+
+    #[test]
+    fn ordinary_backml_16562_signed_and_finite_cross_sign_scales() {
+        use ethornell_vm::render::RenderCommand;
+        let cases=[
+            ([-65536,65536],[-65536,32768],128,true),
+            ([-65536,-131072],[-65536,65536],128,true),
+            ([-65536,65536],[131072,0],64,false),
+            ([-65536,65536],[131072,0],192,true),
+            ([65536,65536],[-131072,0],64,true),
+            ([65536,65536],[-131072,0],192,false),
+            ([-131072,65536],[196608,0],85,false),
+            ([-131072,65536],[196608,0],86,true),
+            ([i32::MIN,65536],[0,0],128,true),
+        ];
+        let version=Some((656,2,Some(72)));
+        for (scales,delta,progress,q4) in cases {
+            let mut game=versioned_session(&backml_signed_program(scales,delta,progress,q4),version);
+            let trace=Rc::new(RefCell::new(Trace::default()));
+            game.enable_render_plan(Box::new(Sink(trace))).unwrap();
+            game.step(0).unwrap();
+            game.step(16_000_000).unwrap();
+            let plan=game.take_render_plan().expect("ordinary strict current BackML plan");
+            assert!(!plan.has_unrecovered_blend()); assert!(game.take_frame().is_none());
+            let mut count=0;
+            for command in plan.commands() {
+                if let RenderCommand::DrawTexture{native_rgbx_fixed16_sample:Some(axis),..}=&command.draw {
+                    count+=1;
+                    let inverse:[f64;2]=std::array::from_fn(|i|{
+                        let a=i128::from(scales[i]);let b=a+i128::from(delta[i]);
+                        let t=i128::from(progress);
+                        let raw=(256*a*b/(b*(256-t)+a*t)) as i32 as u32;
+                        65536.0/f64::from(raw)
+                    });
+                    assert_eq!(axis.start_q16,[(32767.0-inverse[0]*65536.0).trunc() as i32,
+                        (16384.0+inverse[1]*32768.0).trunc() as i32]);
+                    assert_eq!(axis.step_x_q16,[(inverse[0]*65536.0).trunc() as i32,0]);
+                    assert_eq!(axis.step_y_q16,[0,(inverse[1]*65536.0).trunc() as i32]);
+                    assert_eq!(axis.bilinear_q4,q4);
+                }
+            }
+            assert_eq!(count,1);
+        }
+        // The current renderer arithmetic is known, but zero endpoints,
+        // wrapped additions and indefinite SSE conversion are not silently
+        // treated as equivalent to a legitimate finite signed word.
+        for (scales,delta,progress) in [
+            ([-65536,65536],[131072,0],128),
+            ([-65536,65536],[65536,0],64),
+            ([i32::MIN,65536],[-1,0],128),
+            ([-1_000_000_000,65536],[2_000_000_000,0],127),
+        ] {
+            let mut game=versioned_session(&backml_signed_program(scales,delta,progress,false),version);
+            game.enable_render_plan(Box::new(Sink(Rc::new(RefCell::new(Trace::default()))))).unwrap();
+            let result=game.step(0).and_then(|()|game.step(16_000_000));
+            assert!(result.is_err(),"unqualified signed current domain must refuse");
+            assert!(game.take_frame().is_none());
+        }
+    }
+
+    fn neutral_effector_program(background:bool,edge:Option<i32>,radius:i32)->Vec<u8>{
+        let mut bp=vec![];
+        let mut call=|group:u8,id:u8,args:&[i32]|{
+            for &v in args {
+                if let Ok(v)=i8::try_from(v) {bp.extend([0,v as u8]);}
+                else if let Ok(v)=i16::try_from(v) {bp.push(1);bp.extend(v.to_le_bytes());}
+                else {bp.push(2);bp.extend(v.to_le_bytes());}
+            }
+            bp.extend([group,id]);
+        };
+        call(0x80,0x60,&[2,0,0]);
+        call(0x90,0x11,&[10,if background{800}else{3},if background{600}else{2},1]);
+        call(0x90,0x13,&[10,0x00284464]);
+        call(0x90,0x4c,&[1,1]);
+        if background {
+            // Nonuniform raw BackGRD source; actual horizontal shader
+            // output cannot be replaced by an unprocessed CPU copy.
+            call(0x90,0x11,&[11,400,600,1]);call(0x90,0x13,&[11,0x00dc0f6a]);
+            call(0x90,0x18,&[10,400,0,11,128,0]);
+            call(0x90,0x46,&[10,0,4]);
+        }
+        else { call(0x91,0x40,&[0,0,10,0,0,0,65536,65536,0]); }
+        if let Some(edge)=edge {
+            call(0x91,0x60,&[]);
+            call(0x91,0x66,&[0x91000000u32 as i32,edge,radius,100]);
+        }
+        call(0x80,0x5f,&[]); call(0x80,0x5f,&[]);
+        bp.push(0x17);bp
+    }
+
+    #[test]
+    fn ordinary_neutral_effector_does_not_replace_the_native_prefix() {
+        use ethornell_vm::render::RenderCommand;
+        let version=Some((656,2,Some(72)));
+        // The actual main-target raw BackML path is not a precomposited
+        // CPU texture. A neutral gradient must not replace it with a
+        // generic full-screen scratch image.
+        let mut differences=vec![];
+        for background in [false,true] {for edge in [0,1] {
+            let traces:Vec<_>=[None,Some(edge)].into_iter().map(|effect|{
+                let mut game=versioned_session(&neutral_effector_program(background,effect,0),version);
+                let trace=Rc::new(RefCell::new(Trace::default()));
+                game.enable_render_plan(Box::new(Sink(trace.clone()))).unwrap();
+                game.step(0).unwrap(); game.step(16_000_000).unwrap();
+                let plan=game.take_render_plan().expect("ordinary BackML plan, neutral effect");
+                assert!(!plan.has_unrecovered_blend()); assert!(game.take_frame().is_none());
+                let images:Vec<_>=plan.commands().iter().filter_map(|command|
+                    if let RenderCommand::DrawTexture{texture,..}=command.draw{
+                        let trace=trace.borrow(); let (info,image)=&trace.textures[&texture];
+                        Some(([info.width,info.height],image.rgba.clone()))
+                    }else{None}).collect();
+                (plan.commands().to_vec(),images)
+            }).collect();
+            if traces[1]!=traces[0] {
+                differences.push((background,edge,
+                    traces[1].1.iter().map(|v|v.0).collect::<Vec<_>>(),
+                    traces[0].1.iter().map(|v|v.0).collect::<Vec<_>>()));
+            }
+            assert_eq!(traces[0].1.len(),1);
+            assert_eq!(traces[0].1[0].0,if background{[800,600]}else{[3,2]});
+        }}
+        assert!(differences.is_empty(),"neutral effector replaced or changed a native prefix: {differences:?}");
+    }
+
+    fn authored_rain_program(mask:Option<(i32,i32,i32)>,mutate:bool) -> Vec<u8> {
+        let mut bp=vec![];
+        let mut call=|group:u8,id:u8,args:&[i32]|{
+            for &v in args {
+                if let Ok(v)=i8::try_from(v) {bp.extend([0,v as u8]);}
+                else if let Ok(v)=i16::try_from(v) {bp.push(1);bp.extend(v.to_le_bytes());}
+                else {bp.push(2);bp.extend(v.to_le_bytes());}
+            }
+            bp.extend([group,id]);
+        };
+        let rain=0xc1000000u32 as i32;
+        call(0x80,0x60,&[2,0,0]);
+        call(0x80,0x00,&[1]);
+        call(0xc0,0x40,&[64,48]);
+        call(0xc0,0x46,&[rain,-100,300,1000,100,-1000,2000]);
+        call(0xc0,0x47,&[rain,60]);call(0xc0,0x48,&[rain,350]);
+        call(0xc0,0x49,&[rain,0xffc05a28u32 as i32]);
+        call(0xc0,0x4a,&[rain,4]);call(0xc0,0x4b,&[rain,20]);
+        call(0xc0,0x4c,&[rain,0,0,0]);call(0xc0,0x4d,&[rain,0,0,0]);
+        call(0xc0,0x4e,&[rain,100]);call(0xc0,0x42,&[rain,40]);
+        let (selector,p)=if let Some((gate,selector,p))=mask{
+            call(0x90,0x11,&[30,64,48,3]);call(0x90,0x13,&[30,gate]);call(0xc0,0x43,&[rain,30]);(selector,p)
+        }else{(1,0)};
+        call(0xc0,0x44,&[rain,1]);call(0xc0,0x45,&[rain,0,0,selector,p,100]);
+        call(0xc0,0x4f,&[1,60]);call(0x80,0x5f,&[]);
+        if mutate{
+            call(0x90,0x13,&[30,255]);call(0x80,0x5f,&[]);
+            call(0x90,0x12,&[30]);call(0x90,0x11,&[30,64,48,3]);call(0x90,0x13,&[30,1]);call(0x80,0x5f,&[]);
+            call(0xc0,0x43,&[rain,30]);call(0x80,0x5f,&[]);
+            call(0xc0,0x44,&[rain,0]);call(0x80,0x5f,&[]);
+            call(0xc0,0x44,&[rain,1]);call(0x80,0x5f,&[]);
+        }
+        for _ in 0..8{call(0x80,0x5f,&[]);}
+        bp.push(0x17);bp
+    }
+
+    #[test]
+    fn ordinary_current_unmasked_rain_is_a_native_retained_argb_plane() {
+        use ethornell_vm::render::{NativeRgbxRawProfile,RenderCommand};
+        let version=Some((656,2,Some(72)));
+        let mut game=versioned_session(&authored_rain_program(None,false),version);
+        let trace=Rc::new(RefCell::new(Trace::default()));
+        game.enable_render_plan(Box::new(Sink(trace.clone()))).unwrap();
+        game.step(0).unwrap();
+        let _=game.take_render_plan();
+        game.step(16_000_000).unwrap();
+        let _=game.take_render_plan(); // bootstrap config, before the next native sample
+        game.step(32_000_000).unwrap();
+        let plan=game.take_render_plan().expect("actual retained rain redraw");
+        let draws:Vec<_>=plan.commands().iter().filter_map(|command|
+            if let RenderCommand::DrawTexture{texture,native_rgbx_parameter,native_rgbx_raw_profile:Some(NativeRgbxRawProfile::Bgi16562ArgbToRgbx),linear_sampling:false,..}=command.draw{
+                let trace=trace.borrow();let (info,image)=&trace.textures[&texture];
+                Some(([info.width,info.height],native_rgbx_parameter,image.rgba.clone()))
+            }else{None}).collect();
+        assert_eq!(draws.len(),1,"unmasked native rain is one retained screen bitmap, not zero fake drops");
+        assert_eq!(draws[0].0,[64,48]);
+        assert_eq!(draws[0].1,Some(0));
+        assert!(draws[0].2.chunks_exact(4).any(|p|p[3]!=0),"actual native stage emits visible line samples");
+        let hash=draws[0].2.iter().fold(0xcbf29ce484222325u64,|h,&b|(h^u64::from(b)).wrapping_mul(0x100000001b3));
+        assert_eq!(hash,0x8034abb30ffe2146); // independent original ordered line fixture, 2 stages
+        for (time,expected) in [(48_000_000,0x65304116f5e5f4a7u64),(64_000_000,0xfb1c09fe92504da8),(80_000_000,0xc3f9c56086fba5ca),(96_000_000,0xa0c986aff587eaa5)]{
+            game.step(time).unwrap();let plan=game.take_render_plan().expect("clocked retained plane commit");
+            let draw=plan.commands().iter().find_map(|c|if let RenderCommand::DrawTexture{texture,native_rgbx_parameter:Some(0),native_rgbx_raw_profile:Some(NativeRgbxRawProfile::Bgi16562ArgbToRgbx),..}=c.draw{Some(texture)}else{None}).unwrap();
+            let hash=trace.borrow().textures[&draw].1.rgba.iter().fold(0xcbf29ce484222325u64,|h,&b|(h^u64::from(b)).wrapping_mul(0x100000001b3));
+            assert_eq!(hash,expected,"actual plane at {time}ns");
+            assert!(!plan.has_unrecovered_blend());assert!(game.take_frame().is_none());
+        }
+        assert!(!plan.has_unrecovered_blend());assert!(game.take_frame().is_none());
+    }
+
+    #[test]
+    fn ordinary_current_rain_uses_distinct_live_binary_mask_receipts(){
+        use ethornell_vm::render::{HostPlanBlend,NativeRgbxMaskKind,NativeRgbxRawProfile,RenderCommand};
+        let version=Some((656,2,Some(72)));
+        for (gate,selector,p,expected_blend) in [
+            (0,1,0,HostPlanBlend::LegacyRgbxBinaryArgbGate),
+            (1,0,128,HostPlanBlend::LegacyRgbxBinaryArgbGate),
+            (255,1,128,HostPlanBlend::LegacyRgbxBinaryArgbGate),
+            (1,0x20,255,HostPlanBlend::LegacyRgbxBinaryArgbGate),
+            (1,0x80,37,HostPlanBlend::LegacyRgbxCopyInterpolation),
+            (255,0xff,3,HostPlanBlend::LegacyRgbxMaskChannel),
+            (0,2,64,HostPlanBlend::LegacyRgbxArithmetic),
+        ]{
+            let mut game=versioned_session(&authored_rain_program(Some((gate,selector,p)),false),version);
+            let trace=Rc::new(RefCell::new(Trace::default()));
+            game.enable_render_plan(Box::new(Sink(trace.clone()))).unwrap();
+            game.step(0).unwrap();game.step(16_000_000).unwrap();let _=game.take_render_plan();
+            game.step(32_000_000).unwrap();let plan=game.take_render_plan().unwrap();
+            let draws=plan.commands().iter().filter_map(|c|if let RenderCommand::DrawTexture{
+                texture,native_rgbx_parameter:Some(parameter),native_rgbx_raw_profile,native_rgbx_mask:Some(mask),ignore_source_alpha:false,linear_sampling:false,..
+            }=c.draw{Some((c,texture,parameter,mask,native_rgbx_raw_profile))}else{None}).collect::<Vec<_>>();
+            assert_eq!(draws.len(),1,"ordinary selector {selector:x}");
+            let (draw,texture,parameter,mask,profile)=draws[0];
+            assert_eq!(profile,(!matches!(selector,0|1|0x20)).then_some(NativeRgbxRawProfile::Bgi16562ArgbToRgbx));
+            assert_eq!(draw.blend,Some(expected_blend));assert_eq!(parameter,p as u16);
+            assert_eq!(mask.kind,NativeRgbxMaskKind::BinaryArgbGate{direct:matches!(selector,0|1|0x20)});
+            assert_eq!(mask.mask_src,[0.0,0.0,1.0,1.0]);
+            let trace=trace.borrow();
+            let source=&trace.textures[&texture].1;
+            let hash=source.rgba.iter().fold(0xcbf29ce484222325u64,|h,&b|(h^u64::from(b)).wrapping_mul(0x100000001b3));
+            assert_eq!(hash,0x8034abb30ffe2146);
+            assert!(trace.textures[&mask.mask_texture].1.rgba.chunks_exact(4).all(|pixel|pixel[0]==gate as u8));
+            assert!(!plan.has_unrecovered_blend());assert!(game.take_frame().is_none());
+        }
+    }
+
+    #[test]
+    fn ordinary_current_rain_rebind_and_hidden_clock_are_live(){
+        use ethornell_vm::render::RenderCommand;
+        let mut game=versioned_session(&authored_rain_program(Some((1,1,0)),true),Some((656,2,Some(72))));
+        let trace=Rc::new(RefCell::new(Trace::default()));
+        game.enable_render_plan(Box::new(Sink(trace.clone()))).unwrap();
+        game.step(0).unwrap();
+        for (time,expected_gate,expected_plane) in [
+            (16_000_000,Some(1),None),
+            (32_000_000,Some(255),Some(0x8034abb30ffe2146u64)),
+            (48_000_000,None,None), // stale bound descriptor generation, not unmasked fallback
+            (64_000_000,Some(1),Some(0xfb1c09fe92504da8)),
+            (80_000_000,None,None), // hidden continues native simulation
+            (96_000_000,Some(1),Some(0xa0c986aff587eaa5)),
+        ] {
+            game.step(time).unwrap();
+            let plan=game.take_render_plan().expect("ordinary committed native frame");
+            let draws:Vec<_>=plan.commands().iter().filter_map(|c|if let RenderCommand::DrawTexture{texture,native_rgbx_mask:Some(mask),..}=c.draw{
+                Some((texture,mask.mask_texture))
+            }else{None}).collect();
+            if let Some(gate)=expected_gate{
+                assert_eq!(draws.len(),1,"gate at {time}");
+                let trace=trace.borrow();
+                assert!(trace.textures[&draws[0].1].1.rgba.chunks_exact(4).all(|p|p[0]==gate));
+                if let Some(expect)=expected_plane{
+                    let hash=trace.textures[&draws[0].0].1.rgba.iter().fold(0xcbf29ce484222325u64,|h,&b|(h^u64::from(b)).wrapping_mul(0x100000001b3));
+                    assert_eq!(hash,expect);
+                }
+            }else{
+                assert!(draws.is_empty(),"stale/hidden native draw must be removed");
+                assert!(!plan.commands().iter().any(|c|matches!(c.draw,RenderCommand::DrawTexture{..})));
+            }
+            assert!(game.take_frame().is_none());
+        }
+    }
+
     fn authored_program() -> Vec<u8> {
         // Real native graph bitmap allocation, first background color,
         // view attach, input loop, save, second actual bitmap mutation.

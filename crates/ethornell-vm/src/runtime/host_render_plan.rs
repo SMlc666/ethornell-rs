@@ -394,6 +394,7 @@ impl PacketPresenter {
                     ignore_source_alpha,
                     blend_mode,
                     native_rgbx_parameter,
+                    native_rgbx_raw_profile,
                     native_rgbx_transition,
                     native_rgbx_mask,
                     native_rgbx_fixed16_sample,
@@ -584,6 +585,7 @@ impl PacketPresenter {
                     }
                     use crate::render::shared::NativeRgbxMaskKind;
                     let mut direct_sprite_mask=false;
+                    let mut direct_binary_gate=false;
                     let mut backf_mask=false;
                     if let Some(mask)=native_rgbx_mask{
                         let source=self.sink.texture_info(mask.mask_texture).ok_or_else(||error("native mask source absent"))?;
@@ -609,6 +611,27 @@ impl PacketPresenter {
                                 }
                                 direct_sprite_mask=direct;
                             }
+                            NativeRgbxMaskKind::BinaryArgbGate{direct}=>{
+                                if native_rgbx_parameter.is_none_or(|p|p>256)||ignore_source_alpha||linear_sampling||rotation_degrees!=0.0||destination_quad.is_some()||source.width==0||source.height==0
+                                    ||direct!=matches!(blend_mode,0|1|0x20)||native_rgbx_vector_sample.is_some()
+                                    ||native_rgbx_horizontal_filter.is_some()||native_rgbx_mosaic.is_some()
+                                    ||native_rgbx_displacement.is_some()||native_rgbx_perspective.is_some()
+                                    ||mask.mask_src[0]<0.0||mask.mask_src[1]<0.0||mask.mask_src[2]<=0.0||mask.mask_src[3]<=0.0
+                                    ||mask.mask_src[0]+mask.mask_src[2]>1.000001||mask.mask_src[1]+mask.mask_src[3]>1.000001{
+                                    return Err(error("invalid native binary ARGB gate sources"));
+                                }
+                                direct_binary_gate=direct;
+                            }
+                        }
+                    }
+                    if native_rgbx_raw_profile.is_some(){
+                        // The current ordinary raw router does not describe
+                        // transforms, graded masks or the direct binary gate.
+                        if native_rgbx_parameter.is_none_or(|p|p>256)||ignore_source_alpha||linear_sampling||rotation_degrees!=0.0||destination_quad.is_some()||native_rgbx_transition.is_some()
+                            ||native_rgbx_fixed16_sample.is_some()||native_rgbx_vector_sample.is_some()||native_rgbx_horizontal_filter.is_some()
+                            ||native_rgbx_mosaic.is_some()||native_rgbx_displacement.is_some()||native_rgbx_perspective.is_some()
+                            ||native_rgbx_mask.is_some_and(|m|!matches!(m.kind,NativeRgbxMaskKind::BinaryArgbGate{direct:false})){
+                            return Err(error("invalid current native ordinary raw profile"));
                         }
                     }
                     let mut direct_transition=false;
@@ -626,6 +649,7 @@ impl PacketPresenter {
                         direct_transition=!transition.rgb_cache;
                     }
                     let blend=if backf_mask{HostPlanBlend::LegacyRgbxMasked}
+                    else if direct_binary_gate{HostPlanBlend::LegacyRgbxBinaryArgbGate}
                     else if direct_sprite_mask{HostPlanBlend::LegacyRgbxSpriteMask}
                     else if direct_transition{HostPlanBlend::LegacyRgbxTransition}
                     else if native_rgbx_parameter.is_some() && matches!(blend_mode, 0 | 1 | 0x20) {
@@ -731,6 +755,7 @@ impl PacketPresenter {
                             ignore_source_alpha: false,
                             blend_mode: 1,
                             native_rgbx_parameter: None,
+                            native_rgbx_raw_profile: None,
                             native_rgbx_transition: None,
                             native_rgbx_mask: None,
                             native_rgbx_fixed16_sample: None,
