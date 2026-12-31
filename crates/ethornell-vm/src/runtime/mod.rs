@@ -8446,6 +8446,75 @@ impl RuntimeTraceApi {
         true
     }
 
+    /// Graph90:83 reads the Window's private composed bitmap (42C940 ->
+    /// 40AF50), not its later presentation draw. For a full plain Window,
+    /// Graph90:86's known format2 backing is the complete composed bitmap.
+    /// Other local composition remains unqualified. The exact 1.656.2
+    /// renderer additionally separates the text valid rectangle and native
+    /// CDspObj member tree from its own full-extent private bitmap.
+    fn plain_native_window_capture(
+        &self, window: i32, target_size: Option<(u32, u32)>,
+    ) -> Option<DecodedImage> {
+        let surface = self.graph_surfaces.get(&window)?;
+        let (width, height) = target_size?;
+        let parent = self.display_tree.parent(window);
+        let children = self.display_tree.children(window);
+        let full_region = (surface.valid_left, surface.valid_top, surface.valid_right, surface.valid_bottom)
+            == (0, 0, width as i32 - 1, height as i32 - 1);
+        // In 1.656.2 / Compatibility 1.72 the capture allocator uses the
+        // object's full dimensions, while 90:88 changes only the separate
+        // text valid rectangle. The private copy never traverses display
+        // members. Qualify only explicitly linked ordinary Window members,
+        // not unknown local layers, controls or synthetic surface relations.
+        let known_extent_and_members = if self.native_renderer_bgi_16562 {
+            let ordinary_window = |id| self.display_tree.kind(id) == Some(NativeDisplayKind::Window)
+                && self.graph_surfaces.contains_key(&id);
+            let members = self.graph_native_member_children(window);
+            let linked_child = |child| ordinary_window(child)
+                && self.graph_native_owners.get(&child) == Some(&window)
+                && self.graph_links.parent(child) == Some(window);
+            self.graph_native_owners.get(&window).copied() == parent
+                && self.graph_links.parent(window) == parent
+                && parent.is_none_or(ordinary_window)
+                && members.len() == children.len()
+                && children.iter().copied().all(linked_child)
+                && [surface.valid_left, surface.valid_right].into_iter().all(|x| (0..width as i32).contains(&x))
+                && [surface.valid_top, surface.valid_bottom].into_iter().all(|y| (0..height as i32).contains(&y))
+        } else {
+            parent.is_none() && children.is_empty() && full_region
+        };
+        if self.display_tree.kind(window) != Some(NativeDisplayKind::Window)
+            || surface.resource_id != Some(window) || surface.own_buffer_format != Some(2)
+            || self.bitmap_formats.get(&window).is_some_and(|format| *format != 2)
+            || !known_extent_and_members || surface.parent_surface.is_some()
+            || self.graph_surfaces.values().any(|child| child.parent_surface == Some(window))
+            || !self.window_background_enabled(window) || surface.punch_items
+            || surface.composition_order != [0, 1, 2]
+            || (surface.width, surface.height) != (width as f32, height as f32)
+            || (surface.viewport_x, surface.viewport_y) != (0.0, 0.0)
+            || (surface.viewport_width, surface.viewport_height) != (surface.width, surface.height)
+            || self.graph_layers.iter().any(|(&id, layer)| {
+                id == window || layer.target_surface == Some(window) || layer.owner_object == Some(window)
+            })
+            || self.text_nodes.values().any(|node| {
+                node.target_surface == Some(window) || node.owner_object == Some(window)
+            })
+            || self.graph_images.contains_key(&snapshot::window_text_bitmap_key(window))
+            || self.window_selection_overlays(window).next().is_some()
+            || self.graph_input_objects.values().any(|processor| processor.is_live() && processor.layer == window)
+        {
+            return None;
+        }
+        let resource = self.graph_resources.get(&window)?;
+        if resource.source_rect.is_some() || resource.key != format!("runtime:surface:{window}:backing") {
+            return None;
+        }
+        // Only an actual retained backing qualifies, never the bitmap lookup's
+        // synthesized blank fallback. Cloning preserves source ownership.
+        let image = self.graph_images.get(&resource.key)?;
+        ((image.width, image.height) == (width, height)).then(|| image.clone())
+    }
+
     fn render_graph_object_to_bitmap(&mut self, object_id: i32, bitmap_id: i32) -> bool {
         let target_size = self.bitmap_dimensions.get(&bitmap_id).copied();
         self.flush_deferred_backf();
@@ -8454,7 +8523,8 @@ impl RuntimeTraceApi {
         self.refresh_aux_masked_mode5_sprites();
         self.refresh_linked_sprite_masks();
         self.refresh_native_sprite_filters();
-        let Some(image) = snapshot::compose_graph_object(self, object_id, target_size) else {
+        let Some(image) = self.plain_native_window_capture(object_id, target_size)
+            .or_else(|| snapshot::compose_graph_object(self, object_id, target_size)) else {
             return false;
         };
         let dimensions = (image.width, image.height);
@@ -9687,6 +9757,7 @@ impl RuntimeTraceApi {
         // Source1/p0 is precisely the existing fast opaque replace draw;
         // only ARGB→RGBX raw80 needs destination-independent integer Q7.
         if self.current_rain_draw(item){return self.native_rain_rgbx_parameter(item);}
+        if self.current_particle_draw(item){return self.native_particle_rgbx_parameter(item);}
         if self.native_mode6_draw(item).is_some(){return self.native_rgbx_parameter(item);}
         if self.direct_background_copy_source_format(item)==Some(2){return Some(0);}
         if !self.is_legacy_rgbx_draw(item) {return None;}
@@ -14900,6 +14971,206 @@ mod input_tests {
                 assert_eq!(api.graph_bitmap_image(bitmap).unwrap().rgba,source.concat());
                 call_graph(&mut api,0x90,0x81,&mut vec![Value::Int(window)]).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn plain_window_capture_copies_own_format2_bytes_not_display_effects() {
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        let call=|api:&mut super::RuntimeTraceApi,id,args:&[i32]| {
+            call_graph(api,0x90,id,&mut args.iter().copied().map(Value::Int).collect()).unwrap()
+        };
+        let pattern=[[90,20,250,0],[0,0,200,200],[140,95,30,255],[5,200,140,1],[50,3,9,127],[128,180,240,254]];
+        let source=(0..33*21).flat_map(|i|pattern[i%pattern.len()]).collect::<Vec<_>>();
+        // Actual Graph90:80/86/85/84/83, with independently authored
+        // raw test pixels. No display composition helper in the oracle.
+        let mut failures=Vec::new();
+        for sf in [1,2] {
+            let bitmap=1800+sf;
+            api.store_runtime_bitmap(bitmap,DecodedImage{width:33,height:21,rgba:source.clone()},sf);
+            for (w,h) in [(33,21),(32,20),(35,23)] {
+                let Value::Int(window)=call(&mut api,0x80,&[w,h]) else {panic!("Window allocation failed")};
+                call(&mut api,0x86,&[window,0,0,bitmap]);
+                let key=api.graph_resources[&window].key.clone();
+                let revision=api.graph_image_revisions[&key];
+                let mut expected=vec![0;w as usize*h as usize*4];
+                for y in 0..h.min(21) {for x in 0..w.min(33) {
+                    let at=((y*33+x)*4) as usize;
+                    let mut px:[u8;4]=source[at..at+4].try_into().unwrap();
+                    if sf==1{px[3]=255;}
+                    expected[((y*w+x)*4) as usize..((y*w+x)*4+4) as usize].copy_from_slice(&px);
+                }}
+                assert_eq!(api.graph_bitmap_image(window).unwrap().rgba,expected);
+                let capture=1803;
+                // The destination is recreated, not drawn into an old slot.
+                call(&mut api,0x11,&[capture,8,7,1]);
+                for (mode,p,drawn) in [(128,0,1),(0,128,1),(1,128,1),(128,256,1),(0,0,0)] {
+                    call(&mut api,0x85,&[window,13,29,mode,p,0,51]);
+                    call(&mut api,0x84,&[window,drawn]);
+                    assert_eq!(api.graph_object_properties[&window].blend_mode,mode);
+                    assert_eq!(api.graph_object_properties[&window].transparency_parameter(),p);
+                    api.sync_display_tree_from_runtime();
+                    call(&mut api,0x83,&[capture,window]);
+                    let captured=api.graph_bitmap_image(capture).unwrap();
+                    assert_eq!((captured.width,captured.height),(w as u32,h as u32));
+                    assert_eq!(api.bitmap_formats[&capture],2);
+                    if captured.rgba!=expected {
+                        let differing=captured.rgba.chunks_exact(4).zip(expected.chunks_exact(4)).filter(|(a,b)|a!=b).count();
+                        failures.push((sf,w,h,mode,p,drawn,differing));
+                    }
+                    assert_eq!(api.graph_bitmap_image(window).unwrap().rgba,expected);
+                    assert_eq!(api.graph_image_revisions[&key],revision);
+                    assert_eq!(api.graph_bitmap_image(bitmap).unwrap().rgba,source);
+                    call(&mut api,0x13,&[capture,0x00123456]);
+                    assert_eq!(api.graph_bitmap_image(window).unwrap().rgba,expected);
+                }
+                call(&mut api,0x81,&[window]);
+            }
+        }
+        assert!(failures.is_empty(),"own-buffer capture failures (source format,width,height,display mode,p,drawn,differing pixels): {failures:?}");
+    }
+
+    #[test]
+    fn bgi16562_plain_private_capture_ignores_text_region_and_native_window_members() {
+        let call=|api:&mut super::RuntimeTraceApi,group,id,args:&[i32]| {
+            call_graph(api,group,id,&mut args.iter().copied().map(Value::Int).collect())
+                .unwrap_or_else(|error|panic!("{group:02x}:{id:02x} {args:?}: {error}"))
+        };
+        let create_window=|api:&mut super::RuntimeTraceApi,bitmap,color,format|{
+            call(api,0x90,0x11,&[bitmap,33,21,format]);
+            call(api,0x90,0x13,&[bitmap,color]);
+            let Value::Int(window)=call(api,0x90,0x80,&[33,21]) else{panic!("Window allocation failed")};
+            call(api,0x90,0x86,&[window,0,0,bitmap]);
+            call(api,0x90,0x85,&[window,12,17,128,0,0,51]);
+            window
+        };
+        let mut failures=Vec::new();
+        for variant in ["partial","single","reversed","child","parent","nested-partial"] {
+            for (fmt,color,expected) in [
+                (2,0x005a14fa,[90,20,250,0]),
+                (2,0x8064c850u32 as i32,[100,200,80,128]),
+                (1,0x005a14fa,[90,20,250,255]),
+            ] {
+                let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+                let mut api=super::RuntimeTraceApi::new(manager);
+                api.native_renderer_bgi_16562=true;
+                api.native_host_plan_enabled=true;
+                let window=create_window(&mut api,1910,color,fmt);
+                if matches!(variant,"parent"|"nested-partial") {
+                    let parent=create_window(&mut api,1912,0xff251189u32 as i32,2);
+                    call(&mut api,0x91,0x3e,&[parent,window,5,6]);
+                    assert_eq!(api.graph_native_owners.get(&window),Some(&parent));
+                }
+                if matches!(variant,"child"|"nested-partial") {
+                    let child=create_window(&mut api,1913,0xffed329au32 as i32,2);
+                    call(&mut api,0x91,0x3e,&[window,child,5,6]);
+                    assert_eq!(api.graph_native_owners.get(&child),Some(&window));
+                }
+                match variant {
+                    "partial"|"nested-partial"=>{call(&mut api,0x90,0x88,&[window,3,4,21,10]);}
+                    "single"=>{call(&mut api,0x90,0x88,&[window,7,8,1,1]);}
+                    // Both inclusive corners remain inside the bitmap. This
+                    // legal text rectangle does not select a capture crop.
+                    "reversed"=>{call(&mut api,0x90,0x88,&[window,9,7,-4,-3]);}
+                    _=>{}
+                }
+                api.sync_display_tree_from_runtime();
+                let owners=api.graph_native_owners.clone();
+                let draw_items=api.graph_output_draw_items();
+                let backing=api.graph_resources[&window].key.clone();
+                let revision=api.graph_image_revisions[&backing];
+                assert_eq!(api.graph_bitmap_image(window).unwrap().rgba,expected.repeat(693));
+                call(&mut api,0x90,0x11,&[1911,4,3,1]);
+                call(&mut api,0x90,0x83,&[1911,window]);
+                let image=api.graph_bitmap_image(1911).unwrap();
+                assert_eq!((image.width,image.height),(33,21),"{variant}");
+                assert_eq!(api.bitmap_formats[&1911],2);
+                if image.rgba!=expected.repeat(693) {
+                    failures.push((variant,fmt,color,image.rgba[..4].to_vec(),expected));
+                }
+                assert_eq!(api.graph_image_revisions[&backing],revision);
+                assert_eq!(api.graph_bitmap_image(window).unwrap().rgba,expected.repeat(693));
+                api.sync_display_tree_from_runtime();
+                assert_eq!(api.graph_native_owners,owners);
+                assert_eq!(api.graph_output_draw_items(),draw_items,"display path changed for {variant}");
+            }
+        }
+        assert!(failures.is_empty(),"private source pixels changed: {failures:?}");
+    }
+
+    #[test]
+    fn private_window_capture_does_not_qualify_unrecovered_composition() {
+        let call=|api:&mut super::RuntimeTraceApi,group,id,args:&[i32]| {
+            call_graph(api,group,id,&mut args.iter().copied().map(Value::Int).collect())
+                .unwrap_or_else(|error|panic!("{group:02x}:{id:02x} {args:?}: {error}"))
+        };
+        let variants=["plain-rebind","child","parent","text-bitmap","isolated","composition-order","valid-region","back-disabled","unknown-format","sprite-child"];
+        for (exact, variant) in [false,true].into_iter().flat_map(|exact|variants.into_iter().map(move |variant|(exact,variant))) {
+            // These three are qualified only in the exact newer profile,
+            // tested by the separate full-extent native-dispatch matrix.
+            if exact&&matches!(variant,"child"|"parent"|"valid-region"){continue;}
+            let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            let mut api=super::RuntimeTraceApi::new(manager);
+            api.native_renderer_bgi_16562=exact;
+            // Create/fill the source through ordinary native commands too:
+            // alpha=0 with nonzero hidden RGB, then fractional-alpha replacement.
+            let (src,dst)=(1900,1901);
+            call(&mut api,0x90,0x11,&[src,32,20,2]);
+            call(&mut api,0x90,0x13,&[src,0x005a14fa]);
+            let Value::Int(window)=call(&mut api,0x90,0x80,&[32,20]) else{panic!("Window allocation failed")};
+            call(&mut api,0x90,0x86,&[window,0,0,src]);
+            let retained=[90,20,250,0].repeat(640);
+            assert_eq!(api.plain_native_window_capture(window,Some((32,20))).unwrap().rgba,retained);
+            match variant {
+                "plain-rebind"=>{
+                    call(&mut api,0x90,0x83,&[dst,window]);
+                    assert_eq!(api.graph_bitmap_image(dst).unwrap().rgba,retained);
+                    call(&mut api,0x90,0x13,&[src,0x800b1642u32 as i32]);
+                    call(&mut api,0x90,0x83,&[dst,window]);
+                    assert_eq!(api.graph_bitmap_image(dst).unwrap().rgba,retained);
+                    call(&mut api,0x90,0x86,&[window,0,0,src]);
+                    call(&mut api,0x90,0x83,&[dst,window]);
+                    assert_eq!(api.graph_bitmap_image(dst).unwrap().rgba,[11,22,66,128].repeat(640));
+                    call(&mut api,0x90,0x81,&[window]);
+                    assert!(api.plain_native_window_capture(window,Some((32,20))).is_none());
+                    continue;
+                }
+                "child" | "parent"=>{
+                    let Value::Int(other)=call(&mut api,0x90,0x80,&[32,20]) else{panic!("Window allocation failed")};
+                    let (owner,child)=if variant=="child"{(window,other)}else{(other,window)};
+                    call(&mut api,0x91,0x3e,&[owner,child,1,2]);
+                }
+                "sprite-child"=>{
+                    let Value::Int(sprite)=call(&mut api,0x90,0x50,&[]) else{panic!("Sprite allocation failed")};
+                    call(&mut api,0x90,0x56,&[sprite,0,0,src,128,0,51]);
+                    call(&mut api,0x91,0x3e,&[window,sprite,1,2]);
+                    assert_eq!(api.graph_native_owners.get(&sprite),Some(&window));
+                }
+                "text-bitmap"=>{
+                    call(&mut api,0x90,0x13,&[src,0xff0b1642u32 as i32]);
+                    call(&mut api,0x92,0x8d,&[window,1,2,src,128,0]);
+                    assert!(api.graph_images.contains_key(&super::snapshot::window_text_bitmap_key(window)));
+                }
+                "isolated"=>{call(&mut api,0x90,0x87,&[window,1]);}
+                "composition-order"=>{call(&mut api,0x90,0x82,&[window,1]);}
+                "valid-region"=>{call(&mut api,0x90,0x88,&[window,1,1,30,18]);}
+                "back-disabled"=>{call(&mut api,0x92,0x88,&[window,0]);}
+                "unknown-format"=>{
+                    call(&mut api,0x90,0x11,&[src,32,20,3]);
+                    call(&mut api,0x90,0x13,&[src,0x000000be]);
+                    call(&mut api,0x90,0x86,&[window,0,0,src]);
+                    assert_eq!(api.graph_surfaces[&window].own_buffer_format,None);
+                }
+                _=>unreachable!(),
+            }
+            api.sync_display_tree_from_runtime();
+            // These modes retain the pre-existing compositor; test its
+            // preservation, not an unproven native equivalence claim.
+            assert!(api.plain_native_window_capture(window,Some((32,20))).is_none(),"{variant}");
+            let previous=super::snapshot::compose_graph_object(&api,window,Some((32,20))).unwrap();
+            call(&mut api,0x90,0x83,&[dst,window]);
+            assert_eq!(api.graph_bitmap_image(dst).unwrap().rgba,previous.rgba,"{variant}");
         }
     }
 
@@ -35830,12 +36101,16 @@ impl crate::SoundApi for RuntimeTraceApi {
         let mut state = std::mem::take(&mut self.native_effect);
         let status = state.configure_particle_frame_tables(handle, count, first, second);
         if status == 0 {
-            self.render_native_particle_screen(
-                &mut state,
-                handle,
-                self.engine_time_ms as u32,
-                false,
-            );
+            if self.native_renderer_bgi_16562 {
+                self.clear_native_particle_screen(&mut state,handle);
+            }else{
+                self.render_native_particle_screen(
+                    &mut state,
+                    handle,
+                    self.engine_time_ms as u32,
+                    false,
+                );
+            }
         }
         self.native_effect = state;
         status

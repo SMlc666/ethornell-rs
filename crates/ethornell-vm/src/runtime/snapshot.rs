@@ -670,7 +670,7 @@ pub(crate) fn compose_runtime_region(
     };
     clear_region(&mut out);
     draw_runtime_region(
-        api, include_text, maximum_priority, origin, api.graph_output_draw_items(), &mut out,
+        api, include_text, maximum_priority, origin, api.graph_output_draw_items(), &mut out, false,
     );
     out
 }
@@ -751,7 +751,9 @@ pub(super) fn capture_runtime_region(
         Some(key) if !is_source(&key) => api.graph_images.remove(&key).ok_or_else(missing)?,
         _ => scratch()?,
     };
-    draw_runtime_region(api, true, Some(priority), origin, items, &mut out);
+    // Only the actual Graph91 format1-validated destination qualifies this
+    // retained particle capture. This is not a CPU display fallback.
+    draw_runtime_region(api, true, Some(priority), origin, items, &mut out, true);
     if !api.replace_graph_bitmap_pixels(bitmap, out) {
         return Err(missing());
     }
@@ -769,6 +771,7 @@ fn draw_runtime_region(
     origin: [i32; 2],
     draw_items: Vec<RuntimeGraphDrawItem>,
     out: &mut DecodedImage,
+    graph91_rgbx_capture: bool,
 ) {
     // sub_430D30 draws the same CObjectManager list as the frame, stopping at
     // the priority bound; stale Back-class resources are not part of it.
@@ -796,7 +799,7 @@ fn draw_runtime_region(
         // Script-visible Graph91:05 and the CPU RGBX display use the
         // same source operation on demand. Ordinary strict GPU presentation
         // never enters this CPU snapshot path or materializes a faded copy.
-        if composite_current_native_rain(api,out,src,&item,origin)||composite_native_backml(api,out,&item,origin)||composite_direct_backf_mask(api,out,src,&item,origin)||composite_direct_backf_sentinel(api,out,src,&item,origin)
+        if composite_current_native_retained_argb(api,out,src,&item,origin,graph91_rgbx_capture)||composite_native_backml(api,out,&item,origin)||composite_direct_backf_mask(api,out,src,&item,origin)||composite_direct_backf_sentinel(api,out,src,&item,origin)
             ||composite_native_horizontal_filter(api,out,src,&item,origin)||composite_native_mosaic(api,out,src,&item,origin)||composite_native_displacement(api,out,src,&item,origin)
             ||composite_native_affine_background(api,out,src,&item)
             ||composite_native_mode1(api,out,src,&item,origin)||composite_native_sprite_mask(api,out,src,&item,origin)||composite_native_sprite_vector(api,out,src,&item,origin)||composite_native_mode6(api,out,src,&item,origin)||composite_native_fixed16_sprite(api,out,src,&item,origin) {continue;}
@@ -1128,17 +1131,23 @@ fn composite_direct_backf_mask(api:&RuntimeTraceApi,out:&mut DecodedImage,src:&D
     true
 }
 
-/// Rain's retained plane is a native ARGB bitmap. A script-requested
-/// RGBX capture consumes the same clipped integer command as the normal GPU.
-fn composite_current_native_rain(
+/// Current retained ARGB native screen planes use the same clipped
+/// RGBX arithmetic on an explicitly requested Graph91 bitmap capture.
+/// Rain also retains its pre-existing snapshot behavior; Particle is
+/// admitted only from the actual format1-validated Graph91 path.
+fn composite_current_native_retained_argb(
     api:&RuntimeTraceApi,out:&mut DecodedImage,src:&DecodedImage,
-    item:&RuntimeGraphDrawItem,origin:[i32;2],
+    item:&RuntimeGraphDrawItem,origin:[i32;2],graph91_rgbx_capture:bool,
 )->bool{
-    if !api.current_rain_draw(item){return false;}
-    let Some(parameter)=api.native_rain_rgbx_parameter(item) else{
-        record_raster_error("Unqualified native retained Rain capture");return true;
+    let particle=graph91_rgbx_capture&&api.current_particle_draw(item);
+    if !particle&&!api.current_rain_draw(item){return false;}
+    let parameter=if particle{api.native_particle_rgbx_parameter(item)}
+        else{api.native_rain_rgbx_parameter(item)};
+    let Some(parameter)=parameter else{
+        record_raster_error(if particle{"Unqualified native retained Particle capture"}
+            else{"Unqualified native retained Rain capture"});return true;
     };
-    let mask=api.native_rain_mask_sources(item);
+    let mask=if particle{None}else{api.native_rain_mask_sources(item)};
     let item=translated_item(item.clone(),origin);
     let(mut x0,mut y0,mut x1,mut y1)=(item.x.max(0.0),item.y.max(0.0),
         (item.x+item.width).min(out.width as f32),(item.y+item.height).min(out.height as f32));
@@ -1155,7 +1164,8 @@ fn composite_current_native_rain(
     }else{
         super::bitmap_blend::blit_bgi16562_argb_rgbx(out,&pixels,x0 as i32,y0 as i32,item.blend_mode,i32::from(parameter))
     };
-    if !ok{record_raster_error("Unsupported native retained Rain capture selector");return true;}
+    if !ok{record_raster_error(if particle{"Unsupported native retained Particle capture selector"}
+        else{"Unsupported native retained Rain capture selector"});return true;}
     // Normalized RGBX readback does not promise the unused fourth byte.
     for y in y0 as usize..y1 as usize{
         let row=(y*out.width as usize+x0 as usize)*4;

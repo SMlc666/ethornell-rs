@@ -483,12 +483,22 @@ fn native_argb_dual_integer_q7_matches_named_physical_sse_exhaustive(){
     assert_eq!((cases,zero,rational_diff),(16_842_752,767,219_021));
     eprintln!("ARGB_Q7_AMD_PHYSICAL_EXACT cases={cases} zero_indefinite={zero} rational_diff={rational_diff}");
 }
-fn native_inverse(value:f32)->f32{
+/// Raw named-AMD RCPPS for the already-qualified positive-normal
+/// perspective interval and the retained ARGB2 alpha-pair total. Zero
+/// input produces positive infinity, as on the named native SSE profile.
+/// The raw alpha-pair branch does not apply perspective's Newton step.
+pub(crate) fn native_raw_reciprocal(value:f32)->f32{
+    if value==0.0{return f32::INFINITY;}
     let bits=value.to_bits();
     let exponent=(bits>>23)&255;
     debug_assert!((1..=252).contains(&exponent)&&bits>>31==0);
     let mantissa=reciprocal_word(((bits&0x7f_ffff)>>11) as usize)&0x7f_ffff;
-    let r=f32::from_bits(((253-exponent)<<23)|mantissa);
+    f32::from_bits(((253-exponent)<<23)|mantissa)
+}
+fn native_inverse(value:f32)->f32{
+    let bits=value.to_bits();
+    debug_assert!((1..=252).contains(&((bits>>23)&255))&&bits>>31==0);
+    let r=native_raw_reciprocal(value);
     let squared=r*r;
     let correction=squared*value;
     (r+r)-correction

@@ -184,6 +184,9 @@ fn prepare_scene_frame(
             if api.current_rain_draw(item)&&api.native_rain_rgbx_parameter(item).is_none(){
                 return Err(EthornellError::UnsupportedFormat("unqualified native retained Rain screen".into()));
             }
+            if api.current_particle_draw(item)&&api.native_particle_rgbx_parameter(item).is_none(){
+                return Err(EthornellError::UnsupportedFormat("unqualified native retained Particle screen".into()));
+            }
             if item.owner_object.is_some_and(|owner|matches!(api.display_tree.kind(owner),Some(NativeDisplayKind::BackN|NativeDisplayKind::BackS|NativeDisplayKind::BackD)))
                 && item.key!=native_background::BACK_INACTIVE_FILL_KEY&&api.direct_background_copy_source_format(item).is_none() {
                 return Err(EthornellError::UnsupportedFormat("unqualified native direct background copy source".into()));
@@ -770,7 +773,7 @@ fn compose_commands(
                 item.blend_mode,commands.len())));
         }
         let mut draw=texture_command(&item,texture,graph_render_z(flattened_z),native_parameter);
-        if api.current_rain_draw(&item){
+        if api.current_rain_draw(&item)||api.current_particle_draw(&item){
             let RenderCommand::DrawTexture{native_rgbx_raw_profile,linear_sampling,..}=&mut draw else{unreachable!()};
             *native_rgbx_raw_profile=Some(crate::render::shared::NativeRgbxRawProfile::Bgi16562ArgbToRgbx);*linear_sampling=false;
         }

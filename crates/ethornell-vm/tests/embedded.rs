@@ -669,6 +669,281 @@ api-set = "amachoco"
         }
     }
 
+    fn authored_particle_retained_program() -> Vec<u8> {
+        authored_particle_display_program(0xffb06020u32 as i32, [5,3,0x80,0,100])
+    }
+
+    fn authored_particle_display_program(color:i32, display:[i32;5]) -> Vec<u8> {
+        let mut bp=vec![];
+        let mut call=|group:u8,id:u8,args:&[i32]|{
+            for &v in args{
+                if let Ok(v)=i8::try_from(v){bp.extend([0,v as u8]);}
+                else if let Ok(v)=i16::try_from(v){bp.push(1);bp.extend(v.to_le_bytes());}
+                else{bp.push(2);bp.extend(v.to_le_bytes());}
+            }
+            bp.extend([group,id]);
+        };
+        let particle=0xc0000000u32 as i32;
+        call(0x80,0x60,&[2,0,0]);call(0x80,0x00,&[1]);
+        call(0x90,0x11,&[30,7,5,2]);call(0x90,0x13,&[30,color]);
+        call(0xc0,0x00,&[64,48]);call(0xc0,0x24,&[0,30]);
+        // One live native snow particle; fixed8 X advances three pixels
+        // per simulation stage, no random position or camera rotation.
+        call(0xc0,0x25,&[0,0,0,0,3*256*256,0,0,0,0,0,0]);
+        call(0xc0,0x0b,&[particle,0,0,0,0,0,0,80,32,24]);
+        call(0xc0,0x20,&[particle,0,1,0]);call(0xc0,0x09,&[particle,0]);
+        call(0xc0,0x05,&[particle,0,0,0x80,0,10]);call(0x80,0x5f,&[]);
+        call(0xc0,0x08,&[particle]);call(0x80,0x5f,&[]);
+        // Native C0:05 is display-only even while the world advances.
+        call(0xc0,0x05,&[particle,display[0],display[1],display[2],display[3],display[4]]);call(0x80,0x5f,&[]);
+        call(0xc0,0x08,&[particle]);call(0x80,0x5f,&[]);
+        for _ in 0..4{call(0x80,0x5f,&[]);}bp.push(0x17);bp
+    }
+
+    #[test]
+    fn ordinary_current_particle_display_does_not_commit_live_world(){
+        use ethornell_vm::render::RenderCommand;
+        let mut game=versioned_session(&authored_particle_retained_program(),Some((656,2,Some(72))));
+        let trace=Rc::new(RefCell::new(Trace::default()));game.enable_render_plan(Box::new(Sink(trace.clone()))).unwrap();
+        game.step(0).unwrap();game.step(16_000_000).unwrap();let _=game.take_render_plan();
+        let sample=|game:&mut HostRuntime,time:u64|{
+            game.step(time).unwrap();
+            let plan=game.take_render_plan().expect("current native particle presentation");
+            let (id,x,y)=plan.commands().iter().find_map(|row|if let RenderCommand::DrawTexture{texture,x,y,width,height,..}=row.draw{
+                if width==64.0&&height==48.0{Some((texture,x,y))}else{None}
+            }else{None}).expect("one retained screen plane");
+            let t=trace.borrow();let (descriptor,pixels)=&t.textures[&id];
+            let hash=pixels.rgba.iter().fold(0xcbf29ce484222325u64,|h,&b|(h^u64::from(b)).wrapping_mul(0x100000001b3));
+            assert!(pixels.rgba.chunks_exact(4).any(|p|p[3]!=0),"genuine nonempty source plane");
+            (id,descriptor.revision,hash,x,y)
+        };
+        let first=sample(&mut game,32_000_000);
+        let display=sample(&mut game,48_000_000);
+        assert_eq!([display.3,display.4],[5.0,3.0]);
+        assert_eq!((display.0,display.1,display.2),(first.0,first.1,first.2),"display setter must retain exact committed source until native commit");
+        let next=sample(&mut game,64_000_000);
+        assert_ne!(next.2,first.2,"next explicit native commit publishes the advanced world");
+    }
+
+    #[test]
+    fn ordinary_current_particle_final_uses_exact_shared_retained_raw_profile(){
+        use ethornell_vm::render::{HostPlanBlend,RenderCommand,NativeRgbxRawProfile};
+        for (index,mode,parameter) in [(0,0,27),(1,1,0),(2,0x20,128),(3,0x80,0),
+            (4,6,27),(5,8,128),(6,0xff,3),(7,0xc1,128)] {
+            let color=if index&1==0{0xfeb06020u32}else{0xff20b060u32};
+            let display=[if index&1==0{-31}else{5},if index%3==0{-20}else{3},mode,parameter,100];
+            let bp=authored_particle_display_program(color as i32,display);
+            let mut game=versioned_session(&bp,Some((656,2,Some(72))));
+            let trace=Rc::new(RefCell::new(Trace::default()));
+            game.enable_render_plan(Box::new(Sink(trace.clone()))).unwrap();
+            for time in [0,16_000_000,32_000_000]{game.step(time).unwrap();let _=game.take_render_plan();}
+            game.step(48_000_000).unwrap();
+            let plan=game.take_render_plan().expect("real current particle main presentation");
+            let mut count=0;
+            for command in plan.commands(){
+                if let RenderCommand::DrawTexture{texture,x,y,width,height,blend_mode,src_x,src_y,src_width,src_height,
+                    native_rgbx_parameter,native_rgbx_raw_profile,native_rgbx_mask,linear_sampling,ignore_source_alpha,..}=command.draw {
+                    if width!=64.0||height!=48.0{continue;}
+                    count+=1;
+                    let t=trace.borrow();let source=&t.textures[&texture].1;
+                    assert!(source.rgba.chunks_exact(4).any(|p|p[3]!=0),"real nonempty retained plane");
+                    assert_eq!(blend_mode,mode);assert_eq!(native_rgbx_parameter,Some(parameter as u16));
+                    assert_eq!(native_rgbx_raw_profile,Some(NativeRgbxRawProfile::Bgi16562ArgbToRgbx));
+                    let (expected,blend)=match mode{
+                        0|1|0x20=>(HostPlanBlend::LegacyRgbAlpha7,"legacy_rgb_alpha7"),
+                        6|8=>(HostPlanBlend::LegacyRgbxArithmetic,"legacy_rgbx_arithmetic"),
+                        0x80=>(HostPlanBlend::LegacyRgbxCopyInterpolation,"legacy_rgbx_copy_interpolation"),
+                        0xff=>(HostPlanBlend::LegacyRgbxMaskChannel,"legacy_rgbx_mask_channel"),
+                        0xc1=>(HostPlanBlend::LegacyRgbxFade,"legacy_rgbx_fade"),
+                        _=>unreachable!(),
+                    };
+                    assert_eq!(command.blend,Some(expected));
+                    assert!(native_rgbx_mask.is_none()&&!linear_sampling&&!ignore_source_alpha);
+                    assert_eq!([x,y,width,height],[display[0]as f32,display[1]as f32,64.0,48.0]);
+                    assert_eq!([src_x,src_y,src_width,src_height],[0.0,0.0,1.0,1.0]);
+                    if std::env::var_os("URG_TEST_GENERATED_PARTICLE_PACKET").is_some(){
+                        let rgba=source.rgba.iter().map(|b|format!("{b:02x}")).collect::<String>();
+                        eprintln!("PARTICLE_SOURCE {}",serde_json::json!({"index":index,"mode":mode,"parameter":parameter,
+                            "rect":[x,y,width,height],"viewport":plan.size(),"blend":blend,"source_size":[source.width,source.height],"rgba":rgba}));
+                    }
+                }
+            }
+            assert_eq!(count,1);assert!(!plan.has_unrecovered_blend());assert!(game.take_frame().is_none());
+        }
+    }
+
+    #[test]
+    fn ordinary_current_firefly_uses_exact_named_retained_cache() {
+        verify_ordinary_current_firefly(&[
+            ([7,5],[7,5],0x01d51191,0x0110e12c,2,2,128,0x685f915c8ea5a1a5),
+            ([7,3],[3,5],0x1ffccce7,0x1fa2b530,2,2,128,0xd8c9bce259044f40),
+        ]);
+    }
+
+    #[test]
+    fn ordinary_current_firefly_uses_actual_mixed_format_cache_branch(){
+        verify_ordinary_current_firefly(&[
+            ([7, 5],[7, 5],0x00c77373,0xfe98ed68,1,2,128,0x315c3023986799e9),
+            ([3, 3],[7, 5],0x01d5080d,0xfe64ce51,2,1,128,0x12b458bdfe5bd03a),
+            ([7, 3],[3, 5],0x407e87b6,0xff51e83d,1,2,128,0xfd1bbc524aff653b),
+            ([7, 3],[3, 5],0x404c7b47,0xff430bde,2,1,128,0xbcbabde813e6d9cc),
+            ([7, 3],[9, 1],0xfe18a619,0x0051f4cd,1,2,128,0x6ff31dcba9f0fa29),
+            ([7, 3],[9, 1],0xfed85512,0x00543dda,2,1,128,0xc59b87d55880e3d0),
+
+        ]);
+    }
+
+    fn verify_ordinary_current_firefly(cases:&[([i32;2],[i32;2],u32,u32,i32,i32,i32,u64)]) {
+        use ethornell_vm::render::{RenderCommand,NativeRgbxRawProfile};
+        // Actual BP Firefly allocation, source registration, emission and
+        // commit expose the independent full retained source reference.
+        for &(ps,ss,pc,sc,pf,sf,mix,expected) in cases {
+            let mut bp=vec![];
+            let mut call=|group:u8,id:u8,args:&[i32]|{
+                for &v in args{
+                    if let Ok(v)=i8::try_from(v){bp.extend([0,v as u8]);}
+                    else if let Ok(v)=i16::try_from(v){bp.push(1);bp.extend(v.to_le_bytes());}
+                    else{bp.push(2);bp.extend(v.to_le_bytes());}
+                }
+                bp.extend([group,id]);
+            };
+            let particle=0xc0000000u32 as i32;
+            call(0x80,0x60,&[2,0,0]);call(0x80,0x00,&[1]);
+            call(0x90,0x11,&[30,ps[0],ps[1],pf]);call(0x90,0x13,&[30,pc as i32]);
+            call(0x90,0x11,&[31,ss[0],ss[1],sf]);call(0x90,0x13,&[31,sc as i32]);
+            call(0xc0,0x00,&[16,12]);call(0xc0,0x2c,&[0,30]);
+            call(0xc0,0x1a,&[1,0,1,31,1,1,0,mix]);
+            call(0xc0,0x2d,&[0,1000,0,0,0,0,0,0,0,0,0,0,1,0,0,1,1,0x80]);
+            call(0xc0,0x0b,&[particle,0,0,0,0,0,0,80,8,6]);
+            call(0xc0,0x28,&[particle,0,1,0]);
+            call(0xc0,0x05,&[particle,0,0,0x80,0,100]);call(0x80,0x5f,&[]);
+            call(0xc0,0x08,&[particle]);call(0x80,0x5f,&[]);
+            for _ in 0..4{call(0x80,0x5f,&[]);}bp.push(0x17);
+            let mut game=versioned_session(&bp,Some((656,2,Some(72))));
+            let trace=Rc::new(RefCell::new(Trace::default()));
+            game.enable_render_plan(Box::new(Sink(trace.clone()))).unwrap();
+            for time in [0,16_000_000]{game.step(time).unwrap();let _=game.take_render_plan();}
+            game.step(32_000_000).unwrap();
+            let plan=game.take_render_plan().expect("real authored current Firefly frame");
+            let mut count=0;
+            for command in plan.commands(){
+                if let RenderCommand::DrawTexture{texture,width:16.0,height:12.0,
+                    native_rgbx_raw_profile:Some(NativeRgbxRawProfile::Bgi16562ArgbToRgbx),..}=command.draw{
+                    count+=1;let t=trace.borrow();let src=&t.textures[&texture].1;
+                    assert!(src.rgba.chunks_exact(4).any(|p|p[3]!=0),"real emitted Firefly");
+                    let hash=src.rgba.iter().fold(0xcbf29ce484222325u64,|h,&b|(h^u64::from(b)).wrapping_mul(0x100000001b3));
+                    assert_eq!(hash,expected,"complete retained Firefly source");
+                }
+            }
+            assert_eq!(count,1);assert!(game.take_frame().is_none());
+        }
+    }
+
+    #[test]
+    fn ordinary_current_particle_selects_native_area_at_half_scale() {
+        use ethornell_vm::render::{NativeRgbxRawProfile,RenderCommand};
+        let mut bp=vec![];
+        let mut call=|group:u8,id:u8,args:&[i32]|{
+            for &v in args{
+                if let Ok(v)=i8::try_from(v){bp.extend([0,v as u8]);}
+                else if let Ok(v)=i16::try_from(v){bp.push(1);bp.extend(v.to_le_bytes());}
+                else{bp.push(2);bp.extend(v.to_le_bytes());}
+            }
+            bp.extend([group,id]);
+        };
+        let particle=0xc0000000u32 as i32;
+        call(0x80,0x60,&[2,0,0]);call(0x80,0x00,&[1]);
+        // Construct the independent nonuniform 8x6 authored source through
+        // actual Graph90 bitmap operations (including hidden source RGB).
+        call(0x90,0x11,&[30,8,6,2]);call(0x90,0x11,&[31,1,1,2]);
+        for i in 0..48usize{
+            let rgba=[((i*29+5*17+3)%256)as u8,((i*63+5*11+101)%256)as u8,
+                ((i*83+5*23+57)%256)as u8,[0,1,2,127,128,253,254,255][(i+5)%8]];
+            let argb=u32::from_be_bytes([rgba[3],rgba[0],rgba[1],rgba[2]]);
+            call(0x90,0x13,&[31,argb as i32]);
+            call(0x90,0x18,&[30,(i%8)as i32,(i/8)as i32,31,0x80,0]);
+        }
+        call(0xc0,0x00,&[16,12]);call(0xc0,0x2c,&[0,30]);
+        call(0xc0,0x2d,&[0,1000,0,0,0,0,0,0,0,0,0,0,1,0,0,1,1,0x80]);
+        // Native projected z>>8 equals focal: exactly shrink16, half-scale.
+        call(0xc0,0x0b,&[particle,0,0,-5242880,0,0,0,80,8,6]);
+        call(0xc0,0x28,&[particle,0,1,0]);call(0xc0,0x05,&[particle,0,0,0x80,0,100]);
+        call(0x80,0x5f,&[]);call(0xc0,0x08,&[particle]);call(0x80,0x5f,&[]);
+        for _ in 0..4{call(0x80,0x5f,&[]);}bp.push(0x17);
+        let mut game=versioned_session(&bp,Some((656,2,Some(72))));
+        let trace=Rc::new(RefCell::new(Trace::default()));
+        game.enable_render_plan(Box::new(Sink(trace.clone()))).unwrap();
+        for time in [0,16_000_000]{game.step(time).unwrap();let _=game.take_render_plan();}
+        game.step(32_000_000).unwrap();
+        let plan=game.take_render_plan().expect("actual authored half-scale particle");
+        let mut count=0;
+        for command in plan.commands(){
+            if let RenderCommand::DrawTexture{texture,width:16.0,height:12.0,
+                native_rgbx_raw_profile:Some(NativeRgbxRawProfile::Bgi16562ArgbToRgbx),..}=command.draw{
+                count+=1;let t=trace.borrow();let src=&t.textures[&texture].1;
+                let hash=src.rgba.iter().fold(0xcbf29ce484222325u64,|h,&b|(h^u64::from(b)).wrapping_mul(0x100000001b3));
+                assert_eq!(hash,0x5d58681e8a18ada1,"independent current native area mip and complete retained particle plane");
+            }
+        }
+        assert_eq!(count,1);assert!(game.take_frame().is_none());
+    }
+
+    #[test]
+    fn ordinary_current_firefly_native_internal_white_is_not_dropped(){
+        // First actual emitted Fill is age0 (p256, white); next explicit
+        // commit completes the one-step fade (p0, source).
+        verify_ordinary_current_firefly_internal_selector(0x01543010,0xc1,
+            [0xaf83bfe9d7fbb83f,0xdfb824c1555cc3a6]);
+    }
+
+    #[test]
+    fn ordinary_current_firefly_native_internal_named_amd_alpha(){
+        // Raw selector0 ignores fade. Both commits contain a paired
+        // alpha254 branch (not raw copy), plus one scalar tail.
+        verify_ordinary_current_firefly_internal_selector(0xfeb06020,0,
+            [0xf9670ab78c4de663,0xf9670ab78c4de663]);
+    }
+
+    fn verify_ordinary_current_firefly_internal_selector(color:u32, mode:i32, expected:[u64;2]){
+        use ethornell_vm::render::{RenderCommand,NativeRgbxRawProfile};
+        let mut bp=vec![];
+        let mut call=|group:u8,id:u8,args:&[i32]|{
+            for &v in args{
+                if let Ok(v)=i8::try_from(v){bp.extend([0,v as u8]);}
+                else if let Ok(v)=i16::try_from(v){bp.push(1);bp.extend(v.to_le_bytes());}
+                else{bp.push(2);bp.extend(v.to_le_bytes());}
+            }
+            bp.extend([group,id]);
+        };
+        let particle=0xc0000000u32 as i32;
+        call(0x80,0x60,&[2,0,0]);call(0x80,0x00,&[1]);
+        call(0x90,0x11,&[30,3,1,2]);call(0x90,0x13,&[30,color as i32]);
+        call(0xc0,0x00,&[16,12]);call(0xc0,0x2c,&[0,30]);
+        call(0xc0,0x2d,&[0,1000,0,0,0,0,0,0,0,0,0,0,1,0,0,1,1,mode]);
+        call(0xc0,0x0b,&[particle,0,0,0,0,0,0,80,8,6]);call(0xc0,0x28,&[particle,0,1,0]);
+        call(0xc0,0x05,&[particle,0,0,0x80,0,100]);call(0x80,0x5f,&[]);
+        call(0xc0,0x08,&[particle]);call(0x80,0x5f,&[]);
+        call(0xc0,0x08,&[particle]);call(0x80,0x5f,&[]);
+        for _ in 0..4{call(0x80,0x5f,&[]);}bp.push(0x17);
+        let mut game=versioned_session(&bp,Some((656,2,Some(72))));
+        let trace=Rc::new(RefCell::new(Trace::default()));
+        game.enable_render_plan(Box::new(Sink(trace.clone()))).unwrap();
+        for time in [0,16_000_000]{game.step(time).unwrap();let _=game.take_render_plan();}
+        for (time,expected) in [32_000_000,48_000_000].into_iter().zip(expected){
+            game.step(time).unwrap();let plan=game.take_render_plan().unwrap();
+            let mut count=0;
+            for command in plan.commands(){
+                if let RenderCommand::DrawTexture{texture,width:16.0,height:12.0,
+                    native_rgbx_raw_profile:Some(NativeRgbxRawProfile::Bgi16562ArgbToRgbx),..}=command.draw{
+                    count+=1;let t=trace.borrow();let src=&t.textures[&texture].1;
+                    let hash=src.rgba.iter().fold(0xcbf29ce484222325u64,|h,&b|(h^u64::from(b)).wrapping_mul(0x100000001b3));
+                    assert_eq!(hash,expected,"native current internal selector {mode:x} generated frame {time}");
+                }
+            }
+            assert_eq!(count,1);assert!(game.take_frame().is_none());
+        }
+    }
+
     fn authored_program() -> Vec<u8> {
         // Real native graph bitmap allocation, first background color,
         // view attach, input loop, save, second actual bitmap mutation.
@@ -684,6 +959,48 @@ api-set = "amachoco"
             0, 10, 2, 0, 0xc8, 0, 0, 0x90, 0x13, 0, 10, 0x90, 0x40, 0, 1, 0x90, 0, 0x80, 0x5f, 0x17,
         ]);
         bp
+    }
+
+    #[test]
+    fn authored_private_window_capture_feeds_native_plan_without_cpu_frame() {
+        let mut bp=Vec::new();
+        let mut graph=|id:u8,args:&[i32]| {
+            for arg in args {bp.push(0x02);bp.extend(arg.to_le_bytes());}
+            bp.extend([0x90,id]);
+        };
+        let window=0xb000_0000u32 as i32;
+        // Ordinary authored BP: allocate an ARGB bitmap, retain it in a
+        // Window, hide the presentation, capture its private bitmap, then
+        // consume that capture with the native format2 -> format1 copy.
+        graph(0x11,&[10,800,600,2]);
+        graph(0x13,&[10,0x8064c850u32 as i32]);
+        graph(0x80,&[800,600]);
+        graph(0x86,&[window,0,0,10]);
+        graph(0x85,&[window,15,17,1,128,0,51]);
+        graph(0x84,&[window,0]);
+        graph(0x83,&[11,window]);
+        graph(0x11,&[12,800,600,1]);
+        graph(0x1e,&[12,0,0,11,0,0,800,600]);
+        graph(0x81,&[window]);
+        graph(0x40,&[12]);
+        graph(0x4c,&[1,1]);
+        bp.extend([0x80,0x5f,0x80,0x5f,0x17]);
+        let trace=Rc::new(RefCell::new(Trace::default()));
+        let mut host=session_with_bp(&Arc::new(Saves::default()),&bp);
+        host.enable_render_plan(Box::new(Sink(trace.clone()))).unwrap();
+        for tick in [0,16_000_000] {host.step(tick).unwrap();}
+        let packet=host.take_render_plan().expect("native render packet");
+        assert_eq!(packet.size(),[800,600]);
+        assert_eq!(packet.textures().len(),1);
+        let desc=packet.textures()[0];
+        let trace=trace.borrow();
+        let image=&trace.textures[&desc.id].1;
+        assert_eq!((image.width,image.height),(800,600));
+        // The known native 2->1 conversion applies alpha exactly once.
+        // Format1's fourth lane is not a display alpha contract.
+        assert!(image.rgba.chunks_exact(4).all(|pixel|pixel[..3]==[50,100,40]),
+            "capture RGB was changed before the native copy: {:?}",&image.rgba[..4]);
+        assert!(host.take_frame_lease().is_none());
     }
 
     #[test]

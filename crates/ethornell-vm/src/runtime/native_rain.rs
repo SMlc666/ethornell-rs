@@ -557,68 +557,12 @@ impl RuntimeTraceApi {
                 })
     }
     pub(super) fn native_rain_rgbx_parameter(&self, item: &RuntimeGraphDrawItem) -> Option<u16> {
-        if !self.current_rain_draw(item)
-            || self
-                .bitmap_formats
-                .get(&NATIVE_SCREEN_BITMAP)
-                .copied()
-                .unwrap_or(1)
-                != 1
-        {
-            return None;
-        }
-        let owner = item.owner_object?;
-        let screen = self.native_effect.rain.screens.get(&owner)?;
-        if self.display_tree.parent(owner).is_some()
-            || self.graph_links.parent(owner).is_some()
-            || self.graph_native_owners.contains_key(&owner)
-        {
-            return None;
-        }
-        let layer = self.graph_layers.get(&owner)?;
-        if layer.owner_object != Some(owner)
-            || layer.hit_id != owner
-            || item.hit_id != owner
-            || layer.target_surface.is_some()
-            || layer.key != item.key
-            || item.key != plane_key(owner)
-            || item.ignore_source_alpha
-            || item.rotation_degrees != 0.0
-            || item.destination_quad.is_some()
-            || [layer.transform_x, layer.transform_y, layer.rotation_degrees] != [0.0; 3]
-            || [layer.scale_x, layer.scale_y, layer.opacity] != [1.0; 3]
-            || ![
-                item.x,
-                item.y,
-                item.src_x,
-                item.src_y,
-                item.width,
-                item.height,
-            ]
-            .iter()
-            .all(|v| v.is_finite() && v.fract() == 0.0)
-            || item.clip.is_some_and(|r| {
-                ![r.x, r.y, r.width, r.height]
-                    .iter()
-                    .all(|v| v.is_finite() && v.fract() == 0.0)
-            })
-            || [item.src_x, item.src_y] != [0.0; 2]
-            || [item.width, item.height, item.src_width, item.src_height]
-                != [
-                    screen.width as f32,
-                    screen.height as f32,
-                    screen.width as f32,
-                    screen.height as f32,
-                ]
-            || !matches!(
-                item.blend_mode,
-                0 | 1 | 0x20 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 0x21
-                    ..=0x27 | 0x40 | 0x41 | 0x80 | 0xc0 | 0xc1 | 0xf0 | 0xff
-            )
-        {
-            return None;
-        }
-        let parameter = self.native_rgbx_parameter(item)?;
+        if !self.current_rain_draw(item) { return None; }
+        let owner=item.owner_object?;
+        let screen=self.native_effect.rain.screens.get(&owner)?;
+        let layer=self.graph_layers.get(&owner)?;
+        let parameter=self.native_retained_argb_rgbx_parameter(
+            item,layer,&plane_key(owner),[screen.width,screen.height])?;
         if screen.mask.is_some() && self.native_rain_mask_sources(item).is_none() {
             return None;
         }
