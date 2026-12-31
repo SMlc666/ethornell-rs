@@ -465,7 +465,7 @@ pub(crate) struct NativeMode1Sources {
 }
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub(crate) enum NativeTransitionKind{DirectArgb,RgbCache,DirectNoop}
+pub(crate) enum NativeTransitionKind{DirectArgb,RgbCache,ArgbCache{profile:super::native_projected_source::HostProjectedDualProfile},DirectNoop}
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RuntimeGraphTransitionNode {
@@ -487,6 +487,7 @@ pub(crate) struct RuntimeGraphTransitionNode {
     pub(crate) materialized_format: Option<i32>,
     /// Strict host source descriptor generations from the actual configure.
     pub(crate) native_generations:Option<[u64;2]>,
+    pub(crate) native_dual_profile:Option<super::native_projected_source::HostProjectedDualProfile>,
 }
 
 impl RuntimeGraphResource {
@@ -1319,6 +1320,10 @@ pub(crate) struct RuntimeMode5RenderState {
     /// auxiliary/effect branches retain their existing separate paths.
     pub(crate) native_fixed_raster: Option<NativeFixed16Raster>,
     pub(crate) native_source_generation: Option<u64>,
+    /// Exact current mode5 identity dispatch uses the live plain bitmaps,
+    /// independently of the retained transformed dual cache.
+    pub(crate) native_identity: bool,
+    pub(crate) native_identity_dual: Option<(i32,u64,u16,super::native_projected_source::HostProjectedDualProfile)>,
     pub(crate) native_source_level: u32,
     pub(crate) native_deform_extent: Option<[u32;2]>,
     pub(crate) native_dual: Option<(super::native_projected_source::HostProjectedDual,i32,u64)>,

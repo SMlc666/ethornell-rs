@@ -191,7 +191,7 @@ fn prepare_scene_frame(
                 && item.key!=native_background::BACK_INACTIVE_FILL_KEY&&api.direct_background_copy_source_format(item).is_none() {
                 return Err(EthornellError::UnsupportedFormat("unqualified native direct background copy source".into()));
             }
-            if item.owner_object.is_some_and(|owner|api.graph90_sprite_mode(owner)==Some(1))&&api.native_mode1_sources(item).is_none(){
+            if item.owner_object.is_some_and(|owner|api.native_mode1_route(owner))&&api.native_mode1_sources(item).is_none(){
                 return Err(EthornellError::UnsupportedFormat(format!("unqualified native Sprite mode1 selector {}",item.blend_mode)));
             }
             if item.owner_object.is_some_and(|owner|api.display_tree.kind(owner)==Some(NativeDisplayKind::BackGrd))
@@ -218,7 +218,7 @@ fn prepare_scene_frame(
                 return Err(EthornellError::UnsupportedFormat("unqualified native Sprite mode4 source".into()));
             }
             if item.owner_object.is_some_and(|owner|matches!(api.graph90_sprite_mode(owner),Some(0|2|5))
-                &&!api.native_sprite_color_filters(owner).is_empty())&&api.native_sprite_fixed16_sample(item,true).is_none(){
+                &&!api.native_sprite_color_filters(owner).is_empty())&&api.native_sprite_fixed16_sample(item,true).is_none()&&api.native_mode1_sources(item).is_none(){
                 return Err(EthornellError::UnsupportedFormat("unqualified native fixed16 Sprite color filter source".into()));
             }
             if item.owner_object.is_some_and(|owner|api.graph90_sprite_mode(owner)==Some(6))&&api.native_mode6_draw(item).is_none(){
@@ -342,7 +342,7 @@ fn prepare_scene_frame(
     // Filter slots are immutable coefficients, not a pre-baked sprite.
     let mut color_filters=BTreeMap::new();
     for item in &items{
-        if api.native_mode6_draw(item).is_none()&&api.native_sprite_fixed16_sample(item,true).is_none(){continue;}
+        if api.native_mode6_draw(item).is_none()&&api.native_sprite_fixed16_sample(item,true).is_none()&&api.native_mode1_sources(item).is_none(){continue;}
         let owner=item.owner_object.expect("qualified transformed Sprite owner");
         let filters=api.native_sprite_color_filters(owner);
         if let Some(packet)=native_sprite_filters::NativeColorFilterPacket::new(&filters){
@@ -371,6 +371,8 @@ fn prepare_scene_frame(
         }else if let Some(sources)=transition_for_item(api,item,&direct) {
             used.insert(sources.primary_key.as_str());
             used.insert(sources.secondary_key.as_str());
+            if matches!(sources.kind,graph::NativeTransitionKind::ArgbCache{..}){used.insert(perspective_blit::NATIVE_RCP_TEXTURE);}
+            if let Some((key,_))=item.owner_object.and_then(|owner|color_filters.get(&owner)){used.insert(key.as_str());}
         } else {
             used.insert(item.key.as_str());
             if let Some((key,_))=item.owner_object.and_then(|owner|color_filters.get(&owner)){used.insert(key.as_str());}
@@ -640,14 +642,26 @@ fn compose_commands(
             let primary=&textures.get(&sources.primary_key).ok_or_else(||EthornellError::Other("native direct RGBX source absent".into()))?.handle;
             let secondary=&textures.get(&sources.secondary_key).ok_or_else(||EthornellError::Other("native direct RGBX second source absent".into()))?.handle;
             flattened_z=item.z.max(flattened_z);
-            let rgb_cache=sources.kind==graph::NativeTransitionKind::RgbCache;
-            let mut draw=texture_command(&item,primary,graph_render_z(flattened_z),rgb_cache.then_some(sources.parameter));
-            let RenderCommand::DrawTexture {src_x,src_y,src_width,src_height,native_rgbx_transition,linear_sampling,..}=&mut draw else {unreachable!()};
+            use crate::render::shared::{NativeRgbxRawProfile,NativeRgbxTransitionKind};
+            let kind=match sources.kind{
+                graph::NativeTransitionKind::RgbCache=>NativeRgbxTransitionKind::RgbCache,
+                graph::NativeTransitionKind::DirectArgb=>NativeRgbxTransitionKind::DirectArgb,
+                graph::NativeTransitionKind::ArgbCache{..}=>NativeRgbxTransitionKind::ArgbCache{
+                    reciprocal_texture:textures.get(perspective_blit::NATIVE_RCP_TEXTURE)
+                        .ok_or_else(||EthornellError::Other("Native mode1 ARGB cache profile absent".into()))?.handle.id},
+                graph::NativeTransitionKind::DirectNoop=>unreachable!("native no-op filtered"),
+            };
+            let mut draw=texture_command(&item,primary,graph_render_z(flattened_z),(kind!=NativeRgbxTransitionKind::DirectArgb).then_some(sources.parameter));
+            let RenderCommand::DrawTexture {src_x,src_y,src_width,src_height,native_rgbx_transition,native_rgbx_raw_profile,linear_sampling,..}=&mut draw else {unreachable!()};
+            if matches!(kind,NativeRgbxTransitionKind::ArgbCache{..}){*native_rgbx_raw_profile=Some(NativeRgbxRawProfile::Bgi16562ArgbToRgbx);}
             let normalized=|region:RuntimeClipRect, texture:&TextureHandle| [region.x/texture.width as f32,region.y/texture.height as f32,
                 region.width/texture.width as f32,region.height/texture.height as f32];
             [*src_x,*src_y,*src_width,*src_height]=normalized(sources.primary_rect,primary);
+            let color_filters=item.owner_object.and_then(|owner|native_sprite_filters::NativeColorFilterPacket::new(&api.native_sprite_color_filters(owner)))
+                .map(|packet|textures.get(&packet.key).map(|c|crate::render::shared::NativeColorFilters{coefficient_texture:c.handle.id,count:packet.count})
+                    .ok_or_else(||EthornellError::Other("Native Mode1 filter coefficients absent".into()))).transpose()?;
             *native_rgbx_transition=Some(crate::render::shared::NativeRgbxTransition {secondary_texture:secondary.id,
-                secondary_src:normalized(sources.secondary_rect,secondary),mix:sources.mix,parameter:sources.parameter,rgb_cache});
+                secondary_src:normalized(sources.secondary_rect,secondary),mix:sources.mix,parameter:sources.parameter,kind,color_filters});
             *linear_sampling=false;
             commands.push(draw);
             continue;
@@ -773,7 +787,7 @@ fn compose_commands(
                 item.blend_mode,commands.len())));
         }
         let mut draw=texture_command(&item,texture,graph_render_z(flattened_z),native_parameter);
-        if api.current_rain_draw(&item)||api.current_particle_draw(&item){
+        if api.current_rain_draw(&item)||api.current_particle_draw(&item)||api.current_native_plain_argb_draw(&item){
             let RenderCommand::DrawTexture{native_rgbx_raw_profile,linear_sampling,..}=&mut draw else{unreachable!()};
             *native_rgbx_raw_profile=Some(crate::render::shared::NativeRgbxRawProfile::Bgi16562ArgbToRgbx);*linear_sampling=false;
         }
@@ -797,7 +811,13 @@ fn compose_commands(
                 }else{None};
                 sample.source_mix=Some(crate::render::shared::NativeRgbxSourceMix{secondary_texture:secondary.id,mix:receipt.mix,reciprocal_texture});
             }
-            let RenderCommand::DrawTexture{native_rgbx_fixed16_sample,linear_sampling,ignore_source_alpha,..}=&mut draw else{unreachable!()};
+            let RenderCommand::DrawTexture{native_rgbx_fixed16_sample,native_rgbx_raw_profile,linear_sampling,ignore_source_alpha,..}=&mut draw else{unreachable!()};
+            // BGI1.656.2 42B310 / 42BAD2 / 42BE80 all route the
+            // format2 temporary through current 40B6B0. The scaled
+            // direct 419BF0 LUT is a separate source operation.
+            if api.native_renderer_bgi_16562&&!sample.direct_alpha{
+                *native_rgbx_raw_profile=Some(crate::render::shared::NativeRgbxRawProfile::Bgi16562ArgbToRgbx);
+            }
             *native_rgbx_fixed16_sample=Some(sample);
             *linear_sampling=false;
             // The actual source1 DIB is promoted to format2 by the

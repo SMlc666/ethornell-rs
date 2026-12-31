@@ -1154,6 +1154,10 @@ fn authored_mode2_axis_reference_matrix(){
                     expected.rgba[at+c]=(d+(((i32::from(source[c])-d)*w)>>7)).clamp(0,255) as u8;
                 }
             }}
+        }else if argb_dual{
+            // This exact current version uses 42BAD2->40B6B0 for the
+            // sampled format2 temporary, not the older pair LUT.
+            assert!(super::super::bitmap_blend::blit_bgi16562_argb_rgbx(&mut expected,&intermediate,x,y,mode,p));
         }else if mode==0xc1{
             original_display_white_rgbx(&mut expected,&intermediate,2,x,y,p);
         }else{assert!(super::super::bitmap_blend::blit_mode(&mut expected,1,&intermediate,2,x,y,mode,p));}

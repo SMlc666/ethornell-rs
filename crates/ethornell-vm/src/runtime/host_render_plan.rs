@@ -514,6 +514,7 @@ impl PacketPresenter {
                             used.insert(mix.secondary_texture);
                         }
                         if plain_filter&&(axis.source_format!=2||axis.color_filters.is_none()||axis.direct_alpha||axis.bilinear_q4
+                            ||(!matches!(blend_mode,0|1|0x20)&&native_rgbx_raw_profile.is_none())
                             ||axis.step_x_q16!=[65536,0]||axis.step_y_q16!=[0,65536]
                             ||axis.start_q16.iter().any(|v|*v<0||v&65535!=0)
                             ||axis.row_deform.is_some()||axis.source_mix.is_some()){
@@ -523,7 +524,7 @@ impl PacketPresenter {
                             let coefficients=self.sink.texture_info(filters.coefficient_texture)
                                 .ok_or_else(||error("native fixed16 color filters absent"))?;
                             if !matches!(axis.kind,NativeFixed16Kind::Sprite|NativeFixed16Kind::SpritePlainColorFilter)||axis.direct_alpha
-                                ||!matches!(blend_mode,0|1|0x20)||!(1..=16).contains(&filters.count)
+                                ||(!matches!(blend_mode,0|1|0x20)&&native_rgbx_raw_profile.is_none())||!(1..=16).contains(&filters.count)
                                 ||coefficients.width!=2||coefficients.height!=u32::from(filters.count)
                                 ||filters.coefficient_texture==texture
                                 ||axis.row_deform.is_some_and(|row|row.coefficient_texture==filters.coefficient_texture)
@@ -625,10 +626,12 @@ impl PacketPresenter {
                         }
                     }
                     if native_rgbx_raw_profile.is_some(){
-                        // The current ordinary raw router does not describe
-                        // transforms, graded masks or the direct binary gate.
-                        if native_rgbx_parameter.is_none_or(|p|p>256)||ignore_source_alpha||linear_sampling||rotation_degrees!=0.0||destination_quad.is_some()||native_rgbx_transition.is_some()
-                            ||native_rgbx_fixed16_sample.is_some()||native_rgbx_vector_sample.is_some()||native_rgbx_horizontal_filter.is_some()
+                        // The current raw router may follow a qualified Sprite
+                        // format2 temporary, never a direct sampler/other domain.
+                        if native_rgbx_parameter.is_none_or(|p|p>256)||ignore_source_alpha||linear_sampling||rotation_degrees!=0.0||destination_quad.is_some()
+                            ||native_rgbx_transition.is_some_and(|t|!matches!(t.kind,NativeRgbxTransitionKind::ArgbCache{..}))
+                            ||native_rgbx_fixed16_sample.is_some_and(|sample|sample.direct_alpha||!matches!(sample.kind,crate::render::shared::NativeFixed16Kind::Sprite|crate::render::shared::NativeFixed16Kind::SpritePlainColorFilter))
+                            ||native_rgbx_vector_sample.is_some()||native_rgbx_horizontal_filter.is_some()
                             ||native_rgbx_mosaic.is_some()||native_rgbx_displacement.is_some()||native_rgbx_perspective.is_some()
                             ||native_rgbx_mask.is_some_and(|m|!matches!(m.kind,NativeRgbxMaskKind::BinaryArgbGate{direct:false})){
                             return Err(error("invalid current native ordinary raw profile"));
@@ -639,14 +642,36 @@ impl PacketPresenter {
                         if transition.mix>256 || transition.parameter>256 || !transition.secondary_src.iter().all(|v|v.is_finite())
                             ||self.sink.texture_info(transition.secondary_texture).is_none()||native_rgbx_mask.is_some()
                             ||native_rgbx_fixed16_sample.is_some()||native_rgbx_vector_sample.is_some()
-                            ||if transition.rgb_cache{
-                                !ignore_source_alpha||native_rgbx_parameter!=Some(transition.parameter)
-                                    ||!matches!(blend_mode,2|3|4|5|6|7|8|9|0x21..=0x27|0x40|0x41|0x80|0xc0|0xc1|0xf0|0xff)
-                            }else{!matches!(blend_mode,0|1|0x20)||ignore_source_alpha||native_rgbx_parameter.is_some()}{
+                            ||match transition.kind{
+                                NativeRgbxTransitionKind::DirectArgb=>!matches!(blend_mode,0|1|0x20)||ignore_source_alpha||native_rgbx_parameter.is_some()||native_rgbx_raw_profile.is_some()||transition.color_filters.is_some(),
+                                NativeRgbxTransitionKind::RgbCache|NativeRgbxTransitionKind::ArgbCache{..}=>{
+                                    let argb=matches!(transition.kind,NativeRgbxTransitionKind::ArgbCache{..});
+                                    ignore_source_alpha==argb||native_rgbx_parameter!=Some(transition.parameter)
+                                        ||native_rgbx_raw_profile.is_some()!=argb
+                                        ||!matches!(blend_mode,0|1|0x20|2|3|4|5|6|7|8|9|0x21..=0x27|0x40|0x41|0x80|0xc0|0xc1|0xf0|0xff)
+                                        ||(matches!(blend_mode,0|1|0x20)&&transition.color_filters.is_none())
+                                }
+                            }{
                             return Err(error("invalid native RGBX two-source transition"));
                         }
+                        if let NativeRgbxTransitionKind::ArgbCache{reciprocal_texture}=transition.kind{
+                            let table=self.sink.texture_info(reciprocal_texture).ok_or_else(||error("native mode1 ARGB cache profile absent"))?;
+                            if table.width!=4096||table.height!=1||[texture,transition.secondary_texture].contains(&reciprocal_texture){
+                                return Err(error("invalid native mode1 ARGB cache profile ownership"));
+                            }
+                            used.insert(reciprocal_texture);
+                        }
+                        if let Some(filters)=transition.color_filters{
+                            let table=self.sink.texture_info(filters.coefficient_texture).ok_or_else(||error("Native Mode1 filters absent"))?;
+                            if !(1..=16).contains(&filters.count)||table.width!=2||table.height!=u32::from(filters.count)
+                                ||[texture,transition.secondary_texture].contains(&filters.coefficient_texture)
+                                ||matches!(transition.kind,NativeRgbxTransitionKind::ArgbCache{reciprocal_texture} if reciprocal_texture==filters.coefficient_texture){
+                                return Err(error("Invalid native Mode1 filter coefficients"));
+                            }
+                            used.insert(filters.coefficient_texture);
+                        }
                         used.insert(transition.secondary_texture);
-                        direct_transition=!transition.rgb_cache;
+                        direct_transition=transition.kind==NativeRgbxTransitionKind::DirectArgb;
                     }
                     let blend=if backf_mask{HostPlanBlend::LegacyRgbxMasked}
                     else if direct_binary_gate{HostPlanBlend::LegacyRgbxBinaryArgbGate}

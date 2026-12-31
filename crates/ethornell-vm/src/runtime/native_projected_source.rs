@@ -306,7 +306,7 @@ impl RuntimeTraceApi {
         self.prepare_projected_source_with_dual(object,primary,secondary,transition,scale,allow_geometry_only,None)
     }
 
-    fn ensure_host_projected_dual_profile(&mut self,format:i32)->Option<HostProjectedDualProfile>{
+    pub(super) fn ensure_host_projected_dual_profile(&mut self,format:i32)->Option<HostProjectedDualProfile>{
         if format==1{return Some(HostProjectedDualProfile::RgbxQ8);}
         if format!=2||!self.native_renderer_bgi_16562{return None;}
         let key=perspective_blit::NATIVE_RCP_TEXTURE;

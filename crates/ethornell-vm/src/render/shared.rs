@@ -216,9 +216,15 @@ pub struct NativeRgbxTransition {
     pub secondary_src: [f32; 4],
     pub mix: u16,
     pub parameter: u16,
-    /// The original 40D2C0 RGB1 virtual intermediate preceding the
-    /// final raw native bitmap operation, not 40CE20 ARGB composition.
-    pub rgb_cache:bool,
+    pub kind:NativeRgbxTransitionKind,
+    pub color_filters:Option<NativeColorFilters>,
+}
+/// The cache arithmetic is distinct from the final raw bitmap callback.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum NativeRgbxTransitionKind{
+    DirectArgb,
+    RgbCache,
+    ArgbCache{reciprocal_texture:TextureId},
 }
 
 #[derive(Debug,Clone,Copy,PartialEq)]

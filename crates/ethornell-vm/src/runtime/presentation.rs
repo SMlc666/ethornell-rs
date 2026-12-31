@@ -24,6 +24,7 @@ struct SceneStamp {
     // render receipts and immutable source revisions decide dirty/idle.
     backml: Vec<BackMlStamp>,
     perspective: Vec<PerspectiveStamp>,
+    mode1:Vec<Mode1Stamp>,
     fixed16_filters:Vec<(i32,Vec<(i32,i32)>)>,
     fixed16_dual:Vec<(i32,native_projected_source::HostProjectedDual,u64)>,
     text: Vec<TextStamp>,
@@ -43,6 +44,16 @@ struct PerspectiveStamp{
     color_filters:Vec<(i32,i32)>,
 }
 
+#[derive(PartialEq)]
+struct Mode1Stamp{
+    owner:i32,
+    secondary:Option<(String,RuntimeClipRect,u64)>,
+    mix:i32,
+    source_generations:Option<[u64;2]>,
+    profile:Option<native_projected_source::HostProjectedDualProfile>,
+    profile_generation:Option<u64>,
+    color_filters:Vec<(i32,i32)>,
+}
 #[derive(PartialEq)]
 struct BackMlStamp {
     owner:i32,
@@ -94,12 +105,27 @@ impl SceneStamp {
                 level:receipt.level,extent:receipt.extent,deformation:receipt.deformation,source_mix:receipt.source_mix.clone(),source_mix_profile:receipt.source_mix_profile,
                 color_filters:api.native_sprite_color_filters(owner)})
         }).collect();
+        let mode1=items.iter().filter_map(|item|{
+            let owner=item.owner_object?;
+            if !api.native_host_plan_enabled||!api.native_mode1_route(owner){return None;}
+            let transition=api.native_mode1_render_transition(owner)?;
+            let secondary=api.resource_image_region(transition.secondary_resource).map(|(key,region)|
+                (key.to_owned(),region,api.graph_image_revision(key)));
+            // The primary draw item alone cannot determine an ordinary
+            // cached/direct two-role scene. Include real secondary/mix
+            // and active coefficients even if the strict source is invalid.
+            Some(Mode1Stamp{owner,secondary,mix:transition.alpha_multiplier,
+                source_generations:transition.native_generations,profile:transition.native_dual_profile,
+                profile_generation:transition.native_dual_profile.filter(|profile|profile.source_format()==2).map(|_|
+                    api.graph_image_revision(perspective_blit::NATIVE_RCP_TEXTURE)),
+                color_filters:api.native_sprite_color_filters(owner)})
+        }).collect();
         let fixed16_filters=items.iter().filter_map(|item|{
             let owner=item.owner_object?;
             // Even an unqualified active filter is a real changed native
             // scene input. It must reach the strict plan refusal instead
             // of being silently classified as a quiet frame.
-            if !api.native_host_plan_enabled||!matches!(api.graph90_sprite_mode(owner),Some(0|2|5)){return None;}
+            if !api.native_host_plan_enabled||api.native_mode1_route(owner)||!matches!(api.graph90_sprite_mode(owner),Some(0|2|5)){return None;}
             let filters=api.native_sprite_color_filters(owner);
             (!filters.is_empty()).then_some((owner,filters))
         }).collect();
@@ -149,6 +175,7 @@ impl SceneStamp {
             images,
             backml,
             perspective,
+            mode1,
             fixed16_filters,
             fixed16_dual,
             text,

@@ -799,7 +799,7 @@ fn draw_runtime_region(
         // Script-visible Graph91:05 and the CPU RGBX display use the
         // same source operation on demand. Ordinary strict GPU presentation
         // never enters this CPU snapshot path or materializes a faded copy.
-        if composite_current_native_retained_argb(api,out,src,&item,origin,graph91_rgbx_capture)||composite_native_backml(api,out,&item,origin)||composite_direct_backf_mask(api,out,src,&item,origin)||composite_direct_backf_sentinel(api,out,src,&item,origin)
+        if composite_current_native_raw_argb(api,out,src,&item,origin,graph91_rgbx_capture)||composite_native_backml(api,out,&item,origin)||composite_direct_backf_mask(api,out,src,&item,origin)||composite_direct_backf_sentinel(api,out,src,&item,origin)
             ||composite_native_horizontal_filter(api,out,src,&item,origin)||composite_native_mosaic(api,out,src,&item,origin)||composite_native_displacement(api,out,src,&item,origin)
             ||composite_native_affine_background(api,out,src,&item)
             ||composite_native_mode1(api,out,src,&item,origin)||composite_native_sprite_mask(api,out,src,&item,origin)||composite_native_sprite_vector(api,out,src,&item,origin)||composite_native_mode6(api,out,src,&item,origin)||composite_native_fixed16_sprite(api,out,src,&item,origin) {continue;}
@@ -1131,23 +1131,24 @@ fn composite_direct_backf_mask(api:&RuntimeTraceApi,out:&mut DecodedImage,src:&D
     true
 }
 
-/// Current retained ARGB native screen planes use the same clipped
-/// RGBX arithmetic on an explicitly requested Graph91 bitmap capture.
-/// Rain also retains its pre-existing snapshot behavior; Particle is
-/// admitted only from the actual format1-validated Graph91 path.
-fn composite_current_native_retained_argb(
+/// Current plain Sprite, retained Rain and source-qualified Particle
+/// share the exact clipped ordinary raw ARGB callback. Particle is
+/// admitted only through the format1-validated Graph91 capture path.
+fn composite_current_native_raw_argb(
     api:&RuntimeTraceApi,out:&mut DecodedImage,src:&DecodedImage,
     item:&RuntimeGraphDrawItem,origin:[i32;2],graph91_rgbx_capture:bool,
 )->bool{
     let particle=graph91_rgbx_capture&&api.current_particle_draw(item);
-    if !particle&&!api.current_rain_draw(item){return false;}
+    let rain=api.current_rain_draw(item);
+    let plain=api.current_native_plain_argb_draw(item);
+    if !particle&&!rain&&!plain{return false;}
     let parameter=if particle{api.native_particle_rgbx_parameter(item)}
-        else{api.native_rain_rgbx_parameter(item)};
+        else if rain{api.native_rain_rgbx_parameter(item)}else{api.native_rgbx_parameter_draw(item)};
     let Some(parameter)=parameter else{
         record_raster_error(if particle{"Unqualified native retained Particle capture"}
-            else{"Unqualified native retained Rain capture"});return true;
+            else if rain{"Unqualified native retained Rain capture"}else{"Unqualified current native raw ARGB capture"});return true;
     };
-    let mask=if particle{None}else{api.native_rain_mask_sources(item)};
+    let mask=if rain{api.native_rain_mask_sources(item)}else{None};
     let item=translated_item(item.clone(),origin);
     let(mut x0,mut y0,mut x1,mut y1)=(item.x.max(0.0),item.y.max(0.0),
         (item.x+item.width).min(out.width as f32),(item.y+item.height).min(out.height as f32));
@@ -1165,7 +1166,7 @@ fn composite_current_native_retained_argb(
         super::bitmap_blend::blit_bgi16562_argb_rgbx(out,&pixels,x0 as i32,y0 as i32,item.blend_mode,i32::from(parameter))
     };
     if !ok{record_raster_error(if particle{"Unsupported native retained Particle capture selector"}
-        else{"Unsupported native retained Rain capture selector"});return true;}
+        else if rain{"Unsupported native retained Rain capture selector"}else{"Unsupported current native raw ARGB capture selector"});return true;}
     // Normalized RGBX readback does not promise the unused fourth byte.
     for y in y0 as usize..y1 as usize{
         let row=(y*out.width as usize+x0 as usize)*4;
@@ -1250,7 +1251,7 @@ fn composite_direct_backf_sentinel(
 /// Source-qualified native mode1 on an explicitly requested RGBX capture.
 fn composite_native_mode1(api:&RuntimeTraceApi,out:&mut DecodedImage,src:&DecodedImage,item:&RuntimeGraphDrawItem,origin:[i32;2])->bool{
     use super::graph::NativeTransitionKind;
-    if !api.native_host_plan_enabled||!item.owner_object.is_some_and(|owner|api.graph90_sprite_mode(owner)==Some(1)){return false;}
+    if !api.native_host_plan_enabled||!item.owner_object.is_some_and(|owner|api.native_mode1_route(owner)){return false;}
     let Some(sources)=api.native_mode1_sources(item) else{record_raster_error("Unqualified native Sprite mode1 capture");return true;};
     if sources.kind==NativeTransitionKind::DirectNoop{return true;}
     let Some(second)=api.graph_images.get(&sources.secondary_key) else{record_raster_error("Native mode1 second capture source absent");return true;};
@@ -1271,7 +1272,9 @@ fn composite_native_mode1(api:&RuntimeTraceApi,out:&mut DecodedImage,src:&Decode
         let a=&src.rgba[i..i+4];let b=&second.rgba[j..j+4];
         let mix=|a:i32,b:i32|a+(((b-a)*t)>>8);
         if let Some(cache)=cache.as_mut(){
-            cache.rgba.extend((0..4).map(|i|mix(i32::from(a[i]),i32::from(b[i])) as u8));
+            if let NativeTransitionKind::ArgbCache{profile}=sources.kind{
+                cache.rgba.extend(profile.mix_pixel(a.try_into().unwrap(),b.try_into().unwrap(),sources.mix).expect("qualified native ARGB cache"));
+            }else{cache.rgba.extend((0..4).map(|i|mix(i32::from(a[i]),i32::from(b[i])) as u8));}
             continue;
         }
         let aw=(i32::from(a[3])*(256-p))>>8;let bw=(i32::from(b[3])*(256-p))>>8;
@@ -1284,10 +1287,18 @@ fn composite_native_mode1(api:&RuntimeTraceApi,out:&mut DecodedImage,src:&Decode
         }
         out.rgba[at+3]=255;
     }}
-    if let Some(cache)=cache{
-        let ok=if item.blend_mode==0xc1{super::bitmap_blend::blit_display_white(out,1,&cache,1,x0,y0,p)}
+    if let Some(mut cache)=cache{
+        let argb=matches!(sources.kind,NativeTransitionKind::ArgbCache{..});
+        for (packed,color) in item.owner_object.into_iter().flat_map(|owner|api.native_sprite_color_filters(owner)){
+            let kind=((packed as u32>>8)&255) as u8;let strength=(packed as u32>>16) as u16;
+            if argb{super::native_sprite_filters::apply_native_argb_color_filter(&mut cache,kind,color,strength);}
+            else{super::native_sprite_filters::apply_native_rgb1_color_filter(&mut cache,kind,color,strength);}
+        }
+        let ok=if argb{
+            super::bitmap_blend::blit_bgi16562_argb_rgbx(out,&cache,x0,y0,item.blend_mode,p)
+        }else if item.blend_mode==0xc1{super::bitmap_blend::blit_display_white(out,1,&cache,1,x0,y0,p)}
         else{super::bitmap_blend::blit_mode(out,1,&cache,1,x0,y0,item.blend_mode,p)};
-        if !ok{record_raster_error("Unsupported native RGB1 mode1 cache capture");return true;}
+        if !ok{record_raster_error("Unsupported native mode1 cache capture");return true;}
         for y in y0..y1{for x in x0..x1{out.rgba[(y as usize*out.width as usize+x as usize)*4+3]=255;}}
     }
     true
@@ -1831,7 +1842,9 @@ fn composite_native_fixed16_sprite(
         }}
         return true;
     }
-    let ok=if item.blend_mode==0xc1{
+    let ok=if api.native_renderer_bgi_16562{
+        super::bitmap_blend::blit_bgi16562_argb_rgbx(out,&intermediate,x0,y0,item.blend_mode,i32::from(parameter))
+    }else if item.blend_mode==0xc1{
         super::bitmap_blend::blit_display_white(out,1,&intermediate,2,x0,y0,i32::from(parameter))
     }else{
         super::bitmap_blend::blit_mode(out,1,&intermediate,2,x0,y0,item.blend_mode,i32::from(parameter))
@@ -1925,7 +1938,7 @@ fn capture_draw_item(
     // id is the sprite id. Do not leak that affine transform into any nested
     // auxiliary layer that merely shares the same owner.
     let mode5_render_state = api.graph_mode5_render_states.get(&layer_id).copied();
-    let destination_quad = mode5_render_state.map(|state| {
+    let destination_quad = mode5_render_state.filter(|state|!state.native_identity).map(|state| {
         state
             .local_affine_quad
             .map(|[local_x, local_y]| [item_x + local_x, item_y + local_y])

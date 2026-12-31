@@ -87,7 +87,7 @@ impl RuntimeTraceApi {
 
     pub(super) fn native_fixed16_filter_supported(&self,owner:i32,format:i32,mode:i32)->bool{
         let filters=self.native_sprite_color_filters(owner);
-        filters.is_empty()||(self.native_renderer_bgi_16562&&matches!(format,1|2)&&matches!(mode,0|1|0x20)
+        filters.is_empty()||(self.native_renderer_bgi_16562&&matches!(format,1|2)&&matches!(mode,0|1|0x20|2|3|4|5|6|7|8|9|0x21..=0x27|0x40|0x41|0x80|0xc0|0xc1|0xf0|0xff)
             &&NativeColorFilterPacket::valid(&filters))
     }
 
@@ -117,7 +117,7 @@ impl RuntimeTraceApi {
                 // Native projective intermediate is generated on the host GPU,
                 // before these ordered filters. A CPU affine approximation
                 // here would destroy the recovered geometry and raw identity.
-                if self.native_host_plan_enabled&&matches!(self.graph90_sprite_mode(object),Some(0|2|5|6)){return None;}
+                if self.native_host_plan_enabled&&matches!(self.graph90_sprite_mode(object),Some(0|1|2|5|6)){return None;}
                 let filters=self.native_sprite_color_filters(object);
                 (!filters.is_empty()).then_some((object, item, filters))
             })

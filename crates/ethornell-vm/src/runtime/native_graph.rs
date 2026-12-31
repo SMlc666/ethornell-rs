@@ -2313,8 +2313,9 @@ impl RuntimeTraceApi {
         // generation until explicit configure/rebind. A dynamic rebuild
         // must not silently revive a replaced bitmap slot.
         if !rebind&&self.graph_mode5_render_states.get(&raw_mode5.node_id).is_some_and(|previous|
-            previous.native_fixed_raster.is_some()&&(previous.native_source_generation!=self.graph_resources.get(&raw_mode5.resource_id).map(|r|r.generation)
-                ||previous.native_dual.is_some_and(|(_,resource,generation)|self.graph_resources.get(&resource).is_none_or(|r|r.generation!=generation)))
+            (previous.native_fixed_raster.is_some()||previous.native_identity)&&(previous.native_source_generation!=self.graph_resources.get(&raw_mode5.resource_id).map(|r|r.generation)
+                ||previous.native_dual.is_some_and(|(_,resource,generation)|self.graph_resources.get(&resource).is_none_or(|r|r.generation!=generation))
+                ||previous.native_identity_dual.is_some_and(|(resource,generation,..)|self.graph_resources.get(&resource).is_none_or(|r|r.generation!=generation)))
         ){return false;}
         // A failed portable rebuild must not leave stale geometry from
         // an unrelated older configuration on a reusable handle.
@@ -2425,6 +2426,16 @@ impl RuntimeTraceApi {
             p.native.fixed_position_rounding_enabled!=0&&(mode5.position_z==0||p.native.fixed_position_rounding_mode==1));
         let display_fraction=if rounds_fraction{[0;2]}else{[projected(mode5.position_x)&65535,projected(mode5.position_y)&65535]};
         let transformed=angle!=0||[scale_x,scale_y]!=[65536;2]||display_fraction!=[0;2]||dynamic.width_adjust_16_16!=0;
+        // Current 42AB9B..42ABEB dispatches mode5 with identity fixed
+        // scales, zero rotation/remainders and disabled row deformation
+        // through the existing mode0/mode1 Draw. The original current
+        // 42E2D0 also uses signed ceil origin for a fractional pivot,
+        // with unchanged source extent at integral display position.
+        // A differing actual bounds extent remains unqualified.
+        let current_identity=self.native_host_plan_enabled&&self.native_renderer_bgi_16562&&!transformed;
+        if current_identity&&[geometry.width,geometry.height]!=[source.width,source.height]{
+            snapshot::record_raster_error("Unqualified native Mode5 identity clip extent");return false;
+        }
         let host_dual=if self.native_host_plan_enabled&&secondary!=-1{
             match self.bitmap_formats.get(&mode5.resource_id){
                 Some(1)=>Some(super::native_projected_source::HostProjectedDualRequest::Mode5Cache{force:rebind,transformed}),
@@ -2443,7 +2454,7 @@ impl RuntimeTraceApi {
             transition_value,scale_x as u32,true,host_dual)else{
             self.graph_layers.remove(&mode5.node_id);return false;
         };
-        let native_fixed_raster=if self.native_host_plan_enabled&&(secondary==-1||prepared.host_dual.is_some())
+        let native_fixed_raster=if self.native_host_plan_enabled&&!current_identity&&(secondary==-1||prepared.host_dual.is_some())
             &&(prepared.level==0||prepared.host_mip.is_some()||prepared.host_dual.is_some())&&(!prepared.deformed||prepared.host_deform.is_some())
             &&scale_x>0&&scale_y>0
             &&self.bitmap_formats.get(&mode5.resource_id).is_some_and(|sf|matches!(*sf,1|2))
@@ -2488,13 +2499,13 @@ impl RuntimeTraceApi {
             geometry.origin_offset_x=raster.origin[0] as f32;
             geometry.origin_offset_y=raster.origin[1] as f32;
         }
-        let direct_level0_endpoint = secondary != -1
+        let direct_level0_endpoint = secondary != -1 && !current_identity
             && prepared.host_dual.is_none()
             && prepared.level == 0
             && !prepared.deformed
             && !self.debug_graph
             && (transition_value == 0 || transition_value == 256);
-        let needs_level0_cache = secondary != -1
+        let needs_level0_cache = secondary != -1 && !current_identity
             && prepared.host_dual.is_none()
             && !direct_level0_endpoint
             && ((prepared.level == 0 && !prepared.deformed) || self.debug_graph);
@@ -2613,10 +2624,14 @@ impl RuntimeTraceApi {
                 mode5.node_id,
                 RuntimeMode5RenderState {
                     local_affine_quad: geometry.local_affine_quad,
-                    linear_sampling: mode5.interpolation,
+                    linear_sampling: mode5.interpolation&&!current_identity,
                     display_resource,
                     native_fixed_raster,
-                    native_source_generation:native_fixed_raster.and_then(|_|self.graph_resources.get(&display_resource).map(|r|r.generation)),
+                    native_source_generation:(native_fixed_raster.is_some()||current_identity).then(||self.graph_resources.get(&display_resource).map(|r|r.generation)).flatten(),
+                    native_identity:current_identity,
+                    native_identity_dual:if current_identity&&secondary!=-1 {
+                        prepared.host_dual_profile.and_then(|profile|self.graph_resources.get(&secondary).map(|r|(secondary,r.generation,transition_value as u16,profile)))
+                    }else{None},
                     native_source_level:prepared.level,
                     native_deform_extent,
                     native_dual:prepared.host_dual.and_then(|receipt|self.graph_resources.get(&secondary).map(|r|(receipt,secondary,r.generation))),
