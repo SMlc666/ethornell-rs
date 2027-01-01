@@ -3765,12 +3765,14 @@ impl RuntimeTraceApi {
                     } else {
                         let _ = self.graph91_unlink_sprite(*handle);
                     }
+                    let generation=self.graph_resources.get(bitmap).map(|r|r.generation);
                     let properties = self.graph_object_properties.entry(*handle).or_default();
                     // Target sub_43ED20 -> sub_427F80 stores an independent
                     // auxiliary bitmap at Sprite+0x13C and generation at
                     // +0x140. It never overwrites the mode's primary bitmap
                     // at Sprite+0x150.
                     properties.aux_resource = (*bitmap != -1).then_some(*bitmap);
+                    properties.aux_native_generation=properties.aux_resource.and(generation);
                     tracing::info!(
                         sprite = *handle,
                         bitmap = *bitmap,

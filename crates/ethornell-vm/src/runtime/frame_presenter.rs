@@ -240,11 +240,14 @@ fn prepare_scene_items(
                 &&item.key!=native_background::BACK_INACTIVE_FILL_KEY&&api.native_backrpl_vector_draw(item).is_none(){
                 return Err(EthornellError::UnsupportedFormat("unqualified native BackRPL source".into()));
             }
+            if item.owner_object.is_some_and(|owner|api.current_plain_aux_route(owner))&&api.current_plain_aux_mask(item).is_none(){
+                return Err(EthornellError::UnsupportedFormat("unqualified current native plain Sprite auxiliary mask".into()));
+            }
             if item.owner_object.is_some_and(|owner|api.graph90_sprite_mode(owner)==Some(4))&&api.native_sprite_vector_draw(item).is_none(){
                 return Err(EthornellError::UnsupportedFormat("unqualified native Sprite mode4 source".into()));
             }
             if item.owner_object.is_some_and(|owner|matches!(api.graph90_sprite_mode(owner),Some(0|2|5))
-                &&!api.native_sprite_color_filters(owner).is_empty())&&api.native_sprite_fixed16_sample(item,true).is_none()&&api.native_mode1_sources(item).is_none(){
+                &&!api.native_sprite_color_filters(owner).is_empty())&&api.native_sprite_fixed16_sample(item,true).is_none()&&api.native_mode1_sources(item).is_none()&&api.current_plain_aux_mask(item).is_none(){
                 return Err(EthornellError::UnsupportedFormat("unqualified native fixed16 Sprite color filter source".into()));
             }
             if item.owner_object.is_some_and(|owner|api.graph90_sprite_mode(owner)==Some(6))&&api.native_mode6_draw(item).is_none(){
@@ -263,7 +266,8 @@ fn prepare_scene_items(
                 return Err(EthornellError::UnsupportedFormat(format!("unqualified native Window own-buffer selector {}",item.blend_mode)));
             }
         }
-        items.retain(|item|api.direct_background_copy_source_format(item).is_none_or(|format|matches!(format,1|2))
+        items.retain(|item|api.current_plain_aux_mask(item).is_none_or(|mask|mask.visible())
+            &&api.direct_background_copy_source_format(item).is_none_or(|format|matches!(format,1|2))
             &&api.native_mode1_sources(item).is_none_or(|sources|sources.kind!=graph::NativeTransitionKind::DirectNoop)
             &&api.native_affine_background_draw(item,[api.screen_width as u32,api.screen_height as u32])!=Some(native_background_effect::NativeAffineBackground::NoDraw)
             &&(!item.owner_object.is_some_and(|owner|api.display_tree.kind(owner)==Some(NativeDisplayKind::BackS))
@@ -351,6 +355,8 @@ fn prepare_scene_items(
             planes.entry(key).or_insert_with(||mask.coefficient_image());
         }
     }
+    let aux_masks=items.iter().filter_map(|item|api.current_plain_aux_mask(item).map(|mask|(mask.owner,mask))).collect::<BTreeMap<_,_>>();
+    for mask in aux_masks.values(){api.ensure_graph_image_materialized(&mask.key);}
     let mosaics=items.iter().filter_map(|item|api.native_backmsc_draw(item)
         .map(|sources|(item.owner_object.expect("qualified owner"),sources))).collect::<BTreeMap<_,_>>();
     for (_,secondary) in mosaics.values(){
@@ -380,7 +386,7 @@ fn prepare_scene_items(
     let mut color_filters=BTreeMap::new();
     for item in &items{
         if api.native_mode6_draw(item).is_none()&&api.native_sprite_fixed16_sample(item,true).is_none()&&api.native_mode1_sources(item).is_none()
-            &&api.native_sprite_mask_draw(item).is_none(){continue;}
+            &&api.native_sprite_mask_draw(item).is_none()&&api.current_plain_aux_mask(item).is_none(){continue;}
         let owner=item.owner_object.expect("qualified transformed Sprite owner");
         let filters=api.native_sprite_color_filters(owner);
         if let Some(packet)=native_sprite_filters::NativeColorFilterPacket::new(&filters){
@@ -461,6 +467,7 @@ fn prepare_scene_items(
                     used.insert(key.as_str());
                 }
             }
+            if let Some(mask)=item.owner_object.and_then(|owner|aux_masks.get(&owner)){used.insert(mask.key.as_str());}
             if let Some(mask)=api.native_rain_mask_sources(item){
                 let (key,_)=api.graph_images.get_key_value(&mask.key).ok_or_else(||EthornellError::Other("native Rain mask absent".into()))?;
                 used.insert(key.as_str());
@@ -822,6 +829,23 @@ fn compose_commands(
             *native_rgbx_horizontal_filter=(filter.level!=0).then_some(filter);
             *linear_sampling=false;
             commands.push(draw);continue;
+        }
+        if let Some(mask)=api.current_plain_aux_mask(&item){
+            let retained=&textures.get(&mask.key).ok_or_else(||EthornellError::Other("current native Sprite auxiliary source absent".into()))?.handle;
+            let d=mask.destination;let s=mask.source;let m=mask.mask;
+            (item.x,item.y,item.width,item.height)=(d.x,d.y,d.width,d.height);
+            (item.src_x,item.src_y,item.src_width,item.src_height)=(s.x,s.y,s.width,s.height);
+            item.ignore_source_alpha=false;item.clip=None;
+            let mut draw=texture_command(&item,texture,graph_render_z(flattened_z),Some(mask.parameter));
+            let RenderCommand::DrawTexture{native_rgbx_mask,native_rgbx_raw_profile,linear_sampling,..}=&mut draw else{unreachable!()};
+            let filters=native_sprite_filters::NativeColorFilterPacket::new(&api.native_sprite_color_filters(mask.owner))
+                .map(|packet|textures.get(&packet.key).map(|source|crate::render::shared::NativeColorFilters{coefficient_texture:source.handle.id,count:packet.count})
+                    .ok_or_else(||EthornellError::Other("native auxiliary Sprite filter coefficients absent".into()))).transpose()?;
+            *native_rgbx_raw_profile=Some(crate::render::shared::NativeRgbxRawProfile::Bgi16562ArgbToRgbx);
+            *native_rgbx_mask=Some(crate::render::shared::NativeRgbxMask{mask_texture:retained.id,
+                mask_src:[m.x/retained.width as f32,m.y/retained.height as f32,m.width/retained.width as f32,m.height/retained.height as f32],
+                kind:crate::render::shared::NativeRgbxMaskKind::PlainAux{source_format:mask.source_format,mask_format:mask.mask_format,color_filters:filters}});
+            *linear_sampling=false;commands.push(draw);continue;
         }
         if let Some(mask)=api.native_rain_mask_sources(&item){
             let retained=&textures.get(&mask.key).ok_or_else(||EthornellError::Other("native Rain mask absent".into()))?.handle;

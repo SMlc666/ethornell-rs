@@ -10127,6 +10127,49 @@ impl RuntimeTraceApi {
             &&(self.graph90_sprite_mode(owner)!=Some(0)||properties.mode0_primary_generation==self.graph_resources.get(&bitmap).map(|r|r.generation))
     }
 
+    fn current_plain_aux_route(&self,owner:i32)->bool{
+        self.native_host_plan_enabled&&self.native_renderer_bgi_16562&&self.graph90_sprite_mode(owner)==Some(0)
+            &&self.graph_object_properties.get(&owner).is_some_and(|p|p.aux_resource.is_some())
+    }
+    fn current_plain_aux_stale(&self,owner:i32)->bool{
+        self.current_plain_aux_route(owner)&&self.graph_object_properties.get(&owner).is_some_and(|p|
+            p.aux_native_generation.is_some()&&p.aux_resource.and_then(|id|self.graph_resources.get(&id)).map(|r|r.generation)!=p.aux_native_generation)
+    }
+    fn current_plain_aux_mask(&self,item:&RuntimeGraphDrawItem)->Option<graph::NativePlainAuxMask>{
+        let owner=item.owner_object?;
+        if !self.current_plain_aux_route(owner)||self.current_plain_aux_stale(owner)||!self.graph_object_is_drawable(owner)
+            ||self.display_tree.kind(owner)!=Some(NativeDisplayKind::Sprite)||self.display_tree.parent(owner).is_some()
+            ||self.linked_sprite_draws.contains_key(&owner)||self.native_filters.contains_key(&owner)||self.native_sprite_masks.contains_key(&owner)
+            ||item.hit_id!=owner||item.rotation_degrees!=0.0||item.destination_quad.is_some()
+            ||!matches!(item.blend_mode,0|1|0x20|2|3|4|5|6|7|8|9|0x21..=0x27|0x40|0x41|0x80|0xc0|0xc1|0xf0|0xff)
+            ||item.width!=item.src_width||item.height!=item.src_height
+            ||![item.x,item.y,item.width,item.height,item.src_x,item.src_y].iter().all(|v|v.is_finite()&&v.fract()==0.0&&(-8192.0..=8192.0).contains(v))
+            ||item.clip.is_some_and(|c|![c.x,c.y,c.width,c.height].iter().all(|v|v.is_finite()&&v.fract()==0.0))
+        {return None;}
+        let props=self.graph_object_properties.get(&owner)?;let source=props.format_resource?;let aux=props.aux_resource?;
+        let (sf,mf)=(*self.bitmap_formats.get(&source)?,*self.bitmap_formats.get(&aux)?);
+        if !matches!(sf,1|2)||!matches!(mf,2|3)||item.ignore_source_alpha!=(sf==1)
+            ||props.mode0_primary_generation!=Some(self.graph_resources.get(&source)?.generation)
+            ||props.aux_native_generation!=Some(self.graph_resources.get(&aux)?.generation){return None;}
+        let (source_key,source_region)=self.resource_image_region(source)?;let (mask_key,mask_region)=self.resource_image_region(aux)?;
+        let layer=self.graph_layers.get(&owner)?;
+        if source_key!=item.key||source_key==mask_key||layer.key!=source_key||layer.owner_object!=Some(owner)||layer.target_surface.is_some()||layer.scale_x!=1.0||layer.scale_y!=1.0||layer.opacity!=1.0
+            ||[item.src_x,item.src_y,item.src_width,item.src_height]!=[source_region.x,source_region.y,source_region.width,source_region.height]
+            ||![mask_region.x,mask_region.y,mask_region.width,mask_region.height].iter().all(|v|v.is_finite()&&v.fract()==0.0&&*v>=0.0)
+            ||!native_sprite_filters::NativeColorFilterPacket::valid(&self.native_sprite_color_filters(owner)){return None;}
+        let parameter=self.native_rgbx_parameter(item)?;
+        if matches!(item.blend_mode,0x40|0x41|0xff)&&!(0..=256).contains(&props.alpha_parameter()){return None;}
+        let mut dst=RuntimeClipRect{x:item.x,y:item.y,width:item.width,height:item.height}.intersection(RuntimeClipRect{x:0.0,y:0.0,width:self.screen_width as f32,height:self.screen_height as f32});
+        if let Some(c)=item.clip{dst=dst.intersection(c);}
+        let source=RuntimeClipRect{x:item.src_x+dst.x-item.x,y:item.src_y+dst.y-item.y,width:dst.width,height:dst.height};
+        // 409C00 clips the mask descriptor. The copied temporary retains its
+        // full extent: pixels beyond the smaller mask at right/bottom stay
+        // unchanged. A completely disjoint mask instead skips the draw.
+        let mask=dst.intersection(RuntimeClipRect{x:0.0,y:0.0,width:mask_region.width,height:mask_region.height});
+        let mask=RuntimeClipRect{x:mask_region.x+mask.x,y:mask_region.y+mask.y,width:mask.width,height:mask.height};
+        Some(graph::NativePlainAuxMask{owner,key:mask_key.to_owned(),source_format:sf as u8,mask_format:mf as u8,parameter,destination:dst,source,mask})
+    }
+
     fn current_native_direct_back_pair_draw(&self,item:&RuntimeGraphDrawItem)->bool{
         let Some(owner)=item.owner_object else{return false;};
         if !self.native_host_plan_enabled||!self.native_renderer_bgi_16562
@@ -10718,6 +10761,7 @@ impl RuntimeTraceApi {
             let visible_native_endpoint=matches!(item.blend_mode,0|2|3|4|5|6|7|8|9|0x40|0x41|0x80|0xc0|0xc1|0xff)
                 && ((self.native_rgbx_parameter_draw(&item)==Some(256)
                     &&!(item.blend_mode==0&&self.native_sprite_fixed16_sample(&item,true).is_some_and(|sample|sample.direct_alpha)))
+                    ||self.current_plain_aux_mask(&item).is_some_and(|source|source.parameter==256)
                     ||self.native_mode1_sources(&item).is_some_and(|source|source.parameter==256)
                     ||self.native_sprite_mask_draw(&item).is_some_and(|source|!source.direct&&source.parameter==256));
             // The real plain mode-0 0x80 router discards p altogether;
@@ -10855,7 +10899,7 @@ impl RuntimeTraceApi {
             .graph_draw_items()
             .into_iter()
             .filter(|item| {
-                if self.native_effector_main_identity(item)||self.native_rain_stale_mask(item){return false;}
+                if self.native_effector_main_identity(item)||self.native_rain_stale_mask(item)||item.owner_object.is_some_and(|owner|self.current_plain_aux_stale(owner)){return false;}
                 let Some(owner) = item.owner_object else {
                     return true;
                 };
@@ -18753,6 +18797,39 @@ mod input_tests {
             call(&mut api,0x90,0x11,&[80,8,6,1]);assert_eq!(call(&mut api,0x91,0x05,&[80,0,0,32767]),Value::Int(0));
             assert_eq!(api.graph_bitmap_pixels(80).unwrap().rgba,expected.rgba,"current direct Back pair capture phase{phase}");
         }
+    }
+
+    #[test]
+    fn current_plain_aux_source_and_capture_generation(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.native_renderer_bgi_16562=true;api.screen_width=8;api.screen_height=6;
+        let call=|api:&mut super::RuntimeTraceApi,group,id,args:&[i32]|call_graph(api,group,id,&mut args.iter().copied().map(Value::Int).collect()).unwrap();
+        let source=DecodedImage{width:5,height:3,rgba:[200u8,80,40,254].repeat(15)};
+        api.store_runtime_bitmap(11,source.clone(),1);api.store_runtime_bitmap(12,source.clone(),2);
+        let masks=[DecodedImage{width:4,height:2,rgba:[255u8,0,0,255].repeat(8)},DecodedImage{width:4,height:2,rgba:[2u8,3,4,128].repeat(8)}];
+        api.store_runtime_bitmap(16,masks[0].clone(),3);api.store_runtime_bitmap(17,masks[1].clone(),2);
+        let sprite=call(&mut api,0x90,0x50,&[]).as_i32();
+        for (source_id,sf) in [(11,1),(12,2)]{for (mask_id,mf) in [(16,3),(17,2)]{
+            for (x,y) in [(-1,-1),(2,1),(5,0)]{
+                call(&mut api,0x90,0x56,&[sprite,x,y,source_id,1,0,100]);call(&mut api,0x90,0x55,&[sprite,mask_id]);call(&mut api,0x90,0x54,&[sprite,1]);
+                api.refresh_aux_masked_sprites();api.sync_display_tree_from_runtime();let item=api.graph_output_draw_items().into_iter().find(|i|i.owner_object==Some(sprite)).unwrap();
+                let mask=api.current_plain_aux_mask(&item).unwrap();assert_eq!((mask.source_format,mask.mask_format),(sf,mf));assert_eq!(mask.visible(),x<4);
+                assert!(!api.aux_masked_sprites.contains_key(&sprite));assert!(!api.current_native_plain_argb_draw(&item)||!mask.visible());
+                let mut expected=[0u8,0,0,255].repeat(48);
+                if mask.visible(){for yy in y.max(0)..(y+3).min(6){for xx in x.max(0)..(x+5).min(8){
+                    let mut a=if sf==1{255i32}else{254};if xx<4&&yy<2{a=(a*if mf==3{255}else{128})>>8;}
+                    let k=if a>=254{128}else{a>>1};let i=((yy*8+xx)*4)as usize;for c in 0..3{expected[i+c]=(i32::from(source.rgba[c])*k>>7)as u8;}
+                }}}
+                call(&mut api,0x90,0x11,&[80,8,6,1]);assert_eq!(call(&mut api,0x91,0x05,&[80,0,0,32767]),Value::Int(0));
+                assert_eq!(api.graph_bitmap_pixels(80).unwrap().rgba,expected,"current auxiliary source {sf} mask {mf} {x}/{y}");
+            }
+        }}
+        call(&mut api,0x90,0x56,&[sprite,0,0,12,1,0,100]);call(&mut api,0x90,0x55,&[sprite,16]);call(&mut api,0x90,0x11,&[16,4,2,3]);api.sync_display_tree_from_runtime();
+        assert!(api.current_plain_aux_stale(sprite)&&api.graph_output_draw_items().iter().all(|i|i.owner_object!=Some(sprite)));
+        call(&mut api,0x90,0x55,&[sprite,16]);api.sync_display_tree_from_runtime();assert!(!api.current_plain_aux_stale(sprite));
+        call(&mut api,0x90,0x55,&[sprite,12]);api.sync_display_tree_from_runtime(); // same source/aux alias remains explicitly unqualified
+        let item=api.graph_output_draw_items().into_iter().find(|i|i.owner_object==Some(sprite)).unwrap();assert!(api.current_plain_aux_mask(&item).is_none());
+        call(&mut api,0x90,0x55,&[sprite,-1]);assert!(!api.current_plain_aux_route(sprite));
     }
 
     #[test]
@@ -28771,7 +28848,7 @@ impl RuntimeTraceApi {
                     .get("target-object-mode")
                     .copied()
                     .unwrap_or_default();
-                matches!(mode, 0 | 1 | 6).then_some((sprite, aux))
+                (matches!(mode, 0 | 1 | 6)&&!self.current_plain_aux_route(sprite)).then_some((sprite, aux))
             })
             .collect::<Vec<_>>();
         let mut next = BTreeMap::new();

@@ -27,10 +27,19 @@ struct SceneStamp {
     mode1:Vec<Mode1Stamp>,
     fixed16_filters:Vec<(i32,Vec<(i32,i32)>)>,
     mode3:Vec<(native_sprite_mask::NativeSpriteMaskDraw,u64)>,
+    plain_aux:Vec<PlainAuxStamp>,
     fixed16_dual:Vec<(i32,native_projected_source::HostProjectedDual,u64)>,
     current_prefix_effects: Vec<native_effector::CurrentPrefixEffectStamp>,
     text: Vec<TextStamp>,
     masks: Vec<(i32, i32, Vec<(i32, i32)>)>,
+}
+
+#[derive(PartialEq)]
+struct PlainAuxStamp {
+    owner: i32,
+    resource: Option<i32>,
+    generation: Option<u64>,
+    image: Option<(String,RuntimeClipRect,u64)>,
 }
 
 #[derive(PartialEq)]
@@ -136,6 +145,13 @@ impl SceneStamp {
             let key=format!("runtime:sprite-mask-source:{}",mask.owner);
             Some((mask,api.graph_image_revision(&key)))
         }).collect();
+        let plain_aux=items.iter().filter_map(|item|{
+            let owner=item.owner_object?;if !api.current_plain_aux_route(owner){return None;}
+            let props=api.graph_object_properties.get(&owner)?;
+            let image=props.aux_resource.and_then(|id|api.resource_image_region(id)
+                .map(|(key,region)|(key.to_owned(),region,api.graph_image_revision(key))));
+            Some(PlainAuxStamp{owner,resource:props.aux_resource,generation:props.aux_native_generation,image})
+        }).collect();
         let fixed16_dual=items.iter().filter_map(|item|{
             let owner=item.owner_object?;
             let (receipt,_,_)=api.graph_mode5_render_states.get(&owner)?.native_dual?;
@@ -190,6 +206,7 @@ impl SceneStamp {
             mode1,
             fixed16_filters,
             mode3,
+            plain_aux,
             fixed16_dual,
             current_prefix_effects,
             text,

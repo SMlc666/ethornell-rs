@@ -809,7 +809,7 @@ fn draw_runtime_region(
         if composite_current_native_raw(api,out,src,&item,origin,graph91_rgbx_capture)||composite_native_backml(api,out,&item,origin)||composite_direct_backf_mask(api,out,src,&item,origin)||composite_direct_backf_sentinel(api,out,src,&item,origin)
             ||composite_native_horizontal_filter(api,out,src,&item,origin)||composite_native_mosaic(api,out,src,&item,origin)||composite_native_displacement(api,out,src,&item,origin)
             ||composite_native_affine_background(api,out,src,&item)
-            ||composite_native_mode1(api,out,src,&item,origin)||composite_native_sprite_mask(api,out,src,&item,origin)||composite_native_sprite_vector(api,out,src,&item,origin)||composite_native_mode6(api,out,src,&item,origin)||composite_native_fixed16_sprite(api,out,src,&item,origin) {continue;}
+            ||composite_native_mode1(api,out,src,&item,origin)||composite_current_plain_aux_mask(api,out,src,&item,origin)||composite_native_sprite_mask(api,out,src,&item,origin)||composite_native_sprite_vector(api,out,src,&item,origin)||composite_native_mode6(api,out,src,&item,origin)||composite_native_fixed16_sprite(api,out,src,&item,origin) {continue;}
         let item = translated_item(item, origin);
         composite_runtime_item(out, src, &item);
     }
@@ -1623,6 +1623,37 @@ fn composite_native_sprite_vector(api:&RuntimeTraceApi,out:&mut DecodedImage,src
         record_raster_error("Unsupported native Sprite vector capture");return true;
     }
     for y in y0..y1{for x in x0..x1{out.rgba[(y as usize*out.width as usize+x as usize)*4+3]=255;}}
+    true
+}
+
+/// Explicit port capture of an ordinary current native main descriptor;
+/// no CPU raster in the normal retained GPU presentation.
+fn composite_current_plain_aux_mask(api:&RuntimeTraceApi,out:&mut DecodedImage,src:&DecodedImage,item:&RuntimeGraphDrawItem,origin:[i32;2])->bool{
+    if !item.owner_object.is_some_and(|owner|api.current_plain_aux_route(owner)){return false;}
+    if item.owner_object.is_some_and(|owner|api.current_plain_aux_stale(owner)){return true;}
+    let Some(mask)=api.current_plain_aux_mask(item)else{record_raster_error("Unqualified current auxiliary Sprite capture");return true;};
+    if origin!=[0,0]||out.width!=api.screen_width as u32||out.height!=api.screen_height as u32{
+        record_raster_error("Current auxiliary Sprite capture needs the actual main descriptor");return true;
+    }
+    if !mask.visible(){return true;}
+    let Some(aux)=api.graph_images.get(&mask.key)else{record_raster_error("Current auxiliary Sprite capture source absent");return true;};
+    let (d,s,m)=(mask.destination,mask.source,mask.mask);
+    let mut temporary=super::graph::crop_decoded_image(src,s);
+    for y in 0..temporary.height as usize{for x in 0..temporary.width as usize{
+        let i=(y*temporary.width as usize+x)*4+3;
+        if mask.source_format==1{temporary.rgba[i]=255;}
+        if x<m.width as usize&&y<m.height as usize{
+            let mi=((m.y as usize+y)*aux.width as usize+m.x as usize+x)*4+if mask.mask_format==3{0}else{3};
+            temporary.rgba[i]=((u32::from(temporary.rgba[i])*u32::from(aux.rgba[mi]))>>8)as u8;
+        }
+    }}
+    for (packed,color) in api.native_sprite_color_filters(mask.owner){
+        super::native_sprite_filters::apply_native_argb_color_filter(&mut temporary,((packed as u32>>8)&255)as u8,color,(packed as u32>>16)as u16);
+    }
+    if !super::bitmap_blend::blit_bgi16562_argb_rgbx(out,&temporary,d.x as i32,d.y as i32,item.blend_mode,i32::from(mask.parameter)){
+        record_raster_error("Unsupported current auxiliary Sprite final callback");return true;
+    }
+    for y in d.y as usize..(d.y+d.height)as usize{for x in d.x as usize..(d.x+d.width)as usize{out.rgba[(y*out.width as usize+x)*4+3]=255;}}
     true
 }
 

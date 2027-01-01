@@ -312,6 +312,7 @@ pub(crate) struct RuntimeGraphObjectProperties {
     /// CDspObjSprite +0x13C auxiliary bitmap installed by Graph90:55 /
     /// sub_427F80. This modifies Sprite rendering but is not its primary.
     pub(crate) aux_resource: Option<i32>,
+    pub(crate) aux_native_generation: Option<u64>,
     /// Base CDspObj generated hit-mask source installed by Graph90:3C /
     /// sub_443A40 -> sub_41BC70. It controls pointer acceptance only.
     pub(crate) hit_mask_resource: Option<i32>,
@@ -334,6 +335,7 @@ impl Default for RuntimeGraphObjectProperties {
             mode0_primary_generation: None,
             mode2_native_raster: None,
             aux_resource: None,
+            aux_native_generation: None,
             hit_mask_resource: None,
             hit_mask: None,
             properties: BTreeMap::new(),
@@ -539,6 +541,24 @@ pub(crate) fn backf_display_coefficient(mask:u8, parameter:i32, transparency:i32
     let triangle=if lobe&1!=0 {span-offset}else{offset};
     if control==0 {((triangle*256.0*scale) as i32*16).clamp(0,4096) as u16}
     else {(((triangle*256.0*f64::from(control)*scale) as i32)>>4).clamp(0,4096) as u16}
+}
+
+/// Current unlinked ordinary Sprite auxiliary-mask temporary. The
+/// destination is the already clipped native main-target descriptor;
+/// the auxiliary descriptor can be smaller at its right/bottom edge.
+#[derive(Debug,Clone,PartialEq)]
+pub(crate) struct NativePlainAuxMask {
+    pub(crate) owner:i32,
+    pub(crate) key:String,
+    pub(crate) source_format:u8,
+    pub(crate) mask_format:u8,
+    pub(crate) parameter:u16,
+    pub(crate) destination:RuntimeClipRect,
+    pub(crate) source:RuntimeClipRect,
+    pub(crate) mask:RuntimeClipRect,
+}
+impl NativePlainAuxMask {
+    pub(crate) fn visible(&self)->bool{self.destination.width>0.0&&self.destination.height>0.0&&self.mask.width>0.0&&self.mask.height>0.0}
 }
 
 #[derive(Debug,Clone)]

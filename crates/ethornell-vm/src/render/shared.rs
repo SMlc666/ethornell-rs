@@ -246,6 +246,9 @@ pub enum NativeRgbxMaskKind{
     /// Binary source selection (not a graded Sprite mask). For non-direct
     /// selectors the virtual ARGB temporary precedes the native raw router.
     BinaryArgbGate{direct:bool},
+    /// Current unlinked screen-space auxiliary source over a fully copied
+    /// format2 temporary. Native clipped smaller mask leaves tail intact.
+    PlainAux{source_format:u8,mask_format:u8,color_filters:Option<NativeColorFilters>},
 }
 
 /// Native mode4 same-format source sampling, before the plain RGBX

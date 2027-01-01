@@ -2791,6 +2791,7 @@ impl RuntimeTraceApi {
         }
         if let Some(properties) = self.graph_object_properties.get_mut(&sprite) {
             properties.aux_resource = None;
+            properties.aux_native_generation=None;
         }
         self.graph91_sprite_link_masks.remove(&sprite);
     }

@@ -915,7 +915,7 @@ impl PacketPresenter {
                     native_rgbx_mosaic,
                     native_rgbx_displacement,
                     native_rgbx_perspective,
-                    width,height,rotation_degrees,destination_quad,linear_sampling,
+                    width,height,rotation_degrees,destination_quad,linear_sampling,clip,
                     ..
                 } => {
                     let image = sink
@@ -1133,6 +1133,22 @@ impl PacketPresenter {
                                 }
                                 direct_sprite_mask=direct;
                             }
+                            NativeRgbxMaskKind::PlainAux{source_format,mask_format,color_filters}=>{
+                                if native_rgbx_parameter.is_none_or(|p|p>256)||native_rgbx_raw_profile.is_none()||ignore_source_alpha||linear_sampling
+                                    ||rotation_degrees!=0.0||destination_quad.is_some()||clip.is_some()||!matches!(source_format,1|2)||!matches!(mask_format,2|3)
+                                    ||native_rgbx_vector_sample.is_some()||native_rgbx_horizontal_filter.is_some()||native_rgbx_mosaic.is_some()
+                                    ||native_rgbx_displacement.is_some()||native_rgbx_perspective.is_some()||source.width==0||source.height==0
+                                    ||mask.mask_src[0]<0.0||mask.mask_src[1]<0.0||mask.mask_src[2]<=0.0||mask.mask_src[3]<=0.0
+                                    ||mask.mask_src[0]+mask.mask_src[2]>1.000001||mask.mask_src[1]+mask.mask_src[3]>1.000001{
+                                    return Err(error("invalid current native auxiliary Sprite mask sources"));
+                                }
+                                if let Some(filters)=color_filters{
+                                    let table=sink.texture_info(filters.coefficient_texture).ok_or_else(||error("native auxiliary Sprite filters absent"))?;
+                                    if !(1..=16).contains(&filters.count)||table.width!=2||table.height!=u32::from(filters.count)
+                                        ||[texture,mask.mask_texture].contains(&filters.coefficient_texture){return Err(error("invalid native auxiliary filter coefficients"));}
+                                    used.insert(filters.coefficient_texture);
+                                }
+                            }
                             NativeRgbxMaskKind::BinaryArgbGate{direct}=>{
                                 if native_rgbx_parameter.is_none_or(|p|p>256)||ignore_source_alpha||linear_sampling||rotation_degrees!=0.0||destination_quad.is_some()||source.width==0||source.height==0
                                     ||direct!=matches!(blend_mode,0|1|0x20)||native_rgbx_vector_sample.is_some()
@@ -1154,7 +1170,7 @@ impl PacketPresenter {
                             ||native_rgbx_fixed16_sample.is_some_and(|sample|sample.direct_alpha||!matches!(sample.kind,crate::render::shared::NativeFixed16Kind::Sprite|crate::render::shared::NativeFixed16Kind::SpritePlainColorFilter))
                             ||native_rgbx_vector_sample.is_some_and(|v|v.background.is_some()||blend_mode!=1)||native_rgbx_horizontal_filter.is_some()
                             ||native_rgbx_mosaic.is_some()||native_rgbx_displacement.is_some()||native_rgbx_perspective.is_some()
-                            ||native_rgbx_mask.is_some_and(|m|!matches!(m.kind,NativeRgbxMaskKind::BinaryArgbGate{direct:false}|NativeRgbxMaskKind::Sprite{direct:false,..})){
+                            ||native_rgbx_mask.is_some_and(|m|!matches!(m.kind,NativeRgbxMaskKind::BinaryArgbGate{direct:false}|NativeRgbxMaskKind::Sprite{direct:false,..}|NativeRgbxMaskKind::PlainAux{..})){
                             return Err(error("invalid current native ordinary raw profile"));
                         }
                     }
