@@ -10100,9 +10100,9 @@ impl RuntimeTraceApi {
     /// Current original plain Sprite source2 dispatch 42AED6
     /// and current own-format2 Window Draw 42FF80 use the same raw
     /// router; BackN Draw423CE0 uses it with literal raw80/p0.
-    /// BackB421800 and unmasked BackF4228DB use it for each exact
-    /// generation-qualified native source role and selector.
-    /// Private/child surfaces, masks, other backgrounds and
+    /// BackB421800 and BackF42287A/422903/42292D use it for exact
+    /// generation-qualified native source roles, including masked secondary.
+    /// Private/child surfaces, specialized masked primary, other backgrounds and
     /// projected two-source direct branches are independently qualified.
     fn current_native_plain_argb_draw(&self,item:&RuntimeGraphDrawItem)->bool{
         let Some(owner)=item.owner_object else{return false;};
@@ -10131,11 +10131,13 @@ impl RuntimeTraceApi {
         let Some(owner)=item.owner_object else{return false;};
         if !self.native_host_plan_enabled||!self.native_renderer_bgi_16562
             ||!matches!(self.display_tree.kind(owner),Some(NativeDisplayKind::BackB|NativeDisplayKind::BackF)){return false;}
-        // The specialized masked BackF branch is independently qualified;
-        // do not admit its primary or infer role by key. Source1 and
-        // source2 both reach the exact raw router for port captures.
+        // Current 42287A and 422903 both copy the actual secondary via
+        // 40B0F0 raw80/p0/option1. The specialized masked primary is
+        // a different callback (4186E0): never classify it from aliasing
+        // source keys. is_legacy_rgbx_draw proves the role and generations.
         let Some(background)=self.graph_object_properties.get(&owner).and_then(|p|p.background) else{return false;};
-        background.backf.is_none_or(|state|state.mask_resource_binding.is_none())
+        let masked=background.backf.is_some_and(|state|state.mask_resource_binding.is_some());
+        (!masked||item.blend_mode==0x80&&matches!(background.secondary_resource_binding,Some(NativeBackgroundSecondaryResource::Bitmap{..})))
             &&self.is_legacy_rgbx_draw(item)&&self.native_rgbx_parameter_draw(item).is_some()
     }
 
@@ -18751,6 +18753,47 @@ mod input_tests {
             call(&mut api,0x90,0x11,&[80,8,6,1]);assert_eq!(call(&mut api,0x91,0x05,&[80,0,0,32767]),Value::Int(0));
             assert_eq!(api.graph_bitmap_pixels(80).unwrap().rgba,expected.rgba,"current direct Back pair capture phase{phase}");
         }
+    }
+
+    #[test]
+    fn strict_current_masked_backf_secondary_and_specialized_primary(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.native_renderer_bgi_16562=true;api.screen_width=8;api.screen_height=6;
+        let call=|api:&mut super::RuntimeTraceApi,group,id,args:&[i32]|call_graph(api,group,id,&mut args.iter().copied().map(Value::Int).collect()).unwrap();
+        let alpha=[254u8,127,255,1,0];let argb=DecodedImage{width:5,height:3,rgba:(0..15u8).flat_map(|i|[17*i+1,200-7*i,3+11*i,alpha[i as usize%5]]).collect()};
+        let rgb=DecodedImage{width:5,height:3,rgba:[190u8,11,80,255].repeat(15)};
+        api.store_runtime_bitmap(11,rgb.clone(),1);api.store_runtime_bitmap(12,argb.clone(),2);
+        let mask=DecodedImage{width:4,height:2,rgba:[0u8,1,86,255,128,254,127,200].into_iter().flat_map(|m|[m,0,0,255]).collect()};
+        api.store_runtime_bitmap(16,mask.clone(),3);call(&mut api,0x90,0x4c,&[1,1]);
+        for (primary,secondary,p,q,px,py,sx,sy) in [(11,12,128,0,1,0,0,1),(11,12,128,9,-1,-1,1,0),(12,12,128,15,0,0,0,0),(11,11,128,15,1,0,0,1),(11,0x7001,128,9,0,0,0,0),(11,-1,27,7,0,0,0,0)]{
+            call(&mut api,0x90,0x43,&[px,py,primary,sx,sy,secondary,16,q,p]);call(&mut api,0x90,0x38,&[0,0x40000000,0,0]);api.sync_display_tree_from_runtime();
+            let items=api.graph_draw_items();let raw=items.iter().find(|item|api.current_native_plain_argb_draw(item));
+            assert_eq!(raw.is_some(),secondary==12);
+            if let Some(raw)=raw{assert_eq!((raw.blend_mode,api.native_rgbx_parameter_draw(raw)),(0x80,Some(0)));let mut wrong=raw.clone();wrong.x+=1.0;assert!(!api.current_native_plain_argb_draw(&wrong));}
+            let specialized=items.iter().find_map(|item|api.direct_backf_mask_sources(item)).expect("actual specialized mask source");
+            assert_eq!(specialized.source_format,if primary==11{1}else{2});
+            assert!(items.iter().filter(|i|i.blend_mode==1).all(|i|!api.current_native_plain_argb_draw(i)));
+            let color=if secondary==0x7001{255u8}else{0};let mut expect=[color,color,color,255].repeat(48);
+            if secondary==11||secondary==12{for y in 0..6i32{for x in 0..8i32{
+                let (u,v)=(x+sx,y+sy);if !(0..5).contains(&u)||!(0..3).contains(&v){continue;}
+                let si=((v*5+u)*4)as usize;let di=((y*8+x)*4)as usize;let src=if secondary==11{&rgb.rgba}else{&argb.rgba};
+                let k=if secondary==11||src[si+3]>=254{128}else{i32::from(src[si+3]>>1)};
+                for c in 0..3{expect[di+c]=(i32::from(src[si+c])*k>>7)as u8;}
+            }}}
+            if primary==11{for y in 0..2i32{for x in 0..4i32{
+                let (u,v)=(x+px,y+py);if !(0..5).contains(&u)||!(0..3).contains(&v){continue;}
+                let mi=((y*4+x)*4)as usize;let di=((y*8+x)*4)as usize;
+                let k=i32::from(super::graph::backf_display_coefficient(mask.rgba[mi],q,p,0));
+                for c in 0..3{let d=i32::from(expect[di+c]);expect[di+c]=(d+((i32::from(rgb.rgba[c])-d)*k>>12))as u8;}
+            }}}
+            call(&mut api,0x90,0x11,&[80,8,6,1]);assert_eq!(call(&mut api,0x91,0x05,&[80,0,0,32767]),Value::Int(0));
+            assert_eq!(api.graph_bitmap_pixels(80).unwrap().rgba,expect,"current masked BackF primary {primary}, secondary {secondary}, q{q}");
+        }
+        call(&mut api,0x90,0x43,&[0,0,11,0,0,12,16,9,128]);call(&mut api,0x90,0x11,&[16,4,2,3]);api.sync_display_tree_from_runtime();
+        // The raw layer list retains the bookkeeping; the actual output
+        // route must reject *both* stale source roles before admission.
+        assert!(api.graph_draw_items().iter().all(|i|!api.current_native_plain_argb_draw(i)&&api.direct_backf_mask_sources(i).is_none()));
+        assert!(api.graph_output_draw_items().iter().all(|i|i.owner_object!=Some(0)));
     }
 
     #[test]
