@@ -806,7 +806,7 @@ fn draw_runtime_region(
         // Script-visible Graph91:05 and the CPU RGBX display use the
         // same source operation on demand. Ordinary strict GPU presentation
         // never enters this CPU snapshot path or materializes a faded copy.
-        if composite_current_native_raw_argb(api,out,src,&item,origin,graph91_rgbx_capture)||composite_native_backml(api,out,&item,origin)||composite_direct_backf_mask(api,out,src,&item,origin)||composite_direct_backf_sentinel(api,out,src,&item,origin)
+        if composite_current_native_raw(api,out,src,&item,origin,graph91_rgbx_capture)||composite_native_backml(api,out,&item,origin)||composite_direct_backf_mask(api,out,src,&item,origin)||composite_direct_backf_sentinel(api,out,src,&item,origin)
             ||composite_native_horizontal_filter(api,out,src,&item,origin)||composite_native_mosaic(api,out,src,&item,origin)||composite_native_displacement(api,out,src,&item,origin)
             ||composite_native_affine_background(api,out,src,&item)
             ||composite_native_mode1(api,out,src,&item,origin)||composite_native_sprite_mask(api,out,src,&item,origin)||composite_native_sprite_vector(api,out,src,&item,origin)||composite_native_mode6(api,out,src,&item,origin)||composite_native_fixed16_sprite(api,out,src,&item,origin) {continue;}
@@ -1138,22 +1138,23 @@ fn composite_direct_backf_mask(api:&RuntimeTraceApi,out:&mut DecodedImage,src:&D
     true
 }
 
-/// Current plain Sprite, own-format2 Window, BackN, retained Rain and source-qualified Particle
+/// Current plain Sprite, own-format2 Window, qualified direct Back roles, retained Rain and source-qualified Particle
 /// share the exact clipped ordinary raw ARGB callback. Particle is
 /// admitted only through the format1-validated Graph91 capture path.
-fn composite_current_native_raw_argb(
+fn composite_current_native_raw(
     api:&RuntimeTraceApi,out:&mut DecodedImage,src:&DecodedImage,
     item:&RuntimeGraphDrawItem,origin:[i32;2],graph91_rgbx_capture:bool,
 )->bool{
     let particle=graph91_rgbx_capture&&api.current_particle_draw(item);
     let rain=api.current_rain_draw(item);
     let plain=api.current_native_plain_argb_draw(item);
-    if !particle&&!rain&&!plain{return false;}
+    let rgbx_pair=item.ignore_source_alpha&&api.current_native_direct_back_pair_draw(item);
+    if !particle&&!rain&&!plain&&!rgbx_pair{return false;}
     let parameter=if particle{api.native_particle_rgbx_parameter(item)}
         else if rain{api.native_rain_rgbx_parameter(item)}else{api.native_rgbx_parameter_draw(item)};
     let Some(parameter)=parameter else{
         record_raster_error(if particle{"Unqualified native retained Particle capture"}
-            else if rain{"Unqualified native retained Rain capture"}else{"Unqualified current native raw ARGB capture"});return true;
+            else if rain{"Unqualified native retained Rain capture"}else if rgbx_pair{"Unqualified current native raw RGBX capture"}else{"Unqualified current native raw ARGB capture"});return true;
     };
     let mask=if rain{api.native_rain_mask_sources(item)}else{None};
     let item=translated_item(item.clone(),origin);
@@ -1169,11 +1170,14 @@ fn composite_current_native_raw_argb(
         let image=&api.graph_images[&mask.key];
         let origin=[(mask.region.x+region.x)as u32,(mask.region.y+region.y)as u32];
         super::bitmap_blend::blit_bgi16562_binary_argb_gate_rgbx(out,&pixels,image,origin,x0 as i32,y0 as i32,item.blend_mode,i32::from(parameter))
+    }else if rgbx_pair{
+        if item.blend_mode==0xc1{super::bitmap_blend::blit_display_white(out,1,&pixels,1,x0 as i32,y0 as i32,i32::from(parameter))}
+        else{super::bitmap_blend::blit_mode(out,1,&pixels,1,x0 as i32,y0 as i32,item.blend_mode,i32::from(parameter))}
     }else{
         super::bitmap_blend::blit_bgi16562_argb_rgbx(out,&pixels,x0 as i32,y0 as i32,item.blend_mode,i32::from(parameter))
     };
     if !ok{record_raster_error(if particle{"Unsupported native retained Particle capture selector"}
-        else if rain{"Unsupported native retained Rain capture selector"}else{"Unsupported current native raw ARGB capture selector"});return true;}
+        else if rain{"Unsupported native retained Rain capture selector"}else if rgbx_pair{"Unsupported current native raw RGBX capture selector"}else{"Unsupported current native raw ARGB capture selector"});return true;}
     // Normalized RGBX readback does not promise the unused fourth byte.
     for y in y0 as usize..y1 as usize{
         let row=(y*out.width as usize+x0 as usize)*4;

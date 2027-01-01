@@ -10100,6 +10100,8 @@ impl RuntimeTraceApi {
     /// Current original plain Sprite source2 dispatch 42AED6
     /// and current own-format2 Window Draw 42FF80 use the same raw
     /// router; BackN Draw423CE0 uses it with literal raw80/p0.
+    /// BackB421800 and unmasked BackF4228DB use it for each exact
+    /// generation-qualified native source role and selector.
     /// Private/child surfaces, masks, other backgrounds and
     /// projected two-source direct branches are independently qualified.
     fn current_native_plain_argb_draw(&self,item:&RuntimeGraphDrawItem)->bool{
@@ -10112,6 +10114,9 @@ impl RuntimeTraceApi {
         if self.display_tree.kind(owner)==Some(NativeDisplayKind::BackN){
             return self.direct_background_copy_source_format(item)==Some(2);
         }
+        if matches!(self.display_tree.kind(owner),Some(NativeDisplayKind::BackB|NativeDisplayKind::BackF)){
+            return self.current_native_direct_back_pair_draw(item);
+        }
         if !matches!(self.graph90_sprite_mode(owner),Some(0|2|3|5))||!self.sprite_uses_plain_bitmap_draw(owner)
             ||!self.native_sprite_color_filters(owner).is_empty()||!self.is_legacy_rgbx_draw(item)
             ||(self.native_sprite_masks.contains_key(&owner)&&self.graph90_sprite_mode(owner)!=Some(3))||self.aux_masked_sprites.contains_key(&owner)
@@ -10120,6 +10125,18 @@ impl RuntimeTraceApi {
         let Some(bitmap)=properties.format_resource else{return false;};
         properties.aux_resource.is_none()&&self.native_rgbx_parameter(item).is_some()
             &&(self.graph90_sprite_mode(owner)!=Some(0)||properties.mode0_primary_generation==self.graph_resources.get(&bitmap).map(|r|r.generation))
+    }
+
+    fn current_native_direct_back_pair_draw(&self,item:&RuntimeGraphDrawItem)->bool{
+        let Some(owner)=item.owner_object else{return false;};
+        if !self.native_host_plan_enabled||!self.native_renderer_bgi_16562
+            ||!matches!(self.display_tree.kind(owner),Some(NativeDisplayKind::BackB|NativeDisplayKind::BackF)){return false;}
+        // The specialized masked BackF branch is independently qualified;
+        // do not admit its primary or infer role by key. Source1 and
+        // source2 both reach the exact raw router for port captures.
+        let Some(background)=self.graph_object_properties.get(&owner).and_then(|p|p.background) else{return false;};
+        background.backf.is_none_or(|state|state.mask_resource_binding.is_none())
+            &&self.is_legacy_rgbx_draw(item)&&self.native_rgbx_parameter_draw(item).is_some()
     }
 
     /// Sprite mode 1, raw 0/1/20, with no mask/filter calls the direct
@@ -18703,6 +18720,37 @@ mod input_tests {
         let mut expected=[0u8,0,0,255].repeat(400);
         for y in 0..2{for x in 0..3{let i=(y*20+x)*4;expected[i..i+4].copy_from_slice(&[220,25,80,255]);}}
         assert_eq!(api.graph_bitmap_pixels(80).unwrap().rgba,expected);
+    }
+
+    #[test]
+    fn strict_current_direct_back_pair_source_roles_and_capture(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.native_renderer_bgi_16562=true;api.screen_width=8;api.screen_height=6;
+        let call=|api:&mut super::RuntimeTraceApi,group,id,args:&[i32]|call_graph(api,group,id,&mut args.iter().copied().map(Value::Int).collect()).unwrap();
+        let alpha=[254u8,127,255,1,0];let first=DecodedImage{width:5,height:3,rgba:(0..15u8).flat_map(|i|[17*i+1,200-7*i,3+11*i,alpha[i as usize%5]]).collect()};
+        let second=DecodedImage{width:5,height:3,rgba:(0..15u8).flat_map(|i|[223-13*i,50+9*i,17+11*i,alpha[(i as usize+2)%5]]).collect()};
+        let red=DecodedImage{width:5,height:3,rgba:[190u8,11,80,255].repeat(15)};let green=DecodedImage{width:5,height:3,rgba:[0u8,200,10,255].repeat(15)};
+        let sources=[(11,1,&red),(12,2,&first),(13,2,&second),(14,1,&green)];for &(id,sf,image) in &sources{api.store_runtime_bitmap(id,image.clone(),sf);}
+        call(&mut api,0x90,0x4c,&[1,1]);
+        let phases=[(11,12,27,0,0,0,0),(13,14,0,0,0,0,0),(13,0x7000,27,0,0,0,0),(13,0x7001,0,0,0,0,0),
+            (13,12,128,0,0,0,0),(13,13,256,0,0,0,0),(11,12,27,1,0,0,1),(13,14,0,0,1,1,0),(13,12,0,0,0,0,0),(13,13,128,0,1,1,0),
+            (13,0x7001,27,0,0,0,0),(13,0x7000,27,-1,1,0,0),(13,-1,0,1,-1,0,0)];
+        for (phase,(primary,secondary,p,px,py,sx,sy)) in phases.into_iter().enumerate(){
+            let backf=phase>=6;let pair=(11..=14).contains(&secondary);
+            if backf{call(&mut api,0x90,0x43,&[px,py,primary,sx,sy,secondary,-1,0,p]);}else{call(&mut api,0x90,0x41,&[primary,secondary,p]);}
+            api.sync_display_tree_from_runtime();
+            let source_role_count=api.graph_draw_items().iter().filter(|item|api.current_native_plain_argb_draw(item)).count();
+            assert_eq!(source_role_count,usize::from(pair&&matches!(secondary,12|13))+usize::from((!pair||p!=256)&&matches!(primary,12|13)));
+            let color=if backf&&secondary==0x7001{255}else{0};let mut expected=DecodedImage{width:8,height:6,rgba:[color,color,color,255].repeat(48)};
+            let mut blit=|id,raw,param,x,y|{let &(_,sf,src)=sources.iter().find(|(key,_,_)|*key==id).unwrap();
+                if sf==2{assert!(super::bitmap_blend::blit_bgi16562_argb_rgbx(&mut expected,src,x,y,raw,param));}
+                else{assert!(super::bitmap_blend::blit_mode(&mut expected,1,src,sf,x,y,raw,param));}};
+            if pair{blit(secondary,0x80,0,-sx,-sy);}
+            if !pair||p!=256{blit(primary,if pair{if backf{1}else{0xf0}}else if secondary==0x7001{0xc1}else if secondary==0x7000||p!=0{0xc0}else{0x80},p,-px,-py);}
+            for pixel in expected.rgba.as_chunks_mut::<4>().0{pixel[3]=255;}
+            call(&mut api,0x90,0x11,&[80,8,6,1]);assert_eq!(call(&mut api,0x91,0x05,&[80,0,0,32767]),Value::Int(0));
+            assert_eq!(api.graph_bitmap_pixels(80).unwrap().rgba,expected.rgba,"current direct Back pair capture phase{phase}");
+        }
     }
 
     #[test]
