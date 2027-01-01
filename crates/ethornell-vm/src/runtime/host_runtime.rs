@@ -114,6 +114,16 @@ pub struct HostEvent {
     pub code: i32,
     pub text: String,
 }
+/// Exact choice semantics for a kind-2 message. Existing HostEvent and web
+/// consumers retain their historical output count and text contract.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HostMessageKind { Acknowledge, YesNo, OkCancel }
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HostMessagePrompt {
+    pub kind: HostMessageKind,
+    pub default_first: bool,
+    pub caption: String,
+}
 #[derive(Default)]
 pub(super) struct HostServices {
     pub(super) enabled: bool,
@@ -123,7 +133,11 @@ pub(super) struct HostServices {
     pub(super) dialogs: BTreeMap<u64, crate::UserDialogRequest>,
     /// Pending Sys80:3C prompts: the message and the file they wait for.
     retries: BTreeMap<u64, (String, String)>,
+    messages: BTreeMap<u64, HostMessagePrompt>,
     fatal: Option<String>,
+    pub(super) render_failure:Option<String>,
+    pub(super) bitmap_work: Option<Box<dyn host_render_plan::HostBitmapWorkExecutor>>,
+    pub(super) bitmap_work_serial: u64,
     pub(super) input_trace: bool,
     input_trace_count: u32,
 }
@@ -133,6 +147,8 @@ impl HostServices {
         self.pending.clear();
         self.dialogs.clear();
         self.retries.clear();
+        self.messages.clear();
+        self.render_failure=None;
     }
 
     pub(super) fn has_fatal_error(&self) -> bool {
@@ -209,6 +225,11 @@ impl HostServices {
     fn next_request_id() -> u64 {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+    pub(super) fn request_message(&mut self, text: String, prompt: HostMessagePrompt) -> u64 {
+        let id = self.request(text, usize::from(prompt.kind != HostMessageKind::Acknowledge));
+        self.messages.insert(id, prompt);
+        id
     }
     pub(super) fn request(&mut self, text: String, outputs: usize) -> u64 {
         let id = Self::next_request_id();
@@ -567,7 +588,26 @@ impl HostRuntime {
         }
         self.cpu = None;
         self.frame = None;
+        self.runtime.api.native_host_plan_enabled = true;
         self.plan_presenter = Some(host_render_plan::PacketPresenter::new(texture_sink));
+        Ok(())
+    }
+
+    /// Independent negotiated synchronous bitmap operation, not modal UI.
+    pub fn enable_bitmap_work(
+        &mut self,
+        executor: Box<dyn host_render_plan::HostBitmapWorkExecutor>,
+    ) -> Result<()> {
+        if self.plan_presenter.is_none()
+            || self.engine_frames != 0
+            || self.closed
+            || self.runtime.api.host.bitmap_work.is_some()
+        {
+            return Err(EthornellError::Other(
+                "bitmap work requires a fresh native render-plan owner".into(),
+            ));
+        }
+        self.runtime.api.host.bitmap_work = Some(executor);
         Ok(())
     }
 
@@ -1009,6 +1049,13 @@ impl HostRuntime {
     pub fn step(&mut self, now: u64) -> Result<()> {
         self.scope(|this| {
             this.step_inner(now).map_err(|error| {
+                // The strict renderer already supplies a bounded native
+                // unsupported mode/selector context. Preserve its typed
+                // status for the host's terminal no-fallback contract;
+                // converting to Other misreports it as an I/O failure.
+                if this.runtime.api.native_host_plan_enabled&&matches!(&error,EthornellError::UnsupportedFormat(_)){
+                    return error;
+                }
                 let report = this.runtime.last_report.as_ref();
                 let reason = report
                     .map(|r| match r.stop_reason {
@@ -1141,8 +1188,17 @@ impl HostRuntime {
             .vm
             .check_resource_budget(self.vm_budget)
             .map_err(|e| EthornellError::Other(e.to_string()))?;
-        if let Some(error) = snapshot::take_raster_error() {
-            return Err(EthornellError::Other(error));
+        if let Some(detail)=self.runtime.api.host.render_failure.take(){
+            return Err(EthornellError::UnsupportedFormat(detail));
+        }
+        // A BP bitmap mutation can occur after the timeline phase of
+        // this same interpreter step. Refresh Mode6's actual source
+        // generations/revisions before taking a scene stamp or frame.
+        if self.runtime.api.native_host_plan_enabled{
+            self.runtime.api.tick_mode6_rasters();
+        }
+        if let Some(error) = snapshot::take_raster_failure() {
+            return Err(error);
         }
         // Normal mobile playback can continue with a placeholder for one
         // missing glyph. Strict runs still detect missing coverage.
@@ -1307,6 +1363,11 @@ impl HostRuntime {
     pub fn poll_event(&mut self) -> Option<HostEvent> {
         self.runtime.api.host.events.pop_front()
     }
+    /// Discover exact ordinary message choice/default semantics. A retry
+    /// request or a structured form is not a message and returns None.
+    pub fn message_prompt(&self, id: u64) -> Option<&HostMessagePrompt> {
+        self.runtime.api.host.messages.get(&id)
+    }
     /// The JSON description of a kind-5 dialog request.
     pub fn request_payload(&self, id: u64) -> Option<String> {
         self.runtime
@@ -1380,6 +1441,7 @@ impl HostRuntime {
             )
             .map_err(|e| EthornellError::Other(e.to_string()))?;
         self.runtime.api.host.pending.remove(&id);
+        self.runtime.api.host.messages.remove(&id);
         self.last_tick = None;
         self.tick_remainder_ns = 0;
         self.clear_input();
@@ -1871,18 +1933,44 @@ mod tests {
                 .is_err()
             );
         }
-        for id in [0x80, 0x81, 0x82] {
+        // The old generic routing fixture supplied two arguments to all
+        // three IDs. Use the real native signatures and both typed choices;
+        // incorrect shapes must not invent a default or a dialog kind.
+        for (id, tail, kind, default_first) in [
+            (0x80, vec![], HostMessageKind::Acknowledge, true),
+            (0x81, vec![Value::Int(0)], HostMessageKind::YesNo, false),
+            (0x81, vec![Value::Int(7)], HostMessageKind::YesNo, true),
+            (0x82, vec![Value::Int(1),Value::Int(0)], HostMessageKind::OkCancel, false),
+            (0x82, vec![Value::Int(-1),Value::Int(1)], HostMessageKind::YesNo, true),
+        ] {
+            let mut args = vec![Value::Str("normalized SJIS string".into())];
+            args.extend(tail);
             let request = HostRequest::Native {
                 opcode: crate::NativeOpcode { group: 0xB0, id },
-                args: vec![Value::Str("normalized SJIS string".into()), Value::Int(0)],
+                args,
             };
             let token = api.begin_host_request(&request).unwrap().unwrap();
             assert_eq!(api.host.pending[&token], usize::from(id != 0x80));
+            let metadata = &api.host.messages[&token];
+            assert_eq!(metadata.kind,kind);
+            assert_eq!(metadata.default_first,default_first);
+            assert!(!metadata.caption.is_empty());
             assert_eq!(
                 api.host.events.pop_front().unwrap().text,
                 "normalized SJIS string"
             );
         }
+        for (id,args) in [
+            (0x80,vec![Value::Str("text".into()),Value::Int(1)]),
+            (0x81,vec![Value::Str("text".into())]),
+            (0x82,vec![Value::Str("text".into()),Value::Int(1)]),
+            (0x82,vec![Value::Str("text".into()),Value::Str("not a number".into()),Value::Int(0)]),
+        ] {
+            assert!(api.begin_host_request(&HostRequest::Native {
+                opcode: crate::NativeOpcode {group:0xB0,id},args,
+            }).is_err());
+        }
+        assert!(api.host.events.is_empty());
     }
     #[test]
     #[cfg(unix)]

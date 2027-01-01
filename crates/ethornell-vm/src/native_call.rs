@@ -8566,7 +8566,7 @@ pub mod opcodes {
     /// |---|---|---|---|---|
     /// | 0 | `front` | i32 bitmap handle | Front bitmap. | any |
     /// | 1 | `back` | i32 | Back bitmap or sentinel. | any |
-    /// | 2 | `style` | i32 | Style. | 0 |
+    /// | 2 | `style` | i32 | Top-left or native Q16 averaged block. | 0..1 |
     /// | 3 | `transparency` | i32 | Transparency. | any |
     /// | 4 | `linked` | i32 | Linkage state. | 0..1 |
     ///
@@ -24465,8 +24465,8 @@ const GRAPH90_CONFIGURE_CURRENT_OBJECT_BLIT_SOURCES_PARAMETERS: &[NativeParamete
     },
     NativeParameterSpec {
         name: "mode",
-        kind: "i32 required zero",
-        description: "Target selector requires zero in this slot.",
+        kind: "i32 0..=1",
+        description: "Native mosaic block style: top-left or Q16 average.",
     },
     NativeParameterSpec {
         name: "alpha_parameter",
@@ -34822,7 +34822,7 @@ const DOCUMENTED_OPCODES: &[NativeOpcodeSpec] = &[
         parameters: GRAPH90_CONFIGURE_CURRENT_OBJECT_BLIT_SOURCES_PARAMETERS,
         returns: "void",
         scheduling: NativeSchedulingEffect::Continue,
-        notes: "sub_47CA90 -> sub_462790: BackMsc; front/back bitmaps, style 0, linkage 0/1.",
+        notes: "sub_47CA90 -> sub_462790: BackMsc; front/back bitmaps, mosaic style 0/1, linkage 0/1.",
     },
     NativeOpcodeSpec {
         opcode: opcodes::GRAPH90_SET_CURRENT_OBJECT_RENDER_CONTROLS,

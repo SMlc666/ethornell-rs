@@ -41,3 +41,19 @@
  * Losing a vector bitmap generation suppresses its effect while preserving
  * the prefix. Native nearest out-of-allocation loads can retain undefined
  * register contents; the portable wave path supplies zero there. */
+
+
+/* BGI 1.656.2 / Compatibility 1.72 gradient mode1 separately verified.
+ * The current configure helper accepts only type0/1. Ordinary draw copies
+ * the already-drawn target into its same-format scratch, then gradient
+ * uses the effective integer radius; default raw mode0x80 is stored alpha.
+ * The native zero-radius worker performs same-format raw copy (both edges).
+ * 624 independent synthetic descriptor cases, 20,064 pixels: exact RGBX
+ * bytes and all pitch gaps preserved, aligned and unaligned odd/even rows.
+ * For a full main RGBX owner the two-copy chain is true identity without
+ * feedback mutation. Strict host omits only this draw instead of flattening
+ * the actual raw GPU prefix through an unrelated CPU image. Keep object and
+ * setter lifecycle; moved/private/foreign formats and all nonzero or
+ * persistent feedback modes remain distinct. This is not the migration of
+ * the destination-history effect family to the GPU.
+ */

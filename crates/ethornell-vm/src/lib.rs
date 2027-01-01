@@ -15,7 +15,7 @@ pub mod render;
 pub mod runtime;
 
 #[cfg(feature = "embedded-core")]
-pub use runtime::{HostConfig, HostEvent, HostFrame, HostFrameLease, HostPlanCommand, HostPlanTexture, HostRenderPlan, HostRuntime, HostTexturePixels, HostTextureSink};
+pub use runtime::{HostBitmapWork, HostBitmapWorkExecutor, HostConfig, HostEvent, HostFrame, HostFrameLease, HostMessageKind, HostMessagePrompt, HostPlanCommand, HostPlanTexture, HostRenderPlan, HostRuntime, HostTexturePixels, HostTextureSink};
 
 /// Recognize the untagged bootstrap or a supported publisher language variant.
 pub fn is_bootstrap_archive(name: &str) -> bool {
@@ -164,6 +164,10 @@ pub enum VmError {
     UnknownDispatch { group: u8, id: u16 },
     #[error("memory access out of bounds addr=0x{addr:08x} size={size}")]
     MemoryOutOfBounds { addr: u32, size: usize },
+    /// A host render contract refusal is not a guest script error: do not
+    /// write BGIError.txt or invoke native message boxes for this condition.
+    #[error("{0}")]
+    HostRenderUnsupported(String),
     #[error("{0}")]
     Runtime(String),
 }
@@ -503,6 +507,9 @@ pub trait SysApi {
     fn host_requests_enabled(&self) -> bool {
         false
     }
+    /// Preserve a typed host-only render contract failure without turning
+    /// it into a guest filesystem/message-box operation.
+    fn record_host_render_unsupported(&mut self,_detail:&str){}
     /// Opt-in numeric diagnostic only; never affects execution or guest state.
     fn input_gate_diagnostics_enabled(&self)->bool {false}
     fn record_input_gate(&mut self,_values:[u32;9]) {}
@@ -3249,6 +3256,14 @@ impl Vm {
                     self.halted = true;
                     stop_reason = VmStopReason::UnknownDispatch;
                     steps += 1;
+                    break;
+                }
+                Err(VmError::HostRenderUnsupported(detail))=>{
+                    api.record_host_render_unsupported(&detail);
+                    self.push_trace(format!("error: {detail}"));
+                    self.halted=true;
+                    stop_reason=VmStopReason::Error;
+                    steps+=1;
                     break;
                 }
                 Err(err) => {

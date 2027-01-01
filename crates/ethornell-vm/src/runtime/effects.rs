@@ -51,7 +51,7 @@ impl RuntimeEffects {
         self.rain.len()
     }
 
-    pub(crate) fn configure_compact_wave_table(&mut self, popped: &[Value]) -> bool {
+    pub(crate) fn configure_compact_wave_table(&mut self, popped: &[Value], current_profile:bool) -> bool {
         self.vector_revision = self.vector_revision.wrapping_add(1);
         let values = popped.iter().map(value_to_i32).collect::<Vec<_>>();
         let [block_count, block_height, amplitude, quarter_period, slot] = values.as_slice() else {
@@ -62,7 +62,7 @@ impl RuntimeEffects {
         }
         self.wave_tables.insert(
             *slot,
-            WaveTable::compact(*quarter_period, *amplitude, *block_height, *block_count),
+            WaveTable::compact(*quarter_period, *amplitude, *block_height, *block_count,current_profile),
         );
         true
     }
@@ -207,7 +207,7 @@ impl RuntimeEffects {
     /// System92:01 reverse-pop order:
     /// [block_count, block_height, trail_levels, lead_levels,
     ///  amplitude, quarter_period, slot].
-    pub(crate) fn configure_wave_table(&mut self, popped: &[Value]) -> bool {
+    pub(crate) fn configure_wave_table(&mut self, popped: &[Value],current_profile:bool) -> bool {
         self.vector_revision = self.vector_revision.wrapping_add(1);
         let values = popped.iter().map(value_to_i32).collect::<Vec<_>>();
         let [
@@ -233,7 +233,7 @@ impl RuntimeEffects {
                 *lead_levels,
                 *trail_levels,
                 *block_height,
-                *block_count,
+                *block_count,current_profile,
             ),
         );
         true
@@ -241,14 +241,16 @@ impl RuntimeEffects {
 
     pub(crate) fn create_vector_map(&mut self, bitmap: i32, width: u32, height: u32) {
         self.vector_revision = self.vector_revision.wrapping_add(1);
-        self.vector_maps
-            .insert(bitmap, VectorMap::blank(width, height));
+        let mut map=VectorMap::blank(width,height);
+        map.revision=self.vector_revision;
+        self.vector_maps.insert(bitmap,map);
     }
 
     pub(crate) fn create_displacement_map(&mut self, bitmap: i32, width: u32, height: u32) {
         self.vector_revision = self.vector_revision.wrapping_add(1);
-        self.displacement_maps
-            .insert(bitmap, DisplacementMap::blank(width, height));
+        let mut map=DisplacementMap::blank(width,height);
+        map.revision=self.vector_revision;
+        self.displacement_maps.insert(bitmap,map);
     }
 
     pub(crate) fn remove_bitmap(&mut self, bitmap: i32) {
@@ -260,7 +262,8 @@ impl RuntimeEffects {
     pub(crate) fn clone_bitmap(&mut self, destination: i32, source: i32) {
         self.vector_revision = self.vector_revision.wrapping_add(1);
         match self.vector_maps.get(&source).cloned() {
-            Some(map) => {
+            Some(mut map) => {
+                map.revision=self.vector_revision;
                 self.vector_maps.insert(destination, map);
             }
             None => {
@@ -268,7 +271,8 @@ impl RuntimeEffects {
             }
         }
         match self.displacement_maps.get(&source).cloned() {
-            Some(map) => {
+            Some(mut map) => {
+                map.revision=self.vector_revision;
                 self.displacement_maps.insert(destination, map);
             }
             None => {
@@ -282,10 +286,14 @@ impl RuntimeEffects {
         let mut cleared = false;
         if let Some(map) = self.vector_maps.get_mut(&bitmap) {
             map.samples.fill(VectorSample::default());
+            map.native_exact=true;
+            map.revision=self.vector_revision;
             cleared = true;
         }
         if let Some(map) = self.displacement_maps.get_mut(&bitmap) {
             map.samples.fill([0, 0]);
+            map.native_exact=true;
+            map.revision=self.vector_revision;
             cleared = true;
         }
         cleared
@@ -307,6 +315,12 @@ impl RuntimeEffects {
             return false;
         }
         map.generate_radial(direction, center_x, center_y, period);
+        // Current source multiplies the signed centre displacement as an
+        // i32 before widening, then truncates the low word. Qualify only
+        // where the existing scalar map generation has the same domain.
+        map.native_exact=[center_x,center_y].iter().all(|v|(-32768..=32767).contains(v))
+            &&map.width<=8192&&map.height<=8192&&(period==0||(period as u32).wrapping_mul(4)!=0);
+        map.revision=self.vector_revision;
         true
     }
 
@@ -319,6 +333,8 @@ impl RuntimeEffects {
             return false;
         }
         map.generate_axis(mode);
+        map.native_exact=true;
+        map.revision=self.vector_revision;
         true
     }
 
@@ -335,12 +351,16 @@ impl RuntimeEffects {
             && let Some(destination) = self.vector_maps.get_mut(&destination)
         {
             destination.blit(&source, x, y);
+            destination.native_exact &= source.native_exact;
+            destination.revision=self.vector_revision;
             copied = true;
         }
         if let Some(source) = self.displacement_maps.get(&source).cloned()
             && let Some(destination) = self.displacement_maps.get_mut(&destination)
         {
             destination.blit(&source, x, y);
+            destination.native_exact &= source.native_exact;
+            destination.revision=self.vector_revision;
             copied = true;
         }
         copied
@@ -367,7 +387,35 @@ impl RuntimeEffects {
             0x17 => map.radial_warp(parameters),
             _ => return false,
         }
+        if effect!=0x10 { map.native_exact=false; }
+        map.revision=self.vector_revision;
         true
+    }
+
+    pub(super) fn native_displacement_exact(&self,bitmap:i32)->bool{
+        self.displacement_maps.get(&bitmap).is_some_and(|map|map.native_exact)
+    }
+
+    /// A format-4 map is raw signed little-endian X/Y words, not
+    /// rendered RGBA. Preserve all four bytes and its own revision.
+    pub(super) fn native_displacement_extent(&self,bitmap:i32)->Option<[u32;2]>{
+        let map=self.displacement_maps.get(&bitmap)?;
+        Some([map.width,map.height])
+    }
+
+    pub(super) fn native_displacement_revision(&self,bitmap:i32)->Option<u64>{
+        self.displacement_maps.get(&bitmap).map(|map|map.revision)
+    }
+
+    pub(super) fn native_displacement_table(&self,bitmap:i32)->Option<DecodedImage>{
+        let map=self.displacement_maps.get(&bitmap)?;
+        if map.width==0||map.height==0||map.width>8192||map.height>8192{return None;}
+        let mut rgba=Vec::with_capacity(map.samples.len().checked_mul(4)?);
+        for sample in &map.samples{
+            rgba.extend_from_slice(&sample[0].to_le_bytes());
+            rgba.extend_from_slice(&sample[1].to_le_bytes());
+        }
+        Some(DecodedImage{width:map.width,height:map.height,rgba})
     }
 
     pub(crate) fn warp_displacement_map(
@@ -420,13 +468,53 @@ impl RuntimeEffects {
     /// The native negative-start wrap uses span - remainder, including span
     /// itself when the remainder is zero.
     pub(crate) fn vm_wave_samples(&self, slot: i32, count: i32, offset: i32, alpha: i32) -> Option<Vec<i16>> {
+        self.vm_wave_samples_profile(slot,count,offset,alpha,false)
+    }
+
+    pub(super) fn vm_wave_samples_profile(&self,slot:i32,count:i32,offset:i32,alpha:i32,current:bool)->Option<Vec<i16>>{
         let table = self.wave_tables.get(&slot)?;
         if count <= 0 { return None; }
-        let mut start = -4i64 * i64::from(offset);
+        // Current source shifts the signed input in a native 32-bit word
+        // before subtraction; widening first changes extreme valid offsets.
+        let mut start=if current{i64::from(offset.wrapping_mul(-4))}else{-4i64*i64::from(offset)};
         if start < 0 { start = table.block_span as i64 - ((-start) % table.block_span as i64); }
         let start = usize::try_from(start).ok()?;
         let end = start.checked_add(count as usize * 4)?;
         Some(table.samples.get(start..end)?.iter().map(|s| (i32::from(s[0]).wrapping_mul(alpha) >> 8) as i16).collect())
+    }
+
+    pub(super) fn native_wave_exact(&self,slot:i32)->bool{
+        self.wave_tables.get(&slot).is_some_and(|table|table.current_exact)
+    }
+
+    pub(super) fn native_vector_exact_extent(&self,bitmap:i32)->Option<[u32;2]>{
+        let map=self.vector_maps.get(&bitmap)?;
+        map.native_exact.then_some([map.width,map.height])
+    }
+
+    pub(super) fn native_vector_revision(&self,bitmap:i32)->Option<u64>{
+        Some(self.vector_maps.get(&bitmap)?.revision)
+    }
+
+    /// Packed editable native input, not an output pixel raster. Two
+    /// texels per map sample carry signed XY and the unsigned wave index.
+    pub(super) fn native_vector_table(&self,bitmap:i32)->Option<(DecodedImage,u16)>{
+        let map=self.vector_maps.get(&bitmap)?;
+        let count=map.samples.len().checked_mul(2)?;
+        if count==0{return None;}
+        let width=count.min(8192);
+        let height=count.div_ceil(width);
+        if height>8192{return None;}
+        let mut rgba=vec![0; width.checked_mul(height)?.checked_mul(4)?];
+        let mut max_phase=0;
+        for (i,sample) in map.samples.iter().enumerate(){
+            let at=i*8;
+            rgba[at..at+2].copy_from_slice(&sample.x.to_le_bytes());
+            rgba[at+2..at+4].copy_from_slice(&sample.y.to_le_bytes());
+            rgba[at+4..at+6].copy_from_slice(&sample.phase.to_le_bytes());
+            max_phase=max_phase.max(sample.phase);
+        }
+        Some((DecodedImage{width:width as u32,height:height as u32,rgba},max_phase))
     }
 
     /// Scalar equivalent of the vector-address arithmetic in 414300 and
@@ -503,12 +591,15 @@ impl RuntimeEffects {
 
 #[derive(Debug, Clone)]
 struct WaveTable {
+    current_exact:bool,
     block_span: usize,
     samples: Vec<[i16; 2]>,
 }
 
 impl WaveTable {
-    fn compact(quarter_period: i32, amplitude: i32, block_height: i32, block_count: i32) -> Self {
+    fn compact(quarter_period: i32, amplitude: i32, block_height: i32, block_count: i32,current_profile:bool) -> Self {
+        let current_exact=current_profile&&(0..=32).contains(&quarter_period)&&(0..=32767).contains(&amplitude)
+            &&block_height>=0&&block_count>=0;
         let cycle_len = quarter_period.max(1) as usize * 4;
         let block_height = block_height.max(1) as usize;
         let block_count = block_count.max(1) as usize;
@@ -518,12 +609,12 @@ impl WaveTable {
                 .saturating_mul(block_count),
         );
         for _ in 0..block_count {
-            append_sine_cycle(&mut samples, cycle_len, amplitude, 0);
+            append_sine_cycle(&mut samples, cycle_len, amplitude, 0,current_exact);
             for _ in 1..block_height {
                 samples.resize(samples.len().saturating_add(cycle_len), [0, 0]);
             }
         }
-        Self { samples, block_span: cycle_len * block_height }
+        Self { samples, block_span: cycle_len * block_height,current_exact }
     }
 
     fn extended(
@@ -532,8 +623,10 @@ impl WaveTable {
         lead_levels: i32,
         trail_levels: i32,
         block_height: i32,
-        block_count: i32,
+        block_count: i32,current_profile:bool,
     ) -> Self {
+        let current_exact=current_profile&&(0..=32).contains(&quarter_period)&&(0..=32767).contains(&amplitude)
+            &&(0..=15).contains(&lead_levels)&&(0..=15).contains(&trail_levels)&&block_height>=0&&block_count>=0;
         let cycle_len = quarter_period.max(1) as usize * 4;
         let lead_levels = lead_levels.max(0) as usize;
         let trail_levels = trail_levels.max(0) as usize;
@@ -551,21 +644,29 @@ impl WaveTable {
                 samples.resize(samples.len().saturating_add(row_len), [0, 0]);
             }
             for shift in (1..=lead_levels).rev() {
-                append_sine_cycle(&mut samples, cycle_len, amplitude, shift);
+                append_sine_cycle(&mut samples, cycle_len, amplitude, shift,current_exact);
             }
-            append_sine_cycle(&mut samples, cycle_len, amplitude, 0);
+            append_sine_cycle(&mut samples, cycle_len, amplitude, 0,current_exact);
             for shift in 1..=trail_levels {
-                append_sine_cycle(&mut samples, cycle_len, amplitude, shift);
+                append_sine_cycle(&mut samples, cycle_len, amplitude, shift,current_exact);
             }
         }
-        Self { samples, block_span: row_len * block_height }
+        Self { samples, block_span: row_len * block_height,current_exact }
     }
 }
 
 /// sub_409AE0 / sub_409C50: the amplitude is converted as unsigned,
 /// cvttsd2si gives 0x80000000 out of range, and the sample keeps its low
 /// 16 bits.
-fn append_sine_cycle(samples: &mut Vec<[i16; 2]>, cycle_len: usize, amplitude: i32, shift: usize) {
+fn append_sine_cycle(samples: &mut Vec<[i16; 2]>, cycle_len: usize, amplitude: i32, shift: usize,current_exact:bool) {
+    if current_exact{
+        for i in 0..cycle_len{
+            let value=super::native_wave_profile::cycle_word(cycle_len/4,i,amplitude as u32,shift)
+                .expect("qualified current wave domain");
+            samples.push([value,value]);
+        }
+        return;
+    }
     let divisor = 2_f64.powi(shift.min(30) as i32);
     for index in 0..cycle_len {
         let phase = index as f64 * std::f64::consts::TAU / cycle_len as f64;
@@ -589,8 +690,10 @@ struct VectorSample {
 
 #[derive(Debug, Clone)]
 struct VectorMap {
+    native_exact:bool,
     width: u32,
     height: u32,
+    revision:u64,
     samples: Vec<VectorSample>,
 }
 
@@ -598,6 +701,8 @@ struct VectorMap {
 struct DisplacementMap {
     width: u32,
     height: u32,
+    revision:u64,
+    native_exact:bool,
     samples: Vec<[i16; 2]>,
 }
 
@@ -606,6 +711,8 @@ impl DisplacementMap {
         Self {
             width,
             height,
+            revision:0,
+            native_exact:true,
             samples: vec![[0, 0]; width as usize * height as usize],
         }
     }
@@ -614,6 +721,22 @@ impl DisplacementMap {
         let [center_x, center_y, width_scale, height_scale, ..] = parameters else {
             return;
         };
+        // Native Graph91:10 rejects either zero span before entering the
+        // kernel. Its unsigned accumulator/divide and low-word store
+        // are intentional; saturating to i16 changes out-of-range maps.
+        self.native_exact=*width_scale!=0&&*height_scale!=0;
+        if self.native_exact && self.width!=0 && self.height!=0 {
+            let axis=|i:u32,center:i32,span:i32,n:u32|{
+                let ratio=i.wrapping_mul(span as u32).wrapping_shl(4)/n;
+                ratio.wrapping_add((center as u32).wrapping_sub(i).wrapping_shl(4)) as i16
+            };
+            let xs:Vec<_>=(0..self.width).map(|x|axis(x,*center_x,*width_scale,self.width)).collect();
+            for y in 0..self.height {
+                let dy=axis(y,*center_y,*height_scale,self.height);
+                for (x,&dx) in xs.iter().enumerate(){self.samples[y as usize*self.width as usize+x]=[dx,dy];}
+            }
+            return;
+        }
         let width = self.width.max(1) as i64;
         let height = self.height.max(1) as i64;
         for y in 0..self.height as i64 {
@@ -938,6 +1061,8 @@ impl VectorMap {
         Self {
             width,
             height,
+            revision:0,
+            native_exact:true,
             samples: vec![VectorSample::default(); width as usize * height as usize],
         }
     }
@@ -1157,7 +1282,7 @@ mod tests {
     #[test]
     fn native_vector_wave_window_and_flat_allocation_wrap() {
         let mut effects=RuntimeEffects::default();
-        effects.configure_compact_wave_table(&[Value::Int(2),Value::Int(1),Value::Int(4),Value::Int(1),Value::Int(0)]);
+        effects.configure_compact_wave_table(&[Value::Int(2),Value::Int(1),Value::Int(4),Value::Int(1),Value::Int(0)],false);
         assert_eq!(effects.vm_wave_samples(0,1,1,256).unwrap(),[0,4,0,-4]);
         assert!(effects.vm_wave_samples(0,2,1,256).is_none());
         effects.create_vector_map(1,2,1);
@@ -1183,7 +1308,7 @@ mod tests {
             Value::Int(1),
             Value::Int(2),
         ];
-        assert!(effects.configure_wave_table(&popped));
+        assert!(effects.configure_wave_table(&popped,false));
         let table = effects.wave_table(2).unwrap();
         assert_eq!(table.samples.len(), 2 * 3 * 4 * (2 + 1 + 1));
         assert!(table.samples.iter().any(|sample| sample[0] != 0));
@@ -1199,7 +1324,7 @@ mod tests {
             Value::Int(1),
             Value::Int(4),
         ];
-        assert!(effects.configure_compact_wave_table(&popped));
+        assert!(effects.configure_compact_wave_table(&popped,false));
         let table = effects.wave_table(4).unwrap();
         assert_eq!(table.samples.len(), 2 * 3 * 4);
         assert!(table.samples[..4].iter().any(|sample| sample[0] != 0));
@@ -1310,6 +1435,28 @@ mod tests {
             effects.displacement_map(4).unwrap().samples,
             effects.displacement_map(3).unwrap().samples
         );
+    }
+
+    #[test]
+    fn native_format_four_zoom_wraps_full_words_and_preserves_qualification() {
+        let mut effects = RuntimeEffects::default();
+        effects.create_displacement_map(7,3,2);
+        let args=[i32::MIN+1,i32::MAX,-4000,3000,7].map(Value::Int);
+        assert!(effects.configure_displacement_map(0x10,&args));
+        assert!(effects.native_displacement_exact(7));
+        assert_eq!(effects.displacement_map(7).unwrap().samples,
+            [[-17536,1536],[4288,1536],[4266,1536],[-17536,1528],[4288,1528],[4266,1528]]);
+        let original=effects.native_displacement_revision(7).unwrap();
+        effects.clone_bitmap(8,7);
+        assert!(effects.native_displacement_exact(8));
+        assert_ne!(effects.native_displacement_revision(8),Some(original));
+        assert!(effects.configure_displacement_map(0x11,&[Value::Int(4),Value::Int(8)]));
+        assert!(!effects.native_displacement_exact(8));
+        assert!(effects.copy_vector_map(7,8,0,0));
+        assert!(!effects.native_displacement_exact(7));
+        assert!(effects.clear_vector_map(7));
+        assert!(effects.native_displacement_exact(7));
+        assert_eq!(effects.native_displacement_table(7).unwrap().rgba,vec![0;24]);
     }
 
     #[test]

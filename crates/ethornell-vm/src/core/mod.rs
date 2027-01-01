@@ -139,8 +139,10 @@ pub fn init_tracing() {
 /// visible instead of being renamed to an invented blend operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeBlendPath {
-    /// Native default selector `128`.  An opaque source may use replacement;
-    /// alpha-bearing sources still require source-over composition.
+    /// Portable logical selector `128`. An opaque source may use replacement;
+    /// alpha-bearing portable layers use source-over. This is not the
+    /// source-qualified plain native copy router (which ignores p and
+    /// copies seven-bit premultiplied ARGB2 into RGBX1).
     DefaultCopy,
     /// Selector `2`, currently supported by both CPU and GPU compositors as
     /// additive color accumulation.
@@ -148,8 +150,9 @@ pub enum NativeBlendPath {
     /// Selector `3`, currently supported by both CPU and GPU compositors as
     /// subtractive color accumulation.
     Subtractive,
-    /// Selector `0xF0`. Target `sub_40B4B0/sub_40BC60` linearly interpolates
-    /// every source/destination channel by one shared 1/256 transparency.
+    /// Portable logical selector `0xF0`: Q8 constant interpolation.
+    /// The source-qualified native plain router instead uses p=0 copy,
+    /// positive p<256 signed Q7 raw-channel interpolation, p=256 no-op.
     ConstantInterpolation,
     /// Target pixel formula has not yet been recovered.  The compatibility
     /// compositor uses source-over while retaining the original selector.

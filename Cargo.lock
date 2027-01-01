@@ -1665,6 +1665,7 @@ dependencies = [
  "js-sys",
  "kira 0.8.7",
  "libc",
+ "libm",
  "na_mpeg2_decoder",
  "ndk-context",
  "objc2 0.6.4",

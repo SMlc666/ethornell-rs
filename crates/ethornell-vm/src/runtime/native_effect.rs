@@ -11,6 +11,7 @@ pub(super) struct NativeEffectState {
     particle_interpolation_mode: i32,
     splines: BTreeMap<i32, NativeSpline>,
     next_spline_handle: i32,
+    pub(super) rain: native_rain::NativeRainState,
 }
 
 #[derive(Debug, Clone)]
@@ -32,6 +33,12 @@ struct NativeParticleScreen {
     emitter_configuration: Vec<i32>,
     world: native_particle::ParticleWorld,
     layers: Vec<i32>,
+}
+
+// Native frame-chain construction uses wrap-add followed by an
+// unsigned 16-bit range check for each frame offset.
+fn particle_priority_fits(base: i32, offsets: &[i32]) -> bool {
+    offsets.iter().all(|offset| (offset.wrapping_add(base) as u32) <= 0xFFFF)
 }
 
 const PARTICLE_SCREEN_HANDLE: &str = "無効なパーティクルスクリーンハンドルが指定されました";
@@ -109,10 +116,7 @@ impl NativeEffectState {
         if (count as u32).wrapping_sub(1) > 0xF || first.len() != count as usize {
             return 7;
         }
-        if second
-            .iter()
-            .any(|offset| (offset.wrapping_add(screen.display[2]) as u32) > 0xFFFF)
-        {
+        if !particle_priority_fits(screen.display[2], second) {
             return 8;
         }
         screen.frame_count = first.len();
@@ -280,6 +284,7 @@ impl RuntimeTraceApi {
         for handle in due {
             self.render_native_particle_screen(&mut state, handle, now, false);
         }
+        if self.native_renderer_bgi_16562 {self.tick_current_native_rain(&mut state.rain);}
         self.native_effect = state;
         self.effects.tick(elapsed_ms);
     }
@@ -360,7 +365,11 @@ impl RuntimeTraceApi {
                     p.native.sort_class = 4;
                     p.native.draw_enabled = 1;
                     self.graph90_refresh_native_sort_key(handle);
-                    self.render_native_particle_screen(&mut state, handle, now, false);
+                    if self.native_renderer_bgi_16562{
+                        self.clear_native_particle_screen(&mut state,handle);
+                    }else{
+                        self.render_native_particle_screen(&mut state, handle, now, false);
+                    }
                     return Ok(Value::Int(handle));
                 }
                 1 => {
@@ -385,16 +394,40 @@ impl RuntimeTraceApi {
                         .particle_screens
                         .get_mut(&a[0])
                         .ok_or_else(handle_error)?;
-                    s.display = [a[1], a[2], a[5], a[3], a[4]];
                     let p = self.graph_object_properties.entry(a[0]).or_default();
+                    // Current CDspObjPrtclScrn::SetPriority first tries
+                    // the base, then validates all existing frame offsets.
+                    // Failure restores the previous priority; C0:05's other
+                    // display setters have already run and remain applied.
+                    let priority = if self.native_renderer_bgi_16562
+                        && !particle_priority_fits(a[5], &s.frame_tables[1])
+                    {
+                        p.native.priority as i32
+                    } else {
+                        a[5]
+                    };
+                    s.display = [a[1], a[2], priority, a[3], a[4]];
                     p.blend_mode = a[3];
                     p.native.blend_mode = a[3];
                     p.set_alpha_parameter(a[4]);
-                    p.native.priority = a[5] as u32;
+                    p.native.priority = priority as u32;
                     self.graph90_set_position_recursive(a[0], a[1], a[2]);
-                    self.display_tree.set_chain_depth(a[0], a[5]);
+                    self.display_tree.set_chain_depth(a[0], priority);
                     self.graph90_refresh_native_sort_key(a[0]);
-                    render = Some((a[0], false));
+                    if self.native_renderer_bgi_16562 {
+                        // Current native CDspObjPrtclScrn's display setter
+                        // only moves/reorders the already committed planes.
+                        // Simulation is independent; only C0:08 or the
+                        // native auto-commit deadline publishes new pixels.
+                        for (index,id) in s.layers.iter().enumerate(){
+                            if let Some(layer)=self.graph_layers.get_mut(id){
+                                layer.z=priority.wrapping_add(s.frame_tables[1].get(index).copied().unwrap_or(0));
+                            }
+                        }
+                        self.graph_redraw_requested.get_or_insert(false);
+                    }else{
+                        render = Some((a[0], false));
+                    }
                 }
                 8 => {
                     let s = state
@@ -579,7 +612,7 @@ impl RuntimeTraceApi {
                         }
                         format = shape.2;
                     }
-                    let animation = native_particle::ParticleBank::new(images, format, speed);
+                    let animation = native_particle::ParticleBank::new(images, format, speed, self.native_renderer_bgi_16562);
                     if let Some(mix) = mix {
                         state.particle_banks.secondary.insert(bank, animation);
                         state.particle_banks.mix.insert(bank, mix);
@@ -738,6 +771,30 @@ impl RuntimeTraceApi {
                 self.native_particle_random(n)
             });
         }
+        let images = screen.world.raster(
+            screen.width as u32,
+            screen.height as u32,
+            &screen.frame_tables[0],
+            &state.particle_banks,
+            self.native_additive_coverage,
+            self.native_renderer_bgi_16562,
+        );
+        self.publish_native_particle_planes(screen,images);
+    }
+
+    /// Current CDspObjPrtclScrn frame-table allocation clears every
+    /// retained bitmap without advancing or drawing the live world.
+    pub(super) fn clear_native_particle_screen(&mut self,state:&mut NativeEffectState,handle:i32){
+        let Some(screen)=state.particle_screens.get_mut(&handle)else{return;};
+        let images=(0..screen.frame_count).map(|_|DecodedImage{
+            width:screen.width as u32,height:screen.height as u32,
+            rgba:vec![0;screen.width as usize*screen.height as usize*4],
+        }).collect();
+        self.publish_native_particle_planes(screen,images);
+    }
+
+    fn publish_native_particle_planes(&mut self,screen:&mut NativeParticleScreen,images:Vec<DecodedImage>){
+        let handle=screen.handle;
         if let Some((x, y)) = self.graph_native_base_position(handle) {
             screen.display[0] = x;
             screen.display[1] = y;
@@ -745,19 +802,13 @@ impl RuntimeTraceApi {
         if let Some(p) = self.graph_object_properties.get(&handle) {
             screen.display[2] = p.native.priority as i32;
         }
-        let images = screen.world.raster(
-            screen.width as u32,
-            screen.height as u32,
-            &screen.frame_tables[0],
-            &state.particle_banks,
-            self.native_additive_coverage,
-        );
         while screen.layers.len() > images.len() {
             let layer = screen.layers.pop().unwrap();
-            self.graph_layers.remove(&layer);
+            let retired=self.graph_layers.remove(&layer).map(|layer|layer.key);
             if let Some(layers) = self.graph_object_layers.get_mut(&handle) {
                 layers.remove(&layer);
             }
+            if let Some(key)=retired{self.evict_graph_image_if_unreferenced(&key);}
         }
         for (index, image) in images.into_iter().enumerate() {
             let layer = if let Some(layer) = screen.layers.get(index) {
@@ -806,6 +857,92 @@ impl RuntimeTraceApi {
         self.graph_redraw_requested.get_or_insert(false);
     }
 
+    /// Current native Rain and Particle screens own ARGB2 retained planes.
+    /// On the ordinary RGBX main target both call the same native raw router
+    /// with integer-clipped 1:1 source geometry. Keep class-specific source
+    /// ownership separate; neither may qualify a transformed/foreign target.
+    pub(super) fn native_retained_argb_rgbx_parameter(
+        &self,item:&RuntimeGraphDrawItem,layer:&RuntimeGraphLayer,
+        expected_key:&str,extent:[i32;2],
+    )->Option<u16>{
+        if !self.native_renderer_bgi_16562
+            || self.bitmap_formats.get(&NATIVE_SCREEN_BITMAP).copied().unwrap_or(1)!=1 {
+            return None;
+        }
+        let owner=item.owner_object?;
+        if self.display_tree.parent(owner).is_some()
+            || self.graph_links.parent(owner).is_some()
+            || self.graph_native_owners.contains_key(&owner)
+        {
+            return None;
+        }
+        if layer.owner_object != Some(owner)
+            || layer.hit_id != owner
+            || item.hit_id != owner
+            || layer.target_surface.is_some()
+            || layer.key != item.key
+            || item.key != expected_key
+            || item.ignore_source_alpha
+            || item.rotation_degrees != 0.0
+            || item.destination_quad.is_some()
+            || [layer.transform_x, layer.transform_y, layer.rotation_degrees] != [0.0; 3]
+            || [layer.scale_x, layer.scale_y, layer.opacity] != [1.0; 3]
+            || ![
+                item.x,
+                item.y,
+                item.src_x,
+                item.src_y,
+                item.width,
+                item.height,
+            ]
+            .iter()
+            .all(|v| v.is_finite() && v.fract() == 0.0)
+            || item.clip.is_some_and(|r| {
+                ![r.x, r.y, r.width, r.height]
+                    .iter()
+                    .all(|v| v.is_finite() && v.fract() == 0.0)
+            })
+            || [item.src_x, item.src_y] != [0.0; 2]
+            || [item.width, item.height, item.src_width, item.src_height]
+                != [
+                    extent[0] as f32,
+                    extent[1] as f32,
+                    extent[0] as f32,
+                    extent[1] as f32,
+                ]
+            || !matches!(
+                item.blend_mode,
+                0 | 1 | 0x20 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 0x21
+                    ..=0x27 | 0x40 | 0x41 | 0x80 | 0xc0 | 0xc1 | 0xf0 | 0xff
+            )
+        {
+            return None;
+        }
+        self.native_rgbx_parameter(item)
+    }
+
+    pub(super) fn current_particle_draw(&self,item:&RuntimeGraphDrawItem)->bool{
+        self.native_renderer_bgi_16562 && item.owner_object.is_some_and(|o|
+            self.display_tree.kind(o)==Some(NativeDisplayKind::ParticleScreen))
+    }
+
+    pub(super) fn native_particle_rgbx_parameter(&self,item:&RuntimeGraphDrawItem)->Option<u16>{
+        if !self.current_particle_draw(item){return None;}
+        let owner=item.owner_object?;
+        let screen=self.native_effect.particle_screens.get(&owner)?;
+        let (index,layer)=screen.layers.iter().enumerate().find_map(|(index,id)|{
+            if !self.graph_object_layers.get(&owner)?.contains(id){return None;}
+            let layer=self.graph_layers.get(id)?;
+            (layer.key==item.key).then_some((index,layer))
+        })?;
+        let expected_key=format!("runtime:particle:{owner}:{index}");
+        let image=self.graph_images.get(&expected_key)?;
+        if index>=screen.frame_count || [image.width,image.height]!=[screen.width as u32,screen.height as u32]{
+            return None;
+        }
+        self.native_retained_argb_rgbx_parameter(item,layer,&expected_key,[screen.width,screen.height])
+    }
+
     pub(super) fn dispatch_native_effect(
         &mut self,
         call: &mut crate::NativeCallFrame,
@@ -829,6 +966,7 @@ impl RuntimeTraceApi {
                     _ => unreachable!(),
                 };
                 let args = pop_args(stack, count);
+                if self.native_renderer_bgi_16562 {return Some(self.dispatch_current_native_rain(id,&args));}
                 if let Err(error) = self.check_rain_call(id, &args) {
                     return Some(Err(error));
                 }
@@ -1088,6 +1226,255 @@ mod tests {
         // Reset clears live particles; requested emitter counts persist and
         // cause the next commit to emit a fresh particle at its initial point.
         assert_eq!(api.graph_images[&key].rgba[(28 * 64 + 28) * 4 + 3], 255);
+    }
+
+    #[test]
+    fn current_particle_frame_reallocation_clears_until_actual_commit(){
+        use crate::runtime::*;
+        use crate::SoundApi;
+        let manager=ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=RuntimeTraceApi::new(manager);api.native_renderer_bgi_16562=true;
+        api.seed_native_crt_rng(1);
+        let call=|api:&mut RuntimeTraceApi,id,args:&[i32]|api.dispatch_particle_native(id,&mut args.iter().copied().map(crate::Value::Int).collect()).unwrap();
+        api.store_runtime_bitmap(30,DecodedImage{width:7,height:5,rgba:[176,96,32,255].repeat(35)},2);
+        let handle=call(&mut api,0,&[64,48]).as_i32();
+        call(&mut api,0x24,&[0,30]);call(&mut api,0x25,&[0,0,0,0,3*256*256,0,0,0,0,0,0]);
+        call(&mut api,0x0b,&[handle,0,0,0,0,0,0,80,32,24]);
+        call(&mut api,0x20,&[handle,0,1,0]);
+        api.engine_time_ms=16;api.tick_native_effect_state(16);call(&mut api,0x08,&[handle]);
+        let key=|i:usize|format!("runtime:particle:{handle}:{i}");
+        assert!(api.graph_images[&key(0)].rgba.chunks_exact(4).any(|p|p[3]!=0),"actual committed nonempty current plane");
+        let before=api.graph_images[&key(0)].rgba.clone();
+        assert_eq!(SoundApi::configure_particle_frame_tables(&mut api,handle,17,&[1;17],&[0;17]),7);
+        assert_eq!(api.graph_images[&key(0)].rgba,before);
+        assert_eq!(SoundApi::configure_particle_frame_tables(&mut api,handle,2,&[1,32767],&[0,1]),0);
+        for index in 0..2{assert!(api.graph_images[&key(index)].rgba.iter().all(|&b|b==0),"native reallocation must clear plane {index} before commit");}
+        call(&mut api,0x08,&[handle]);
+        assert!(api.graph_images[&key(0)].rgba.chunks_exact(4).any(|p|p[3]!=0));
+        assert_eq!(SoundApi::configure_particle_frame_tables(&mut api,handle,1,&[32767],&[0]),0);
+        assert!(api.graph_images[&key(0)].rgba.iter().all(|&b|b==0));
+        assert!(!api.graph_images.contains_key(&key(1)),"released allocated plane cannot retain stale source texture");
+    }
+
+    fn verify_current_particle_priority(requested: i32, sibling_priority: i32, accepted: i32) {
+        use crate::runtime::*;
+        use crate::SoundApi;
+        let manager = ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api = RuntimeTraceApi::new(manager);
+        api.native_renderer_bgi_16562 = true;
+        api.seed_native_crt_rng(1);
+        let call = |api: &mut RuntimeTraceApi, id, args: &[i32]| {
+            api.dispatch_particle_native(id, &mut args.iter().copied().map(crate::Value::Int).collect()).unwrap()
+        };
+        api.store_runtime_bitmap(30, DecodedImage { width: 7, height: 5, rgba: [176, 96, 32, 255].repeat(35) }, 2);
+        api.store_runtime_bitmap(31, DecodedImage { width: 7, height: 5, rgba: [32, 96, 176, 255].repeat(35) }, 2);
+        call(&mut api, 0x24, &[0, 30]);
+        call(&mut api, 0x24, &[1, 31]);
+        for bank in [0, 1] {
+            call(&mut api, 0x25, &[bank, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        }
+        let a = call(&mut api, 0, &[64, 48]).as_i32();
+        let b = call(&mut api, 0, &[64, 48]).as_i32();
+        call(&mut api, 0x05, &[a, 0, 0, 0x80, 0, 100]);
+        call(&mut api, 0x05, &[b, 0, 0, 0x80, 0, sibling_priority]);
+        assert_eq!(SoundApi::configure_particle_frame_tables(&mut api, a, 2, &[1, 32767], &[-50, 75]), 0);
+        for (handle, bank) in [(a, 0), (b, 1)] {
+            // Both actual live planes contain the generated Snow. A's z=2
+            // selects its second independently-prioritized plane; B has one.
+            call(&mut api, 0x0b, &[handle, 0, 0, -131072, 0, 0, 0, 80, 32, 24]);
+            call(&mut api, 0x20, &[handle, bank, 1, 0]);
+        }
+        api.engine_time_ms = 16;
+        api.tick_native_effect_state(16);
+        for handle in [a, b] { call(&mut api, 0x08, &[handle]); }
+        let akey = format!("runtime:particle:{a}:1");
+        let bkey = format!("runtime:particle:{b}:0");
+        assert!(api.graph_images[&akey].rgba.chunks_exact(4).any(|p| p[3] != 0));
+        assert!(api.graph_images[&bkey].rgba.chunks_exact(4).any(|p| p[3] != 0));
+        let source = api.graph_images[&akey].rgba.clone();
+        let rev = api.graph_image_revision(&akey);
+        let scene = |api: &RuntimeTraceApi| api.graph_draw_items().into_iter()
+            .filter(|item| item.owner_object == Some(a) || item.owner_object == Some(b))
+            .map(|item| (item.key, item.z, item.x, item.y, item.blend_mode))
+            .collect::<Vec<_>>();
+        assert_eq!(scene(&api).len(), 3, "actual interleaved committed display chain");
+        call(&mut api, 0x05, &[a, 5, 3, 1, 32, requested]);
+        let expected = {
+            let mut x = vec![
+                (format!("runtime:particle:{a}:0"), accepted-50, 5.0, 3.0, 1),
+                (akey.clone(), accepted+75, 5.0, 3.0, 1),
+                (bkey.clone(), sibling_priority, 0.0, 0.0, 0x80),
+            ];
+            x.sort_by_key(|p|p.1);
+            x
+        };
+        assert_eq!(scene(&api), expected, "native range validation must preserve only the previous base, not the other display setters");
+        let p = &api.graph_object_properties[&a];
+        assert_eq!(p.native.priority, accepted as u32);
+        assert_eq!(p.native.alpha_parameter, 32);
+        assert_eq!(api.native_effect.particle_screens[&a].display, [5, 3, accepted, 1, 32]);
+        assert_eq!(api.graph_image_revision(&akey), rev);
+        assert_eq!(api.graph_images[&akey].rgba, source);
+        call(&mut api, 0x08, &[a]);
+        assert_eq!(scene(&api), expected, "recommit must retain accepted base and offset chain");
+    }
+
+    #[test]
+    fn current_particle_priority_rejects_low_relative_underflow() {
+        verify_current_particle_priority(40, 120, 100);
+    }
+
+    #[test]
+    fn current_particle_priority_rejects_high_relative_overflow() {
+        verify_current_particle_priority(65500, 65530, 100);
+    }
+
+    #[test]
+    fn current_particle_priority_accepts_exact_relative_boundaries() {
+        verify_current_particle_priority(50, 120, 50);
+        verify_current_particle_priority(65460, 65530, 65460);
+    }
+
+    #[test]
+    fn current_particle_final_requires_exact_owner_source_and_main_target() {
+        use crate::runtime::*;
+        let manager=ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=RuntimeTraceApi::new(manager);
+        api.native_renderer_bgi_16562=true;
+        let handle=api.dispatch_particle_native(0,&mut vec![crate::Value::Int(7),crate::Value::Int(5)]).unwrap().as_i32();
+        let fresh=|api:&RuntimeTraceApi|api.graph_draw_items().into_iter().find(|i|i.owner_object==Some(handle)).unwrap();
+        let item=fresh(&api);
+        let id=api.native_effect.particle_screens[&handle].layers[0];
+        assert_eq!(api.native_particle_rgbx_parameter(&item),Some(0));
+        api.native_renderer_bgi_16562=false;
+        assert_eq!(api.native_particle_rgbx_parameter(&item),None,"unqualified executable version");
+        api.native_renderer_bgi_16562=true;
+        api.bitmap_formats.insert(NATIVE_SCREEN_BITMAP,2);
+        assert_eq!(api.native_particle_rgbx_parameter(&item),None,"unqualified non-RGBX target");
+        api.bitmap_formats.insert(NATIVE_SCREEN_BITMAP,1);
+        let mut altered=item.clone();altered.key="runtime:unowned".into();
+        assert_eq!(api.native_particle_rgbx_parameter(&altered),None,"unowned source");
+        let mut altered=item.clone();altered.hit_id=handle.wrapping_add(1);
+        assert_eq!(api.native_particle_rgbx_parameter(&altered),None,"foreign draw identity");
+        let mut altered=item.clone();altered.x=0.5;
+        assert_eq!(api.native_particle_rgbx_parameter(&altered),None,"fractional geometry");
+        api.graph_layers.get_mut(&id).unwrap().transform_x=1.0;
+        assert_eq!(api.native_particle_rgbx_parameter(&item),None,"unqualified owner transform");
+        api.graph_layers.get_mut(&id).unwrap().transform_x=0.0;
+        api.graph_layers.get_mut(&id).unwrap().target_surface=Some(7);
+        assert_eq!(api.native_particle_rgbx_parameter(&item),None,"unqualified private target");
+        api.graph_layers.get_mut(&id).unwrap().target_surface=None;
+        api.graph_object_layers.get_mut(&handle).unwrap().remove(&id);
+        assert_eq!(api.native_particle_rgbx_parameter(&item),None,"stale retained descriptor membership");
+        api.graph_object_layers.get_mut(&handle).unwrap().insert(id);
+        assert_eq!(api.native_particle_rgbx_parameter(&fresh(&api)),Some(0),"restored exact source ownership");
+        api.dispatch_particle_native(1,&mut vec![crate::Value::Int(handle)]).unwrap();
+        assert_eq!(api.native_particle_rgbx_parameter(&item),None,"released owner cannot revive stale draw");
+    }
+
+    #[test]
+    fn current_particle_graph91_capture_keeps_native_opaque_alpha254() {
+        use crate::runtime::*;
+        use crate::{GraphApi,NativeCallFrame,NativeOpcode,Value};
+        let manager=ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=RuntimeTraceApi::new(manager);api.native_renderer_bgi_16562=true;api.native_host_plan_enabled=true;
+        api.screen_width=16;api.screen_height=12;api.seed_native_crt_rng(1);
+        let particle=|api:&mut RuntimeTraceApi,id,args:&[i32]|api.dispatch_particle_native(id,&mut args.iter().copied().map(Value::Int).collect()).unwrap();
+        let graph=|api:&mut RuntimeTraceApi,group,id,args:&[i32]|GraphApi::call_graph(api,
+            &mut NativeCallFrame::new(NativeOpcode{group,id},args.iter().copied().map(Value::Int).collect())).unwrap();
+        api.store_runtime_bitmap(30,DecodedImage{width:7,height:5,rgba:[176,96,32,254].repeat(35)},2);
+        api.store_runtime_bitmap(31,DecodedImage{width:7,height:5,rgba:[32,128,240,255].repeat(35)},2);
+        let mut handles=Vec::new();
+        for bank in [0,1]{
+            particle(&mut api,0x24,&[bank,30+bank]);particle(&mut api,0x25,&[bank,0,0,0,0,0,0,0,0,0,0]);
+            let handle=particle(&mut api,0,&[16,12]).as_i32();
+            particle(&mut api,0x0b,&[handle,0,0,0,0,0,0,80,8,6]);
+            particle(&mut api,0x20,&[handle,bank,1,0]);handles.push(handle);
+        }
+        let [a,b]=[handles[0],handles[1]];
+        api.engine_time_ms=16;api.tick_native_effect_state(16);
+        for handle in [a,b]{particle(&mut api,0x08,&[handle]);}
+        particle(&mut api,0x05,&[b,1,1,0,0,50]);
+        particle(&mut api,0x05,&[a,-1,2,0,27,100]);
+        let source_a=api.graph_images[&format!("runtime:particle:{a}:0")].clone();
+        let source_b=api.graph_images[&format!("runtime:particle:{b}:0")].clone();
+        assert_eq!(source_a.rgba.chunks_exact(4).filter(|p|p[3]==254).count(),35);
+        assert_eq!(source_b.rgba.chunks_exact(4).filter(|p|p[3]==255).count(),35);
+        for (origin,size,priority) in [([0,0],[16,12],32767),([2,-2],[12,9],32767),([-3,1],[13,11],50)]{
+            let mut expect=vec![0u8;size[0]as usize*size[1]as usize*4];
+            for y in 0..size[1]{for x in 0..size[0]{
+                let i=(y*size[0]+x)as usize*4;expect[i+3]=255;
+                // Native current raw0 ignores the supplied parameter, and
+                // both alpha254 and alpha255 use saturated full coverage.
+                // Independent complete-pixel reference, no compositor helper.
+                for (image,position,z) in [(&source_b,[1,1],50),(&source_a,[-1,2],100)]{
+                    if z>priority{continue;}
+                    let sx=x+origin[0]-position[0];let sy=y+origin[1]-position[1];
+                    if (0..16).contains(&sx)&&(0..12).contains(&sy){
+                        let j=(sy*16+sx)as usize*4;
+                        if image.rgba[j+3]>=254{expect[i..i+3].copy_from_slice(&image.rgba[j..j+3]);}
+                    }
+                }
+            }}
+            graph(&mut api,0x90,0x11,&[40,size[0],size[1],1]);
+            assert_eq!(graph(&mut api,0x91,0x05,&[40,origin[0],origin[1],priority]),Value::Int(0));
+            let actual=api.graph_bitmap_pixels(40).unwrap();
+            assert_eq!(actual.rgba.iter().zip(&expect).filter(|(a,b)|a!=b).count(),0,
+                "native particle full RGBX capture with source alpha254, origin={origin:?}, max_priority={priority}");
+        }
+        graph(&mut api,0x90,0x11,&[41,3,4,2]);graph(&mut api,0x90,0x13,&[41,0x7f204080]);
+        let before=api.graph_bitmap_pixels(41).unwrap().rgba.clone();
+        assert_eq!(graph(&mut api,0x91,0x05,&[41,0,0,32767]),Value::Int(1),"non-RGBX Graph91 target must not route");
+        assert_eq!(api.graph_bitmap_pixels(41).unwrap().rgba,before);
+        // Exact authored source bytes (not a claim of general particle
+        // simulation equivalence). Independently qualified current named
+        // AMD internal source2/target2 alpha pairs have one less RGB unit
+        // at alpha254; the scalar tail and opaque255 source remain exact.
+        // Graph91 captures use the resulting retained bytes, not a new
+        // assumption that the internal plane equals the raw source.
+        for (source,pair,tail) in [(&source_a,[175,95,31,254],[176,96,32,254]),
+                                    (&source_b,[32,128,240,255],[32,128,240,255])]{
+            let mut expect=vec![0u8;16*12*4];
+            for y in 4..9{for x in 5..12{
+                let i=(y*16+x)*4;let color=if x==11{tail}else{pair};
+                expect[i..i+4].copy_from_slice(&color);
+            }}
+            assert_eq!(source.rgba,expect);
+        }
+        let selectors=[0,1,0x20,2,3,4,5,6,7,8,9,0x21,0x22,0x23,0x24,0x25,0x26,0x27,0x40,0x41,0x80,0xc0,0xc1,0xf0,0xff];
+        // Each hash covers all twelve full normalized RGBX frames:
+        // four valid visible parameters and three independently clipped
+        // origins/priority bounds. Native private targets and the original
+        // priority-bounded traversal are not inferred from these controls.
+        let expected=[
+            0x2297342924f5a445,0xd9ff14b9b83edb67,0xd9ff14b9b83edb67,0x082c66045bba7579,
+            0x473aacbfbb9f0b6b,0x10e49d24074473af,0xc2903c169e0ba679,0xbf0e375daf82dc63,
+            0x8962e868d1c9b44e,0xe31a59f25e097768,0x6bae3ff66117c5f3,0x0000c7da60450ca9a,
+            0x07d8f838e9db5301,0x4fc4c98aeda4add5,0x423fc45049be0182,0xb5d1caba62ddbc71,
+            0x1641d746a2fb7d69,0x28f94ce8e6f5cf2a,0xdf14e8273614a295,0xbe38803476771d85,
+            0x8b10737084a91005,0xc2903c169e0ba679,0xee6c7abc4f146505,0xaed4693c52e1baa3,
+            0x7206308957653495
+        ];
+        for (mode,reference) in selectors.into_iter().zip(expected){
+            let mut h=0xcbf29ce484222325u64;
+            for param in if mode==0xff{[0,1,2,3]}else{[0,27,128,255]}{
+                particle(&mut api,0x05,&[a,-1,2,mode,param,100]);
+                for (origin,size,priority) in [([0,0],[16,12],32767),([2,-2],[12,9],32767),([-3,1],[13,11],50)]{
+                    graph(&mut api,0x90,0x11,&[40,size[0],size[1],1]);
+                    assert_eq!(graph(&mut api,0x91,0x05,&[40,origin[0],origin[1],priority]),Value::Int(0));
+                    let output=api.graph_bitmap_pixels(40).unwrap();
+                    h=output.rgba.iter().fold(h,|h,&b|(h^u64::from(b)).wrapping_mul(0x100000001b3));
+                    if std::env::var_os("URG_TEST_GENERATED_PARTICLE_CAPTURE").is_some(){
+                        let rgba=output.rgba.iter().map(|b|format!("{b:02x}")).collect::<String>();
+                        eprintln!("PARTICLE_CAPTURE {}",serde_json::json!({"mode":mode,"param":param,"origin":origin,
+                            "size":size,"priority":priority,"rgba":rgba}));
+                    }
+                }
+            }
+            assert_eq!(h,reference,"complete ordinary retained particle RGBX capture selector {mode:x}");
+        }
+        assert_eq!(api.graph_images[&format!("runtime:particle:{a}:0")].rgba,source_a.rgba);
+        assert_eq!(api.graph_images[&format!("runtime:particle:{b}:0")].rgba,source_b.rgba);
     }
 
     #[test]

@@ -163,8 +163,10 @@ impl TextCacheKey {
     }
 }
 
-/// Real native pixel path, independent of the GPU driver. Unknown selectors
-/// remain visible: a strict external host must not relabel them as source-over.
+/// Logical pixel operation, independent of the GPU driver. LegacyRgbx
+/// variants carry an original-source-qualified exact integer native path;
+/// generic variants are portable logical controls, not proof of every
+/// original format/geometry. Unknown selectors remain explicitly unrecovered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostPlanBlend {
     Replace,
@@ -172,6 +174,27 @@ pub enum HostPlanBlend {
     Additive,
     Subtractive,
     ConstantInterpolation,
+    /// Exact native format-1 or format-2 plain bitmap blit into the RGBX display. This
+    /// requires integer, destination-dependent 7-bit RGB arithmetic.
+    LegacyRgbAlpha7,
+    /// Exact native destination-dependent integer arithmetic, qualified by the plain Sprite producer.
+    LegacyRgbxArithmetic,
+    /// Exact plain RGBX copy (0x80) or native Q7 interpolation (0xF0).
+    LegacyRgbxCopyInterpolation,
+    /// Exact source-qualified plain fade-to-black (0xC0) or white (0xC1).
+    LegacyRgbxFade,
+    /// Exact plain mask/rect clear (0x40/0x41) and qualified channel operation (0xFF).
+    LegacyRgbxMaskChannel,
+    /// Exact direct native mode-1 two-ARGB-source interpolation into RGBX.
+    /// Premultiplication/truncation precede the destination blend; a rounded
+    /// intermediate RGBA texture is not equivalent.
+    LegacyRgbxTransition,
+    /// Native format-3 masked interpolation of original RGBX source pixels.
+    LegacyRgbxMasked,
+    /// Exact native Sprite mode3 direct mask composition.
+    LegacyRgbxSpriteMask,
+    /// Exact direct binary format-3 gate of an ARGB source into native RGBX.
+    LegacyRgbxBinaryArgbGate,
     Unrecovered(i32),
 }
 
@@ -187,10 +210,199 @@ pub(crate) fn native_plan_blend(selector: i32, opacity: f32, opaque: bool) -> Ho
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NativeRgbxTransition {
+    pub secondary_texture: TextureId,
+    pub secondary_src: [f32; 4],
+    pub mix: u16,
+    pub parameter: u16,
+    pub kind:NativeRgbxTransitionKind,
+    pub color_filters:Option<NativeColorFilters>,
+}
+/// The cache arithmetic is distinct from the final raw bitmap callback.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum NativeRgbxTransitionKind{
+    DirectArgb,
+    RgbCache,
+    ArgbCache{reciprocal_texture:TextureId},
+}
+
+#[derive(Debug,Clone,Copy,PartialEq)]
+pub struct NativeRgbxMask {
+    pub mask_texture:TextureId,
+    pub mask_src:[f32;4],
+    pub kind:NativeRgbxMaskKind,
+}
+
+/// Qualified ordinary current-version raw format2→RGBX router. Distinct
+/// from transformed BackML and the direct binary mask's local coefficient table.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum NativeRgbxRawProfile{ Bgi16562ArgbToRgbx }
+
+#[derive(Debug,Clone,Copy,PartialEq)]
+pub enum NativeRgbxMaskKind{
+    Backf{coefficient_texture:TextureId},
+    Sprite{source_format:u8,threshold:u16,shift:u8,direct:bool,color_filters:Option<NativeColorFilters>},
+    /// Binary source selection (not a graded Sprite mask). For non-direct
+    /// selectors the virtual ARGB temporary precedes the native raw router.
+    BinaryArgbGate{direct:bool},
+    /// Current unlinked screen-space auxiliary source over a fully copied
+    /// format2 temporary. Native clipped smaller mask leaves tail intact.
+    PlainAux{source_format:u8,mask_format:u8,color_filters:Option<NativeColorFilters>},
+}
+
+/// Native mode4 same-format source sampling, before the plain RGBX
+/// destination operation. Two immutable inputs are source data (signed
+/// XY/phase map and signed wave table), not CPU-composited frame pixels.
+#[derive(Debug,Clone,Copy,PartialEq)]
+pub struct NativeRgbxVectorSample{
+    pub map_texture:TextureId,
+    pub wave_texture:TextureId,
+    pub wave_count:u32,
+    pub clip_xy:bool,
+    pub background:Option<NativeRgbxBackgroundVector>,
+}
+/// Direct native BackRPL target write; the full source, shifted source
+/// descriptor and selected map clip are independent.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct NativeRgbxBackgroundVector{
+    pub source_translation:[i32;2],
+    pub map_extent:[u32;2],
+    pub bilinear:bool,
+}
+/// Same-format horizontal native gradation of the actual clipped source
+/// descriptor, directly into the RGBX target.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct NativeRgbxHorizontalFilter{
+    pub level:u16,
+    pub clamp_edges:bool,
+}
+/// Direct native mosaic block and destination-retention weight. Source
+/// extent, target clipping and layer ordering remain ordinary draw geometry.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct NativeRgbxMosaic{
+    pub level:u16,
+    pub average:bool,
+    pub transparency:u16,
+}
+/// Direct native displacement map sampling on a clipped RGBX
+/// descriptor. Auxiliary map texels carry signed X/Y words unchanged.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct NativeRgbxDisplacement{
+    pub map_texture:TextureId,
+    pub second_texture:Option<TextureId>,
+    pub level:u16,
+    pub bilinear:bool,
+}
+/// Source-qualified direct projector or same-format native temporary.
+/// Coefficients and reference are immutable inputs; the cropped sampled
+/// attachment belongs to the host's current GPU batch, not a CPU upload.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct NativeRgbxPerspective{
+    pub rows_texture:TextureId,
+    pub reciprocal_texture:TextureId,
+    pub extent:[u32;2],
+    pub source_format:u8,
+    /// 42BC94 original direct callback vs 42BE80 temporary bitmap.
+    pub direct:bool,
+    /// First raw span row and number of raw rows, before clipping.
+    pub span_rows:[u32;2],
+    pub row_deform:Option<NativeRgbxRowDeform>,
+    pub source_mix:Option<NativeRgbxSourceMix>,
+    pub color_filters:Option<NativeColorFilters>,
+}
+/// Ordered post-raster integer filter records (one immutable RGBA8 plane).
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct NativeColorFilters {
+    pub coefficient_texture:TextureId,
+    pub count:u8,
+}
+/// Native intermediate sampling before the existing exact RGBX router.
+/// Source-qualified fixed16 inverse map at the actual clipped raster.
+/// Original nearest and signed two-stage Q4 bilinear are explicit, never
+/// generic UV filtering. The destination and integer increments are one
+/// validated owner/target receipt.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct NativeRgbxRowDeform {
+    pub coefficient_texture:TextureId,
+    pub virtual_extent:[u32;2],
+}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct NativeRgbxSourceMix {
+    pub secondary_texture:TextureId,
+    pub mix:u16,
+    /// None is the native straight RGB1 Q8 cache. ARGB2 uses the
+    /// named 1.656.2 AMD raw-Q12 reciprocal table, with Q7 cache math.
+    pub reciprocal_texture:Option<TextureId>,
+}
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum NativeFixed16Kind {
+    Sprite,
+    /// Exact untransformed property11 intermediate, including ARGB2
+    /// source alpha; never the scaled direct LUT.
+    SpritePlainColorFilter,
+    BackgroundCopy, BackgroundLayer, BackgroundDirectLayer,
+    BackgroundDirectArgbScaled, BackgroundDirectArgbFull,
+    /// Audited 1.656.2 temporary-to-RGBX bitmap router (not the display selector domain).
+    BackgroundLayerBgi16562,
+}
+#[derive(Debug,Clone,Copy,PartialEq)]
+pub struct NativeRgbxFixed16Sample {
+    pub destination:[i32;4],
+    pub start_q16:[i32;2],
+    pub step_x_q16:[i32;2],
+    pub step_y_q16:[i32;2],
+    pub bilinear_q4:bool,
+    /// Source1 promotes every in-bounds texel to alpha255, then the
+    /// intermediate is a format2 bitmap. Only actual source2 raw0/1/20
+    /// may use the separate direct affine alpha LUT.
+    pub source_format:u8,
+    pub direct_alpha:bool,
+    /// Background writes same-format sampled RGB directly, including zero
+    /// outside the native source. Unlike Sprite this is not ARGB coverage.
+    pub kind:NativeFixed16Kind,
+    pub row_deform:Option<NativeRgbxRowDeform>,
+    pub source_mix:Option<NativeRgbxSourceMix>,
+    pub color_filters:Option<NativeColorFilters>,
+}
 #[derive(Debug, Clone, PartialEq)]
 pub enum RenderCommand {
     Clear {
         color: [f32; 4],
+    },
+    /// Version-qualified BGI 1.656.2 RGBX main-target operation. Read
+    /// the completed prefix at this order point through an immutable GPU
+    /// snapshot, then write the same target; no source texture is exported.
+    NativeRgbxPrefixGradient {
+        radius: u16,
+        clamp_edges: bool,
+        z: i32,
+    },
+    /// Current same-format main prefix affine with proven worker-band
+    /// invariant coefficients. Same snapshot and shared fixed16 sampler.
+    NativeRgbxPrefixAffine {
+        axis: NativeRgbxFixed16Sample,
+        z: i32,
+    },
+    /// Current main prefix displacement consumes exact selected
+    /// immutable format4 map(s), separate from the GPU scratch.
+    NativeRgbxPrefixDisplacement {
+        displacement: NativeRgbxDisplacement,
+        z: i32,
+    },
+    /// Exact current owned format6 map plus private wave buffer, consuming
+    /// the actual target snapshot rather than uploading a CPU screen.
+    NativeRgbxPrefixRipple {
+        vector: NativeRgbxVectorSample,
+        z: i32,
+    },
+    /// The exact private previous native framebuffer region, retained on
+    /// the shared GPU owner. Each genuine draw updates this epoch once.
+    NativeRgbxPrefixFeedback {
+        owner:i32,
+        epoch:u64,
+        alpha:u16,
+        z:i32,
     },
     DrawTexture {
         texture: TextureId,
@@ -211,6 +423,20 @@ pub enum RenderCommand {
         /// Native CDspObj blend selector. Common recovered modes are routed
         /// to dedicated pipelines; unknown values retain ordinary alpha.
         blend_mode: i32,
+        /// The native graph producer proved the exact format-1/2 to RGBX plain
+        /// sprite operation, with the authoritative mode-specific integer parameter;
+        /// never inferred from the selector number or rounded host opacity.
+        native_rgbx_parameter: Option<u16>,
+        native_rgbx_raw_profile: Option<NativeRgbxRawProfile>,
+        /// Two actual immutable source textures for the native direct branch.
+        native_rgbx_transition: Option<NativeRgbxTransition>,
+        native_rgbx_mask: Option<NativeRgbxMask>,
+        native_rgbx_fixed16_sample: Option<NativeRgbxFixed16Sample>,
+        native_rgbx_vector_sample: Option<NativeRgbxVectorSample>,
+        native_rgbx_horizontal_filter: Option<NativeRgbxHorizontalFilter>,
+        native_rgbx_mosaic: Option<NativeRgbxMosaic>,
+        native_rgbx_displacement: Option<NativeRgbxDisplacement>,
+        native_rgbx_perspective: Option<NativeRgbxPerspective>,
         rotation_degrees: f32,
         /// Optional affine destination footprint in virtual/game coordinates,
         /// ordered TL, BL, BR, TR. Native mode 5 supplies this directly from

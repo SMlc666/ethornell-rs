@@ -77,8 +77,8 @@ mod host_installer;
 mod wave_master_installer;
 pub mod host_runtime;
 mod host_render_plan;
-pub use host_render_plan::{HostPlanCommand, HostPlanTexture, HostRenderPlan, HostTexturePixels, HostTextureSink};
-pub use host_runtime::{HostConfig, HostEvent, HostFrame, HostFrameLease, HostRuntime};
+pub use host_render_plan::{HostBitmapWork, HostBitmapWorkExecutor, HostPlanCommand, HostPlanTexture, HostRenderPlan, HostTexturePixels, HostTextureSink};
+pub use host_runtime::{HostConfig, HostEvent, HostFrame, HostFrameLease, HostMessageKind, HostMessagePrompt, HostRuntime};
 mod input_state;
 pub mod launcher_settings;
 #[cfg(all(target_os = "macos", feature = "desktop"))]
@@ -90,7 +90,9 @@ mod native_backml;
 mod native_bitmap_transforms;
 mod native_display;
 mod native_effect;
+mod native_rain;
 mod native_effector;
+mod native_wave_profile;
 mod native_graph;
 mod native_graph_ext;
 mod native_graph_resource;
@@ -315,6 +317,8 @@ struct NativeRuntimeProfile {
     known_getchar_layout: Option<GetcharLayout>,
     archive_enumeration_success_status: Option<i32>,
     extended_icon_item_draw_disable: Option<bool>,
+    native_renderer_bgi_16562: bool,
+    native_backml_signed_scale_1622: bool,
     abi: NativeAbi,
     se_channels: usize,
     modern_gradient_blur: bool,
@@ -331,6 +335,8 @@ impl Default for NativeRuntimeProfile {
             known_getchar_layout: None,
             archive_enumeration_success_status: None,
             extended_icon_item_draw_disable: None,
+            native_renderer_bgi_16562: false,
+            native_backml_signed_scale_1622: false,
             abi: crate::NativeAbiProfile::Tayutama.into(),
             se_channels: 64,
             modern_gradient_blur: false,
@@ -372,6 +378,8 @@ impl NativeRuntimeProfile {
         api.configure_native_sound_channels(self.se_channels);
         api.modern_gradient_blur = self.modern_gradient_blur;
         api.extended_icon_item_draw_disable = self.extended_icon_item_draw_disable;
+        api.native_renderer_bgi_16562 = self.native_renderer_bgi_16562;
+        api.native_backml_signed_scale_1622 = self.native_backml_signed_scale_1622;
         use crate::NativeAbiProfile::{Modern, ModernFused};
         let modes = self.display_modes.or_else(|| {
             matches!(self.abi.system, Modern | ModernFused).then_some(MODERN_DISPLAY_MODES)
@@ -511,6 +519,8 @@ fn resolve_native_profile(
         selected.extended_icon_item_draw_disable =
             resolution.profile.extended_icon_item_draw_disable.or(selected.extended_icon_item_draw_disable);
         selected.known_getchar_layout = resolution.profile.known_getchar_layout.or(selected.known_getchar_layout);
+        selected.native_renderer_bgi_16562 = resolution.profile.native_renderer_bgi_16562;
+        selected.native_backml_signed_scale_1622 = resolution.profile.native_backml_signed_scale_1622;
         selected.display_modes = resolution.profile.display_modes;
         selected.raster_wait = resolution.profile.raster_wait;
         if let Some(legacy) = legacy {
@@ -1374,12 +1384,15 @@ struct RuntimeTraceApi {
     native_landscapes: BTreeMap<i32, native_landscape::LandscapeRaster>,
     native_landscape_next_layer: i32,
     native_effector_rasters: BTreeMap<i32, native_effector::EffectorRaster>,
+    native_feedback_serial:u64,
     native_maps: BTreeMap<i32, native_map_filter::NativeMap>,
     native_filters: BTreeMap<i32, native_map_filter::NativeFilter>,
     native_filter_cache: Option<native_map_filter::FilterCacheSignature>,
     native_filter_base: Option<native_map_filter::FilterBaseFrame>,
     backf_primary_cache: BTreeMap<i32, native_graph::BackfPrimaryCache>,
     defer_backf_refresh: bool,
+    /// The fresh host renderer receives source-qualified native draw operands.
+    native_host_plan_enabled: bool,
     deferred_backf_objects: Vec<i32>,
     defer_mode5_resync: bool,
     deferred_mode5_objects: Vec<i32>,
@@ -1392,6 +1405,7 @@ struct RuntimeTraceApi {
     native_projection_mips: BTreeMap<i32, native_projected_source::ProjectionMipCache>,
     native_mode6_rasters: BTreeMap<i32, native_sprite_perspective::Mode6Raster>,
     native_vm_effect_bindings: BTreeMap<i32, [(i32, u64); 2]>,
+    native_sprite_vectors:BTreeMap<i32,native_graph::NativeSpriteVectorState>,
     icon_input_chains: BTreeMap<i32, native_input_chain::InputChain>,
     native_sprite_masks: BTreeMap<i32, native_sprite_mask::SpriteMask>,
     native_vm_effect_revision: u64,
@@ -1722,6 +1736,8 @@ struct RuntimeTraceApi {
     /// Verified DCIPIconEx item+0xC0 bit 0x40 disables child-Sprite drawing.
     /// None uses the default (draw enabled); compact DCIPIcon never consults it.
     extended_icon_item_draw_disable: Option<bool>,
+    native_renderer_bgi_16562: bool,
+    native_backml_signed_scale_1622: bool,
     native_additive_coverage: bool,
     pending_transition_destination: Option<i32>,
     portable_window_identity: u64,
@@ -1897,12 +1913,14 @@ impl RuntimeTraceApi {
             native_landscapes: BTreeMap::new(),
             native_landscape_next_layer: -0x31000000,
             native_effector_rasters: BTreeMap::new(),
+            native_feedback_serial:0,
             native_maps: BTreeMap::new(),
             native_filters: BTreeMap::new(),
             native_filter_cache: None,
             native_filter_base: None,
             backf_primary_cache: BTreeMap::new(),
             defer_backf_refresh: false,
+            native_host_plan_enabled: false,
             deferred_backf_objects: Vec::new(),
             defer_mode5_resync: false,
             deferred_mode5_objects: Vec::new(),
@@ -1915,6 +1933,7 @@ impl RuntimeTraceApi {
             native_projection_mips: BTreeMap::new(),
             native_mode6_rasters: BTreeMap::new(),
             native_vm_effect_bindings: BTreeMap::new(),
+            native_sprite_vectors:BTreeMap::new(),
             icon_input_chains: BTreeMap::new(),
             native_sprite_masks: BTreeMap::new(),
             native_vm_effect_revision: 0,
@@ -2156,6 +2175,8 @@ impl RuntimeTraceApi {
             native_dialog_presentation: false,
             modern_gradient_blur: false,
             extended_icon_item_draw_disable: None,
+            native_renderer_bgi_16562: false,
+            native_backml_signed_scale_1622: false,
             native_additive_coverage: false,
             pending_transition_destination: None,
             portable_window_identity: 0,
@@ -2489,6 +2510,13 @@ impl RuntimeTraceApi {
             return;
         }
         let mut needed = Vec::new();
+        if self.native_host_plan_enabled&&self.graph91_multilayer_background.active {
+            for record in &self.graph91_multilayer_background.layers {
+                if record.configured&&record.enabled&&self.graph_resources.get(&record.bitmap).is_some_and(|r|r.generation==record.bitmap_generation){
+                    if let Some((key,_))=self.resource_image_region(record.bitmap){needed.push(key.to_owned());}
+                }
+            }
+        }
         for layer in self.graph_layers.values() {
             if self.lazy_graph_images.contains_key(&layer.key) {
                 needed.push(layer.key.clone());
@@ -2502,6 +2530,11 @@ impl RuntimeTraceApi {
         for key in needed {
             self.ensure_graph_image_materialized(&key);
         }
+    }
+
+    fn release_native_effect_bitmap(&mut self,bitmap:i32){
+        self.effects.remove_bitmap(bitmap);
+        self.evict_graph_image_if_unreferenced(&Self::native_displacement_key(bitmap));
     }
 
     fn remove_bitmap_derived_images(&mut self, bitmap_id: i32) {
@@ -2742,9 +2775,22 @@ impl RuntimeTraceApi {
         self.refresh_linked_sprite_masks();
         self.refresh_native_sprite_filters();
         self.refresh_native_filters();
+        self.refresh_native_selected_backgrounds();
         let captured = snapshot::compose_runtime_frame_through_priority(self, true, priority);
+        self.install_native_work_bitmap(bitmap, priority, (width, height), captured);
+        true
+    }
+
+    fn install_native_work_bitmap(
+        &mut self,
+        bitmap: i32,
+        priority: Option<i32>,
+        size: (u32, u32),
+        captured: DecodedImage,
+    ) {
+        let (width, height) = size;
         self.clear_bitmap_text(bitmap);
-        self.effects.remove_bitmap(bitmap);
+        self.release_native_effect_bitmap(bitmap);
         self.graph_resources.remove(&bitmap);
         self.graph_bindings.remove(&bitmap);
         self.reset_bitmap_auxiliary_pair(bitmap);
@@ -2769,7 +2815,6 @@ impl RuntimeTraceApi {
         if let Some(surface) = self.graph_surfaces.get_mut(&bitmap) {
             surface.resource_id = Some(bitmap);
         }
-        true
     }
 
     fn graph_image_revision(&self, key: &str) -> u64 {
@@ -3095,7 +3140,7 @@ impl RuntimeTraceApi {
         self.bitmap_dimensions.insert(destination, (width, height));
         self.bitmap_formats.insert(destination, 3);
         self.clear_bitmap_text(destination);
-        self.effects.remove_bitmap(destination);
+        self.release_native_effect_bitmap(destination);
         let mut surface = RuntimeSurface::bitmap(destination, width as f32, height as f32);
         surface.resource_id = Some(destination);
         self.graph_surfaces.insert(destination, surface);
@@ -4845,9 +4890,11 @@ impl RuntimeTraceApi {
         let (width, height) = self.display_mode_size();
         self.object_cache_budget_size = (width, height);
         if width > 0 && height > 0 {
+            let changed=(self.screen_width,self.screen_height)!=(width,height);
             self.screen_width = width;
             self.screen_height = height;
             self.graph90_refresh_background_screen_layout();
+            if changed{self.resize_native_current_feedback_owners();}
         }
     }
 
@@ -4974,7 +5021,8 @@ impl RuntimeTraceApi {
         self.layer_animations.clear_object(object);
         self.graph_links.unlink(object);
         self.display_tree.remove(object);
-        let mut removed = self.graph_object_enabled.remove(&object).is_some();
+        let mut removed = self.native_effect.rain.remove(object);
+        removed |= self.graph_object_enabled.remove(&object).is_some();
         removed |= self.graph_object_draw_enabled.remove(&object).is_some();
         removed |= self.graph91_object_transforms.remove(&object).is_some();
         removed |= self.graph91_effectors.remove(&object).is_some();
@@ -5038,20 +5086,34 @@ impl RuntimeTraceApi {
             }
             removed = true;
         }
+        self.native_sprite_vectors.remove(&object);
+        self.native_vm_effect_bindings.remove(&object);
         for key in [
             format!("runtime:backf:{object}:primary"),
             format!("runtime:backf:{object}:secondary"),
             format!("runtime:filter:{object}"),
             format!("runtime:map:{object}"),
             format!("runtime:effector:{object}"),
+            format!("runtime:effector-vector:{object}:map"),
+            format!("runtime:effector-vector:{object}:waves"),
             format!("runtime:sprite-filter:{object}"),
             format!("runtime:sprite-mask:{object}"),
+            format!("runtime:sprite-mask-source:{object}"),
             format!("runtime:sprite-mode6:{object}"),
+            native_sprite_perspective::NativePerspectiveReceipt::row_key(object),
             format!("runtime:sprite-mode5:{object}:cache"),
             format!("runtime:sprite-mode5-raster:{object}"),
+            format!("runtime:sprite-mode5-mip:{object}"),
+            format!("runtime:sprite-mode5-deform:{object}"),
+            format!("runtime:sprite-mode5-dual:{object}:primary"),
+            format!("runtime:sprite-mode5-dual:{object}:secondary"),
             format!("runtime:backml:{object}"),
             format!("runtime:background-effect:{object}"),
             format!("runtime:vm-effect:{object}"),
+            format!("runtime:sprite-mode4:{object}:map"),
+            format!("runtime:sprite-mode4:{object}:waves"),
+            format!("runtime:backrpl:{object}:map"),
+            format!("runtime:backrpl:{object}:waves"),
             format!("runtime:masked-node:{object}"),
             format!("runtime:transition:{object}"),
         ] {
@@ -6486,7 +6548,9 @@ impl RuntimeTraceApi {
                 0x41 => {
                     if transformed {
                         store(self, value, extra);
-                        if matches!(mode, 5 | 6) {
+                        if mode==2 && self.native_host_plan_enabled {
+                            let _=self.graph90_resync_mode2_geometry(target);
+                        }else if matches!(mode, 5 | 6) {
                             let _ = self.graph90_resync_fixed_sprite_geometry(target);
                         }
                     }
@@ -6497,7 +6561,9 @@ impl RuntimeTraceApi {
                 0x42 => {
                     if transformed {
                         store(self, value, extra);
-                        if matches!(mode, 5 | 6) {
+                        if mode==2 && self.native_host_plan_enabled {
+                            let _=self.graph90_resync_mode2_geometry(target);
+                        }else if matches!(mode, 5 | 6) {
                             let _ = self.graph90_resync_fixed_sprite_geometry(target);
                         }
                     }
@@ -6603,7 +6669,9 @@ impl RuntimeTraceApi {
                         .or_default()
                         .properties
                         .insert(property, (value, extra));
-                    self.graph90_refresh_vm_effect(target).map_err(|_| 254)?;
+                    // 424130 only changes the filter flag.
+                    self.graph90_refresh_vm_effect_inputs(target).map_err(|_| 254)?;
+                    if self.native_host_plan_enabled{self.graph_redraw_requested=Some(false);}
                 }
                 return Ok(());
             }
@@ -6666,6 +6734,9 @@ impl RuntimeTraceApi {
                 properties.blend_mode = value;
                 properties.native.blend_mode = value;
                 let _ = self.graph90_refresh_backf_primary(target);
+                if self.native_host_plan_enabled&&self.graph90_background_class(target)==Some(NativeBackgroundClass::BackGrd){
+                    self.refresh_background_effect(target);
+                }
             }
             2 => self.set_graph_object_alpha_recursive_raw(target, value),
             0xc0 => {
@@ -7695,9 +7766,10 @@ impl RuntimeTraceApi {
         self.audio_requests.extend(commands);
     }
 
-    fn tick_timelines(&mut self, elapsed_ms: u64) {
-        self.tick_mode6_rasters();
-        self.flush_native_backml();
+    // A VM-side vector/wave mutation may precede a Graph91 capture in
+    // the same interpreter step. Resolve its actual input descriptors
+    // once before either requested capture or ordinary presentation.
+    fn refresh_pending_vm_effect_sources(&mut self){
         if self.native_vm_effect_revision != self.effects.vector_revision {
             self.native_vm_effect_revision = self.effects.vector_revision;
             let objects = self
@@ -7706,9 +7778,15 @@ impl RuntimeTraceApi {
                 .copied()
                 .collect::<Vec<_>>();
             for object in objects {
-                let _ = self.graph90_refresh_vm_effect(object);
+                let _ = self.graph90_refresh_vm_effect_inputs(object);
             }
         }
+    }
+
+    fn tick_timelines(&mut self, elapsed_ms: u64) {
+        self.tick_mode6_rasters();
+        self.flush_native_backml();
+        self.refresh_pending_vm_effect_sources();
         let maps = self.native_maps.keys().copied().collect::<Vec<_>>();
         for object in maps {
             self.refresh_native_map(object);
@@ -8327,7 +8405,7 @@ impl RuntimeTraceApi {
     }
 
     fn retain_surface_backing(&mut self, surface_id: i32, bitmap_id: i32) -> bool {
-        let Some(mut source) = self.graph_bitmap_image(bitmap_id) else {
+        let Some(source) = self.graph_bitmap_image(bitmap_id) else {
             return false;
         };
         // sub_42B2A0 clears the window's back bitmap (window size) and copies
@@ -8340,16 +8418,30 @@ impl RuntimeTraceApi {
         }) else {
             return false;
         };
-        if self.native_abi.graph90 == crate::NativeAbiProfile::WaveMaster2
-            && self.bitmap_formats.get(&bitmap_id) == Some(&1)
-        {
-            // XRGB has no coverage channel. Set it before the canvas blit
-            // so the RGB bytes survive and padding stays transparent.
-            for pixel in source.rgba.chunks_exact_mut(4) {
-                pixel[3] = 255;
-            }
-        }
-        let image = fit_decoded_image_canvas(&source, width, height);
+        let declared_format=self.bitmap_formats.get(&bitmap_id).copied()
+            .or_else(||self.graph_surfaces.get(&bitmap_id).and_then(|surface|surface.own_buffer_format))
+            .or_else(||self.resource_image_region(bitmap_id).and_then(|(key,_)|self.graph_image_formats.get(key).copied()));
+        let source_format=declared_format.unwrap_or(2);
+        let proven_format=matches!(declared_format,Some(1|2));
+        let image=if source_format==2 && source.width==width && source.height==height {
+            // Same-format, equal-size mode128 is a raw copy; the recovered
+            // source is already independently owned by this operation.
+            source
+        } else if matches!(source_format,1|2) {
+            // Native Window own backing is format2. Its clear then copy
+            // uses mode128 (1->2 forces opaque, 2->2 preserves all four
+            // lanes, even hidden RGB under alpha0). Generic fitted alpha
+            // compositing incorrectly changes clipped ARGB colors.
+            let mut image=DecodedImage{width,height,rgba:vec![0;width as usize*height as usize*4]};
+            let copied=bitmap_blend::blit_copy(&mut image,2,&source,source_format,0,0);
+            debug_assert!(copied);
+            image
+        } else {
+            // Other native format conversions were not recovered here;
+            // preserve the legacy materialization but do not qualify it as
+            // a strict native RGBX display operand.
+            fit_decoded_image_canvas(&source,width,height)
+        };
         let key = format!("runtime:surface:{surface_id}:backing");
         let dimensions = (image.width, image.height);
         self.store_graph_image(key.clone(), image);
@@ -8360,6 +8452,9 @@ impl RuntimeTraceApi {
             return false;
         };
         surface.resource_id = Some(surface_id);
+        // sub_42B2A0 retains the Window's own straight-alpha backing, not a
+        // public bitmap entry. The RGBA canvas has transparent padding.
+        surface.own_buffer_format = proven_format.then_some(2);
         trace_graph!(
             self,
             "surface #{surface_id} retained bitmap #{bitmap_id} as {}x{} backing",
@@ -8367,6 +8462,75 @@ impl RuntimeTraceApi {
             dimensions.1
         );
         true
+    }
+
+    /// Graph90:83 reads the Window's private composed bitmap (42C940 ->
+    /// 40AF50), not its later presentation draw. For a full plain Window,
+    /// Graph90:86's known format2 backing is the complete composed bitmap.
+    /// Other local composition remains unqualified. The exact 1.656.2
+    /// renderer additionally separates the text valid rectangle and native
+    /// CDspObj member tree from its own full-extent private bitmap.
+    fn plain_native_window_capture(
+        &self, window: i32, target_size: Option<(u32, u32)>,
+    ) -> Option<DecodedImage> {
+        let surface = self.graph_surfaces.get(&window)?;
+        let (width, height) = target_size?;
+        let parent = self.display_tree.parent(window);
+        let children = self.display_tree.children(window);
+        let full_region = (surface.valid_left, surface.valid_top, surface.valid_right, surface.valid_bottom)
+            == (0, 0, width as i32 - 1, height as i32 - 1);
+        // In 1.656.2 / Compatibility 1.72 the capture allocator uses the
+        // object's full dimensions, while 90:88 changes only the separate
+        // text valid rectangle. The private copy never traverses display
+        // members. Qualify only explicitly linked ordinary Window members,
+        // not unknown local layers, controls or synthetic surface relations.
+        let known_extent_and_members = if self.native_renderer_bgi_16562 {
+            let ordinary_window = |id| self.display_tree.kind(id) == Some(NativeDisplayKind::Window)
+                && self.graph_surfaces.contains_key(&id);
+            let members = self.graph_native_member_children(window);
+            let linked_child = |child| ordinary_window(child)
+                && self.graph_native_owners.get(&child) == Some(&window)
+                && self.graph_links.parent(child) == Some(window);
+            self.graph_native_owners.get(&window).copied() == parent
+                && self.graph_links.parent(window) == parent
+                && parent.is_none_or(ordinary_window)
+                && members.len() == children.len()
+                && children.iter().copied().all(linked_child)
+                && [surface.valid_left, surface.valid_right].into_iter().all(|x| (0..width as i32).contains(&x))
+                && [surface.valid_top, surface.valid_bottom].into_iter().all(|y| (0..height as i32).contains(&y))
+        } else {
+            parent.is_none() && children.is_empty() && full_region
+        };
+        if self.display_tree.kind(window) != Some(NativeDisplayKind::Window)
+            || surface.resource_id != Some(window) || surface.own_buffer_format != Some(2)
+            || self.bitmap_formats.get(&window).is_some_and(|format| *format != 2)
+            || !known_extent_and_members || surface.parent_surface.is_some()
+            || self.graph_surfaces.values().any(|child| child.parent_surface == Some(window))
+            || !self.window_background_enabled(window) || surface.punch_items
+            || surface.composition_order != [0, 1, 2]
+            || (surface.width, surface.height) != (width as f32, height as f32)
+            || (surface.viewport_x, surface.viewport_y) != (0.0, 0.0)
+            || (surface.viewport_width, surface.viewport_height) != (surface.width, surface.height)
+            || self.graph_layers.iter().any(|(&id, layer)| {
+                id == window || layer.target_surface == Some(window) || layer.owner_object == Some(window)
+            })
+            || self.text_nodes.values().any(|node| {
+                node.target_surface == Some(window) || node.owner_object == Some(window)
+            })
+            || self.graph_images.contains_key(&snapshot::window_text_bitmap_key(window))
+            || self.window_selection_overlays(window).next().is_some()
+            || self.graph_input_objects.values().any(|processor| processor.is_live() && processor.layer == window)
+        {
+            return None;
+        }
+        let resource = self.graph_resources.get(&window)?;
+        if resource.source_rect.is_some() || resource.key != format!("runtime:surface:{window}:backing") {
+            return None;
+        }
+        // Only an actual retained backing qualifies, never the bitmap lookup's
+        // synthesized blank fallback. Cloning preserves source ownership.
+        let image = self.graph_images.get(&resource.key)?;
+        ((image.width, image.height) == (width, height)).then(|| image.clone())
     }
 
     fn render_graph_object_to_bitmap(&mut self, object_id: i32, bitmap_id: i32) -> bool {
@@ -8377,7 +8541,8 @@ impl RuntimeTraceApi {
         self.refresh_aux_masked_mode5_sprites();
         self.refresh_linked_sprite_masks();
         self.refresh_native_sprite_filters();
-        let Some(image) = snapshot::compose_graph_object(self, object_id, target_size) else {
+        let Some(image) = self.plain_native_window_capture(object_id, target_size)
+            .or_else(|| snapshot::compose_graph_object(self, object_id, target_size)) else {
             return false;
         };
         let dimensions = (image.width, image.height);
@@ -8388,7 +8553,7 @@ impl RuntimeTraceApi {
         self.graph_bindings.remove(&bitmap_id);
         self.bitmap_dimensions.insert(bitmap_id, dimensions);
         self.clear_bitmap_text(bitmap_id);
-        self.effects.remove_bitmap(bitmap_id);
+        self.release_native_effect_bitmap(bitmap_id);
         let mut surface =
             RuntimeSurface::bitmap(bitmap_id, dimensions.0 as f32, dimensions.1 as f32);
         surface.resource_id = Some(bitmap_id);
@@ -8870,7 +9035,25 @@ impl RuntimeTraceApi {
     }
 
     fn update_transition_node_image(&mut self, node: i32) -> Option<String> {
-        let transition = *self.graph_transition_nodes.get(&node)?;
+        let state = self.graph_transition_nodes.get_mut(&node)?;
+        state.materialized_format = None;
+        let transition = *state;
+        if self.native_host_plan_enabled{
+            // Actual native mode1 consumes live bitmap descriptors. The
+            // strict renderer binds both directly; do not generate a
+            // rounded CPU crossfade merely to label the Sprite layer.
+            if !self.native_transition_bindings_current(node){return None;}
+            let (key,region)=self.resource_image_region(transition.primary_resource).map(|(k,r)|(k.to_owned(),r))?;
+            let (second,other)=self.resource_image_region(transition.secondary_resource).map(|(k,r)|(k.to_owned(),r))?;
+            if region.width!=other.width||region.height!=other.height{return None;}
+            self.ensure_graph_image_materialized(&key);self.ensure_graph_image_materialized(&second);
+            if let Some(layer)=self.graph_layers.get_mut(&node){
+                layer.key=key.clone();layer.width=region.width;layer.height=region.height;layer.src_x=region.x;layer.src_y=region.y;
+            }
+            if let Some(source)=self.graph_node_sources.get_mut(&node){*source=(key.clone(),region);}
+            self.graph_redraw_requested.get_or_insert(false);
+            return Some(key);
+        }
         if let Some((pk, _)) = self
             .resource_image_region(transition.primary_resource)
             .map(|(k, r)| (k.to_string(), r))
@@ -8896,6 +9079,7 @@ impl RuntimeTraceApi {
             .filter(|format| {
                 self.bitmap_formats.get(&transition.secondary_resource) == Some(format)
             });
+        let mut exact_format = None;
         let image = {
             let primary = self.graph_bitmap_pixels(transition.primary_resource)?;
             let secondary = self.graph_bitmap_pixels(transition.secondary_resource)?;
@@ -8927,11 +9111,13 @@ impl RuntimeTraceApi {
                     transition.alpha_multiplier.clamp(0, 256),
                 )
             {
+                exact_format = Some(fmt);
                 out_image
             } else {
                 crossfade_decoded_images(&primary, &secondary, transition.alpha_multiplier)
             }
         };
+        self.graph_transition_nodes.get_mut(&node)?.materialized_format = exact_format;
         let width = image.width as f32;
         let height = image.height as f32;
         self.store_graph_image(key.clone(), image);
@@ -9138,6 +9324,10 @@ impl RuntimeTraceApi {
         if node == -1 {
             return false;
         }
+        let native_dual_profile=if self.native_host_plan_enabled&&self.bitmap_formats.get(&primary_resource)==Some(&2)
+            &&self.bitmap_formats.get(&secondary_resource)==Some(&2){
+            self.ensure_host_projected_dual_profile(2)
+        }else{None};
         let transition = RuntimeGraphTransitionNode {
             primary_resource,
             secondary_resource,
@@ -9145,17 +9335,22 @@ impl RuntimeTraceApi {
             alpha_parameter: alpha_parameter.clamp(0, 256),
             render_priority,
             blend_selector,
+            materialized_format: None,
+            native_generations:if self.native_host_plan_enabled{
+                let (Some(p),Some(s))=(self.graph_resources.get(&primary_resource),self.graph_resources.get(&secondary_resource))else{return false;};
+                Some([p.generation,s.generation])
+            }else{None},
+            native_dual_profile,
         };
         self.graph_transition_nodes.insert(node, transition);
         let Some(key) = self.update_transition_node_image(node) else {
             self.graph_transition_nodes.remove(&node);
             return false;
         };
-        let (width, height) = self
-            .graph_images
-            .get(&key)
-            .map(|image| (image.width as f32, image.height as f32))
-            .unwrap_or_default();
+        let region=if self.native_host_plan_enabled{self.resource_image_region(primary_resource).map(|(_,r)|r)}
+            else{self.graph_images.get(&key).map(|image|RuntimeClipRect{x:0.0,y:0.0,width:image.width as f32,height:image.height as f32})};
+        let Some(region)=region else{return false;};
+        let (width,height)=(region.width,region.height);
         self.text_nodes.remove(&node);
         // 90:58 configures the existing CDspObjSprite itself. It does not
         // allocate a child/generic transition node under current_graph_object.
@@ -9178,8 +9373,8 @@ impl RuntimeTraceApi {
                 y: y as f32,
                 width,
                 height,
-                src_x: 0.0,
-                src_y: 0.0,
+                src_x: region.x,
+                src_y: region.y,
                 opacity: 1.0,
                 z: render_priority,
                 // 90:58 configures a real CDspObjSprite. Visibility belongs
@@ -9204,12 +9399,7 @@ impl RuntimeTraceApi {
         self.record_graph_node_source(
             node,
             layer_key,
-            RuntimeClipRect {
-                x: 0.0,
-                y: 0.0,
-                width,
-                height,
-            },
+            region,
         );
         let has_text = self.configure_transition_bitmap_text_node(
             node,
@@ -9399,7 +9589,8 @@ impl RuntimeTraceApi {
     /// one exception here is a renderer-local BackF texture whose alpha was
     /// synthesized explicitly from the recovered native mask operation.
     fn graph_layer_ignores_source_alpha(&self, layer_id: i32, layer: &RuntimeGraphLayer) -> bool {
-        if layer.key.starts_with("runtime:backf:")
+        if layer.owner_object.is_some_and(|owner|self.native_mode6_rasters.get(&owner).is_some_and(|s|s.host.is_some()))
+            ||layer.key.starts_with("runtime:backf:")
             || layer.key.starts_with("runtime:sprite-mask:")
             || layer.key.starts_with("runtime:sprite-mode6:")
             || layer.key.starts_with("runtime:sprite-mode5-raster:")
@@ -9407,11 +9598,765 @@ impl RuntimeTraceApi {
             return false;
         }
         let display_object = layer.owner_object.unwrap_or(layer_id);
+        if matches!(layer_id,BACK_B_SECONDARY_LAYER_ID|BACK_F_SECONDARY_LAYER_ID) {
+            // Both background classes copy their independently bound
+            // secondary first. The owner's format_resource is the primary.
+            let class=if layer_id==BACK_B_SECONDARY_LAYER_ID {NativeBackgroundClass::BackB}else{NativeBackgroundClass::BackF};
+            return self.graph_object_properties.get(&display_object)
+                .and_then(|p|p.background)
+                .filter(|b|b.class==class)
+                .and_then(|b|match b.secondary_resource_binding {
+                    Some(NativeBackgroundSecondaryResource::Bitmap{handle,..})=>self.bitmap_formats.get(&handle),
+                    _=>None,
+                })==Some(&1);
+        }
+        if self.native_host_plan_enabled&&let Some(transition)=self.graph_transition_nodes.get(&display_object){
+            return self.bitmap_formats.get(&transition.primary_resource)==Some(&1);
+        }
         self.graph_object_properties
             .get(&display_object)
             .and_then(|properties| properties.format_resource)
             .and_then(|bitmap| self.bitmap_formats.get(&bitmap).copied())
             == Some(1)
+    }
+
+    /// The unmasked sentinel path is an ordinary clipped bitmap draw
+    /// plus a conditional solid fill, not an interpolated private image.
+    fn native_backf_sentinel(&self,owner:i32)->Option<(NativeBackgroundState,i32)> {
+        let background=self.graph_object_properties.get(&owner)?.background?;
+        if background.class!=NativeBackgroundClass::BackF||background.active==0
+            ||background.backf?.mask_resource_binding.is_some()
+            ||!background.resources_are_current(|id|self.graph_resources.get(&id).map(|r|r.generation))
+        {return None;}
+        match background.secondary_resource_binding {
+            Some(NativeBackgroundSecondaryResource::Sentinel(sentinel @ (0x7000|0x7001|0x7fff|-1)))=>Some((background,sentinel)),
+            _=>None,
+        }
+    }
+
+    fn native_backf_sentinel_needs_fill(&self,background:NativeBackgroundState)->bool {
+        let Some((bitmap,_))=background.resource_binding else {return true;};
+        let Some((_,region))=self.resource_image_region(bitmap) else {return true;};
+        let Some((x,y))=background.integer_position() else {return true;};
+        // Original Draw's global display coverage check is independent of
+        // the actual destination descriptor filled by its solid routine.
+        x<0||y<0||region.width-(x as f32)<self.screen_width.max(1) as f32
+            ||region.height-(y as f32)<self.screen_height.max(1) as f32
+    }
+
+    /// The target's ordinary mode-0 Sprite and directly attached Window
+    /// own-buffer blit (sub_42B520) both invoke the bitmap blitter. Their
+    /// display destination is RGBX (format 1), not a format-2 bitmap requiring
+    /// normalized straight-alpha composition. Keep transforms, masks, child
+    /// surfaces, masked BackF and synthetic planes unrecovered.
+    /// Source-qualified direct background subpasses use the same router.
+    /// Preserve the native raw integer transparency before presentation.
+    /// A composed host float that disagrees with the recovered native
+    /// parameter (for example an additional unproved layer factor) cannot
+    /// be reverse-rounded into a purported exact bitmap operation.
+    fn native_rgbx_parameter(&self,item: &RuntimeGraphDrawItem) -> Option<u16> {
+        let owner=item.owner_object?;
+        let own=self.graph_object_properties.get(&owner)?.transparency_parameter();
+        let parameter=if self.display_tree.kind(owner)==Some(NativeDisplayKind::Window) {
+            let (enabled,global)=self.graph_config.window_buffer;
+            if enabled==0 || !(0..=256).contains(&global) {return None;}
+            256-(((256-global as i32)*(256-own))>>8)
+        } else {own};
+        ((0..=256).contains(&parameter) && item.opacity*256.0==(256-parameter) as f32)
+            .then_some(parameter as u16)
+    }
+
+    /// BackN (423CE0) and BackD (421F60) validate the actual selected
+    /// bitmap generation and invoke the clipped native router with literal
+    /// raw128/p0, independent of their stored selector/alpha. BackD's
+    /// table configuration already requires the exact display format.
+    fn native_backs_source_format(&self,item:&RuntimeGraphDrawItem)->Option<i32>{
+        let owner=item.owner_object?;
+        let bg=self.graph_object_properties.get(&owner)?.background?;
+        if !self.native_host_plan_enabled||bg.class!=NativeBackgroundClass::BackS||bg.active==0
+            ||self.display_tree.kind(owner)!=Some(NativeDisplayKind::BackS)||!self.object_enabled_for_layer(Some(owner))
+            ||!bg.resources_are_current(|id|self.graph_resources.get(&id).map(|r|r.generation))
+            ||item.blend_mode!=0x80||item.opacity!=1.0||!item.ignore_source_alpha||item.rotation_degrees!=0.0||item.destination_quad.is_some()
+            ||item.clip.is_some(){return None;}
+        let (x,y)=bg.integer_position()?;let (w,h)=(self.screen_width,self.screen_height);
+        let bindings=bg.quad_resource_bindings?;
+        let layer_ids=[owner,native_background::BACK_S_ADDITIONAL_LAYER_IDS[0],native_background::BACK_S_ADDITIONAL_LAYER_IDS[1],native_background::BACK_S_ADDITIONAL_LAYER_IDS[2]];
+        // Unique native quadrant geometry establishes the source role,
+        // even when the same bitmap/texture is bound to multiple roles.
+        for (i,((id,_),layer_id)) in bindings.into_iter().zip(layer_ids).enumerate(){
+            let dx=(i%2) as i32*w-x;let dy=(i/2) as i32*h-y;
+            if item.x!=dx as f32||item.y!=dy as f32{continue;}
+            let layer=self.graph_layers.get(&layer_id)?;
+            let (key,source)=self.resource_image_region(id)?;
+            if self.bitmap_formats.get(&id)!=Some(&1)||key!=item.key.as_str()||layer.key!=key||layer.owner_object!=Some(owner)
+                ||layer.target_surface.is_some()||layer.scale_x!=1.0||layer.scale_y!=1.0||layer.opacity!=1.0
+                ||item.src_x!=source.x||item.src_y!=source.y||item.src_width!=source.width||item.src_height!=source.height
+                ||item.width!=w as f32||item.height!=h as f32||item.src_width!=item.width||item.src_height!=item.height{return None;}
+            return Some(1);
+        }
+        None
+    }
+
+    fn direct_background_copy_source_format(&self,item:&RuntimeGraphDrawItem)->Option<i32> {
+        let owner=item.owner_object?;
+        let kind=self.display_tree.kind(owner)?;
+        if kind==NativeDisplayKind::BackS{return self.native_backs_source_format(item);}
+        if !self.native_host_plan_enabled||!matches!(kind,NativeDisplayKind::BackN|NativeDisplayKind::BackD|NativeDisplayKind::BackDst|NativeDisplayKind::BackGrd|NativeDisplayKind::BackMsc)
+            ||item.blend_mode!=0x80||item.opacity!=1.0||item.x!=0.0||item.y!=0.0
+            ||item.rotation_degrees!=0.0||item.destination_quad.is_some()||item.width!=item.src_width||item.height!=item.src_height
+            ||![item.src_x,item.src_y,item.src_width,item.src_height].iter().all(|v|v.is_finite()&&v.fract()==0.0)
+            ||item.clip.is_some_and(|clip|![clip.x,clip.y,clip.width,clip.height].iter().all(|v|v.is_finite()&&v.fract()==0.0))
+        {return None;}
+        let background=self.graph_object_properties.get(&owner)?.background?;
+        if background.active==0||!self.object_enabled_for_layer(Some(owner)){return None;}
+        let bitmap=match kind{
+            NativeDisplayKind::BackN=>{
+                if background.class!=NativeBackgroundClass::BackN
+                    ||!background.resources_are_current(|id|self.graph_resources.get(&id).map(|r|r.generation)){return None;}
+                background.resource_binding?.0
+            },
+            NativeDisplayKind::BackD|NativeDisplayKind::BackDst|NativeDisplayKind::BackGrd|NativeDisplayKind::BackMsc=>self.native_background_effect_source(owner)?,
+            _=>return None,
+        };
+        let format=*self.bitmap_formats.get(&bitmap)?;
+        let (key,source)=self.resource_image_region(bitmap)?;
+        let layer=self.graph_layers.get(&owner)?;
+        if !(0..=6).contains(&format)||layer.key!=key||item.key!=key||item.ignore_source_alpha!=(format==1)
+            ||layer.owner_object!=Some(owner)||layer.target_surface.is_some()||layer.scale_x!=1.0||layer.scale_y!=1.0||layer.opacity!=1.0
+            ||self.native_filters.contains_key(&owner)||self.native_sprite_masks.contains_key(&owner)||self.aux_masked_sprites.contains_key(&owner)
+            ||item.src_x!=source.x||item.src_y!=source.y||item.src_width!=source.width||item.src_height!=source.height
+        {return None;}
+        Some(format)
+    }
+
+    fn native_affine_background_draw(&self,item:&RuntimeGraphDrawItem,size:[u32;2])->Option<native_background_effect::NativeAffineBackground>{
+        let owner=item.owner_object?;
+        if !self.native_host_plan_enabled||!matches!(self.display_tree.kind(owner),Some(NativeDisplayKind::BackStr|NativeDisplayKind::BackRtt))
+            ||item.blend_mode!=0x80||item.opacity!=1.0||item.x!=0.0||item.y!=0.0||item.rotation_degrees!=0.0||item.destination_quad.is_some()
+            ||!item.ignore_source_alpha||item.clip.is_some_and(|clip|clip.x>0.0||clip.y>0.0||clip.x+clip.width<item.width||clip.y+clip.height<item.height){return None;}
+        let id=self.native_background_effect_source(owner)?;
+        let (key,region)=self.resource_image_region(id)?;
+        let layer=self.graph_layers.get(&owner)?;
+        if key!=item.key||layer.key!=item.key||layer.target_surface.is_some()||layer.scale_x!=1.0||layer.scale_y!=1.0||layer.opacity!=1.0
+            ||item.src_x!=region.x||item.src_y!=region.y||item.src_width!=region.width||item.src_height!=region.height{return None;}
+        self.native_affine_background(owner,size)
+    }
+
+    fn native_backdst_draw(&self,item:&RuntimeGraphDrawItem)->Option<native_background_effect::NativeDisplacementSources>{
+        let owner=item.owner_object?;
+        if self.display_tree.kind(owner)!=Some(NativeDisplayKind::BackDst)
+            ||self.direct_background_copy_source_format(item)!=Some(1){return None;}
+        let sources=self.native_backdst_parameters(owner)?;
+        for bitmap in [sources.map,sources.other].into_iter().flatten(){
+            let key=Self::native_displacement_key(bitmap);
+            if !self.effects.native_displacement_exact(bitmap){return None;}
+            if self.graph_image_revisions.get(&key)!=self.effects.native_displacement_revision(bitmap).as_ref(){return None;}
+            let image=self.graph_images.get(&key)?;
+            if image.width as f32!=item.src_width||image.height as f32!=item.src_height{return None;}
+        }
+        Some(sources)
+    }
+
+    fn native_backgrd_draw(&self,item:&RuntimeGraphDrawItem)->Option<crate::render::shared::NativeRgbxHorizontalFilter>{
+        let owner=item.owner_object?;
+        if self.display_tree.kind(owner)!=Some(NativeDisplayKind::BackGrd)
+            ||self.direct_background_copy_source_format(item)!=Some(1){return None;}
+        self.native_backgrd_parameters(owner)
+    }
+
+    fn native_backmsc_draw(&self,item:&RuntimeGraphDrawItem)->Option<(crate::render::shared::NativeRgbxMosaic,Option<native_background_effect::MosaicSecondary>)>{
+        let owner=item.owner_object?;
+        if self.display_tree.kind(owner)!=Some(NativeDisplayKind::BackMsc)
+            ||self.direct_background_copy_source_format(item)!=Some(1){return None;}
+        let (level,average,linked)=self.native_backmsc_parameters(owner)?;
+        let secondary=self.native_backmsc_secondary(owner);
+        let level_zero_copy=level==0||(level==256&&matches!(&secondary,Some(native_background_effect::MosaicSecondary::Bitmap{..})));
+        if level_zero_copy&&item.clip.is_some_and(|clip|clip.x>item.x||clip.y>item.y
+            ||clip.x+clip.width<item.x+item.width||clip.y+clip.height<item.y+item.height){return None;}
+        Some((crate::render::shared::NativeRgbxMosaic{level,average,transparency:if linked{level}else{0}},secondary))
+    }
+
+    fn native_rgbx_parameter_draw(&self, item: &RuntimeGraphDrawItem) -> Option<u16> {
+        // Source1/p0 is precisely the existing fast opaque replace draw;
+        // only ARGB→RGBX raw80 needs destination-independent integer Q7.
+        if self.current_rain_draw(item){return self.native_rain_rgbx_parameter(item);}
+        if self.current_particle_draw(item){return self.native_particle_rgbx_parameter(item);}
+        if self.native_mode6_draw(item).is_some(){return self.native_rgbx_parameter(item);}
+        if self.direct_background_copy_source_format(item)==Some(2){return Some(0);}
+        if !self.is_legacy_rgbx_draw(item) {return None;}
+        if matches!(self.display_tree.kind(item.owner_object?),Some(NativeDisplayKind::BackB|NativeDisplayKind::BackF)) && item.blend_mode==0x80 {
+            // Original paired background secondary call passes literal p=0,
+            // irrespective of the object's actual primary alpha.
+            return (item.opacity==1.0).then_some(0);
+        }
+        let parameter=self.native_rgbx_parameter(item)?;
+        if matches!(item.blend_mode,0x40|0x41|0xff) {
+            let raw=self.graph_object_properties.get(&item.owner_object?)?.alpha_parameter();
+            // These are data-selector parameters, not normalized opacity.
+            // The portable decoder can synthesize format-1's unused byte;
+            // raw fourth-channel extraction needs separate source proof.
+            if !(0..=256).contains(&raw) || (item.blend_mode==0xff && parameter==3 && item.ignore_source_alpha && self.native_sprite_fixed16_raster(item,true).is_none()) {
+                return None;
+            }
+        }
+        Some(parameter)
+    }
+
+    /// The target's actual Sprite Draw dispatch (42AB40/42AC07)
+    /// collapses mode2 into its ordinary bitmap branch only at rotation0
+    /// and exact X/Y 16.16 identity scales. Keep VM mode and source binding
+    /// unchanged. Later transform property setters are separate native
+    /// inputs; do not infer an identity from a stale portable quad.
+    fn sprite_uses_plain_bitmap_draw(&self,owner:i32)->bool {
+        match self.graph90_sprite_mode(owner) {
+            Some(0)=>true,
+            Some(5)=>self.native_mode5_identity_current(owner)&&self.graph_mode5_render_states[&owner].native_identity_dual.is_none(),
+            Some(3)=>self.native_host_plan_enabled&&self.sprite_mask_binding_current(owner)&&self.sprite_mask_threshold(owner).is_some_and(|p|p>=256),
+            Some(2)=>self.graph_object_properties.get(&owner).is_some_and(|p|
+                p.mode2_native_raster.is_some_and(|r|r.identity())
+                &&p.mode2_primary_generation.is_some_and(|generation|p.format_resource.and_then(|bitmap|
+                    self.graph_resources.get(&bitmap)).is_some_and(|r|r.generation==generation))),
+            _=>false,
+        }
+    }
+
+    /// Source1/2 mode2 intermediate 42B42D, or source2 direct 419BF0, with
+    /// source generation, original raster flag, integer parameter and
+    /// exact raster origin/extent. Only the actual configured native
+    /// transform is admitted; filters, auxiliary sources and dynamic
+    /// transform properties remain independently qualified work.
+    fn native_mode2_raster(&self,item:&RuntimeGraphDrawItem,exact_extent:bool)->Option<graph::NativeFixed16Raster>{
+        if !self.native_host_plan_enabled||!matches!(item.blend_mode,0|1|0x20|2|3|4|5|6|7|8|9|0x21..=0x27|0x40|0x41|0x80|0xc0|0xc1|0xf0|0xff)
+            ||item.destination_quad.is_some()
+            ||![item.x,item.y,item.src_x,item.src_y,item.src_width,item.src_height].iter().all(|v|v.is_finite()&&v.fract()==0.0)
+            || ![item.x,item.y].iter().all(|v|(-8192.0..=8192.0).contains(v))
+            ||item.clip.is_some_and(|c|![c.x,c.y,c.width,c.height].iter().all(|v|v.is_finite()&&v.fract()==0.0))
+        {return None;}
+        let owner=item.owner_object?;
+        if self.graph90_sprite_mode(owner)!=Some(2)||!self.graph_object_is_drawable(owner)
+            ||self.native_filters.contains_key(&owner)||self.native_sprite_masks.contains_key(&owner)
+            ||self.aux_masked_sprites.contains_key(&owner) {return None;}
+        let properties=self.graph_object_properties.get(&owner)?;
+        if properties.aux_resource.is_some()
+            ||!(0..=256).contains(&properties.alpha_parameter()) {return None;}
+        let raster=properties.mode2_native_raster?;
+        if raster.identity(){return None;}
+        let [sx,sy]=raster.scales;
+        let rotation=raster.rotation;
+        let bitmap=properties.format_resource?;
+        let format=*self.bitmap_formats.get(&bitmap)?;
+        if properties.mode2_primary_generation!=Some(self.graph_resources.get(&bitmap)?.generation)
+            ||!matches!(format,1|2)||item.ignore_source_alpha!=(format==1)
+            ||!self.native_fixed16_filter_supported(owner,format,item.blend_mode){return None;}
+        let (key,region)=self.resource_image_region(bitmap)?;
+        let layer=self.graph_layers.get(&owner)?;
+        let (scale_x,scale_y)=(sx as f32/65536.0,sy as f32/65536.0);
+        if key!=item.key||layer.owner_object!=Some(owner)||layer.target_surface.is_some()
+            ||layer.scale_x!=scale_x||layer.scale_y!=scale_y||layer.rotation_degrees!=rotation as f32/65536.0||layer.opacity!=1.0
+            ||[item.src_x,item.src_y,item.src_width,item.src_height]!=[region.x,region.y,region.width,region.height]
+            ||raster.source_extent!=[item.src_width as i32,item.src_height as i32]
+            ||properties.named_properties.get("mode2-origin-offset-x")!=Some(&raster.origin[0])
+            ||properties.named_properties.get("mode2-origin-offset-y")!=Some(&raster.origin[1])
+        {return None;}
+        let (width,height,angle)=if exact_extent{(raster.extent[0] as f32,raster.extent[1] as f32,0.0)}
+            else{(item.src_width*scale_x,item.src_height*scale_y,layer.rotation_degrees)};
+        if item.width!=width||item.height!=height||item.rotation_degrees!=angle{return None;}
+        (self.native_rgbx_parameter(item).is_some()).then_some(raster)
+    }
+    /// Actual raw level-zero mode5 projection (42B767), separately
+    /// qualified from mode2. The producer retained the native raster at
+    /// configuration/rebuild; the display packet must still refer to
+    /// precisely that source generation, projected bounds and owner.
+    fn native_mode5_raster(&self,item:&RuntimeGraphDrawItem,exact_extent:bool)->Option<graph::NativeFixed16Raster>{
+        if !self.native_host_plan_enabled||!matches!(item.blend_mode,0|1|0x20|2|3|4|5|6|7|8|9|0x21..=0x27|0x40|0x41|0x80|0xc0|0xc1|0xf0|0xff)
+            ||(exact_extent&&item.destination_quad.is_some())||(!exact_extent&&item.destination_quad.is_none())
+            ||![item.x,item.y,item.src_x,item.src_y,item.src_width,item.src_height].iter().all(|v|v.is_finite()&&v.fract()==0.0)
+            ||![item.x,item.y].iter().all(|v|(-8192.0..=8192.0).contains(v))
+            ||item.clip.is_some_and(|c|![c.x,c.y,c.width,c.height].iter().all(|v|v.is_finite()&&v.fract()==0.0))
+        {return None;}
+        let owner=item.owner_object?;
+        if self.graph90_sprite_mode(owner)!=Some(5)||!self.graph_object_is_drawable(owner)
+            ||self.native_filters.contains_key(&owner)||self.native_sprite_masks.contains_key(&owner)
+            ||self.aux_masked_sprites.contains_key(&owner){return None;}
+        let properties=self.graph_object_properties.get(&owner)?;
+        if properties.aux_resource.is_some()
+            ||!(0..=256).contains(&properties.alpha_parameter()){return None;}
+        let state=self.graph_mode5_render_states.get(&owner)?;
+        let raster=state.native_fixed_raster?;
+        let bitmap=state.display_resource;
+        let format=*self.bitmap_formats.get(&bitmap)?;
+        if Some(bitmap)!=properties.format_resource||state.native_source_generation!=Some(self.graph_resources.get(&bitmap)?.generation)
+            ||!matches!(format,1|2)||item.ignore_source_alpha!=(format==1)
+            ||!self.native_fixed16_filter_supported(owner,format,item.blend_mode){return None;}
+        let mip_key=format!("runtime:sprite-mode5-mip:{owner}");
+        let dual_key=format!("runtime:sprite-mode5-dual:{owner}:primary");
+        let (key,region)=if let Some((dual,secondary,generation))=state.native_dual{
+            if dual.profile.source_format()!=format||self.graph_resources.get(&secondary)?.generation!=generation||!self.projected_host_dual_current(owner,dual){return None;}
+            let primary=self.graph_images.get(&dual_key)?;
+            let second=self.graph_images.get(&format!("runtime:sprite-mode5-dual:{owner}:secondary"))?;
+            if [primary.width,primary.height]!=dual.dimensions||[second.width,second.height]!=dual.dimensions{return None;}
+            (dual_key.as_str(),RuntimeClipRect{x:0.0,y:0.0,width:primary.width as f32,height:primary.height as f32})
+        }else if state.native_source_level>0 {
+            if !self.projected_host_mip_current(owner,state.native_source_level){return None;}
+            let image=self.graph_images.get(&mip_key)?;
+            (mip_key.as_str(),RuntimeClipRect{x:0.0,y:0.0,width:image.width as f32,height:image.height as f32})
+        }else{self.resource_image_region(bitmap)?};
+        let source_extent=if let Some(extent)=state.native_deform_extent{
+            let table=self.graph_images.get(&format!("runtime:sprite-mode5-deform:{owner}"))?;
+            if table.width!=1||table.height!=region.height as u32||extent[1]!=table.height||
+                !(region.width as u32..=8192).contains(&extent[0]){return None;}
+            extent.map(|v|v as i32)
+        }else{[item.src_width as i32,item.src_height as i32]};
+        let layer=self.graph_layers.get(&owner)?;
+        if key!=item.key||layer.owner_object!=Some(owner)||layer.target_surface.is_some()||layer.opacity!=1.0
+            ||[item.src_x,item.src_y,item.src_width,item.src_height]!=[region.x,region.y,region.width,region.height]
+            ||raster.source_extent!=source_extent
+            ||properties.named_properties.get("mode5-origin-offset-x")!=Some(&raster.origin[0])
+            ||properties.named_properties.get("mode5-origin-offset-y")!=Some(&raster.origin[1])
+            ||[item.width,item.height]!=raster.extent.map(|v|v as f32)
+            ||item.rotation_degrees!=if exact_extent{0.0}else{layer.rotation_degrees}
+        {return None;}
+        self.native_rgbx_parameter(item).is_some().then_some(raster)
+    }
+
+    /// 42AE6F / 42AC07 plain or exact mode2 identity source2. The
+    /// first active slot writes its separate format2 allocation, then
+    /// all others operate in place. Source1->format2 mismatch and the
+    /// first nonzero black fade are not deterministic recovered paths.
+    fn native_plain_color_filter_raster(&self,item:&RuntimeGraphDrawItem)->Option<graph::NativeFixed16Raster>{
+        let owner=item.owner_object?;
+        let filters=self.native_sprite_color_filters(owner);
+        if !self.native_host_plan_enabled||!self.native_renderer_bgi_16562||filters.is_empty()
+            ||!native_sprite_filters::NativeColorFilterPacket::valid(&filters)
+            ||!Self::native_plain_filter_initializer(&filters)
+            ||!matches!(self.graph90_sprite_mode(owner),Some(0|2|3|5))||!self.sprite_uses_plain_bitmap_draw(owner)
+            ||!self.graph_object_is_drawable(owner)||self.display_tree.kind(owner)!=Some(NativeDisplayKind::Sprite)
+            ||item.hit_id!=owner||!matches!(item.blend_mode,0|1|0x20|2|3|4|5|6|7|8|9|0x21..=0x27|0x40|0x41|0x80|0xc0|0xc1|0xf0|0xff)
+            ||item.rotation_degrees!=0.0||item.destination_quad.is_some()
+            ||item.width!=item.src_width||item.height!=item.src_height
+            ||![item.x,item.y].iter().all(|v|v.is_finite()&&v.fract()==0.0&&(-8192.0..=8192.0).contains(v))
+            ||![item.width,item.height].iter().all(|v|v.is_finite()&&v.fract()==0.0&&(1.0..=8192.0).contains(v))
+            ||![item.src_x,item.src_y].iter().all(|v|v.is_finite()&&v.fract()==0.0&&*v>=0.0)
+            ||item.clip.is_some_and(|clip|![clip.x,clip.y,clip.width,clip.height].iter().all(|v|v.is_finite()&&v.fract()==0.0))
+            ||self.native_filters.contains_key(&owner)
+            ||(self.native_sprite_masks.contains_key(&owner)&&self.graph90_sprite_mode(owner)!=Some(3))||self.aux_masked_sprites.contains_key(&owner)||self.linked_sprite_draws.contains_key(&owner)
+        {return None;}
+        let properties=self.graph_object_properties.get(&owner)?;
+        let bitmap=properties.format_resource?;
+        let format=*self.bitmap_formats.get(&bitmap)?;
+        let (key,region)=self.resource_image_region(bitmap)?;
+        let layer=self.graph_layers.get(&owner)?;
+        if properties.aux_resource.is_some()||format!=2||item.ignore_source_alpha
+            ||(self.graph90_sprite_mode(owner)==Some(0)&&properties.mode0_primary_generation!=Some(self.graph_resources.get(&bitmap)?.generation))
+            ||layer.key!=key||item.key!=key||layer.owner_object!=Some(owner)
+            ||layer.target_surface.is_some()||layer.opacity!=1.0||layer.scale_x!=1.0||layer.scale_y!=1.0
+            ||[item.src_x,item.src_y,item.src_width,item.src_height]!=[region.x,region.y,region.width,region.height]
+            ||self.native_rgbx_parameter(item).is_none(){return None;}
+        let extent=[item.width as i32,item.height as i32];
+        Some(graph::NativeFixed16Raster{origin:[0;2],extent,source_extent:extent,display_fraction_q16:[0;2],
+            pivot_q16:[0;2],rotation:0,scales:[65536;2],bilinear_q4:false})
+    }
+
+    fn native_sprite_fixed16_raster(&self,item:&RuntimeGraphDrawItem,exact_extent:bool)->Option<graph::NativeFixed16Raster>{
+        if let Some(plain)=self.native_plain_color_filter_raster(item){return Some(plain);}
+        match self.graph90_sprite_mode(item.owner_object?) {
+            Some(2)=>self.native_mode2_raster(item,exact_extent),
+            Some(5)=>self.native_mode5_raster(item,exact_extent),
+            _=>None,
+        }
+    }
+    fn native_sprite_fixed16_sample(&self,item:&RuntimeGraphDrawItem,exact_extent:bool)->Option<crate::render::shared::NativeRgbxFixed16Sample>{
+        let plain=self.native_plain_color_filter_raster(item);
+        let raster=plain.or_else(||self.native_sprite_fixed16_raster(item,exact_extent))?;
+        let w=if exact_extent{item.width}else{raster.extent[0] as f32};
+        let h=if exact_extent{item.height}else{raster.extent[1] as f32};
+        let mut clipped=RuntimeClipRect{x:item.x,y:item.y,width:w,height:h}.intersection(
+            RuntimeClipRect{x:0.0,y:0.0,width:self.screen_width as f32,height:self.screen_height as f32});
+        if let Some(clip)=item.clip{clipped=clipped.intersection(clip);}
+        let dest=if clipped.width<=0.0||clipped.height<=0.0{[0;4]}
+            else{[clipped.x as i32,clipped.y as i32,clipped.width as i32,clipped.height as i32]};
+        let source_format=if item.ignore_source_alpha{1}else{2};
+        let has_filters=item.owner_object.is_some_and(|owner|!self.native_sprite_color_filters(owner).is_empty());
+        let mut sampled=raster.sample([item.x as i32,item.y as i32],dest,source_format,
+            !has_filters&&source_format==2&&matches!(item.blend_mode,0|1|0x20))?;
+        if plain.is_some(){sampled.kind=crate::render::shared::NativeFixed16Kind::SpritePlainColorFilter;}
+        Some(sampled)
+    }
+
+    fn is_legacy_rgbx_draw(&self, item: &RuntimeGraphDrawItem) -> bool {
+        if self.native_sprite_fixed16_sample(item,true).is_some(){return true;}
+        if !matches!(item.blend_mode,0|1|0x20|2|3|4|5|6|7|8|9|0x21..=0x27|0x40|0x41|0x80|0xc0|0xc1|0xf0|0xff) || item.rotation_degrees != 0.0
+            || item.destination_quad.is_some() || item.width != item.src_width
+            || item.height != item.src_height || item.width <= 0.0 || item.height <= 0.0
+            || ![item.x, item.y, item.width, item.height, item.src_x, item.src_y]
+                .iter().all(|value| value.is_finite() && value.fract() == 0.0)
+            || item.clip.is_some_and(|c| ![c.x,c.y,c.width,c.height]
+                .iter().all(|v| v.is_finite() && v.fract() == 0.0))
+            || !(0.0..=1.0).contains(&item.opacity) || (item.opacity * 256.0).fract() != 0.0
+        { return false; }
+        let Some(owner) = item.owner_object else { return false; };
+        if matches!(self.display_tree.kind(owner),Some(NativeDisplayKind::BackB|NativeDisplayKind::BackF)) {
+            // BackB uses secondary raw128 p0 then F0 (or C0/C1 sentinel).
+            // Unmasked BackF uses the clipped wrapper: normal pair
+            // secondary raw128 p0 and primary raw1, or direct sentinel
+            // raw C0/C1/128. Masked composition is a different operation.
+            let Some(background)=self.graph_object_properties.get(&owner).and_then(|p|p.background) else {return false;};
+            let backf=match background.class {
+                NativeBackgroundClass::BackB=>None,
+                NativeBackgroundClass::BackF=>{
+                    let Some(state)=background.backf else {return false;};
+                    if let Some((mask,_))=state.mask_resource_binding {
+                        // Native masked BackF still copies its actual secondary first.
+                        // Only the primary uses the specialized format-3 operation.
+                        if !self.native_host_plan_enabled||item.blend_mode!=0x80||self.bitmap_formats.get(&mask)!=Some(&3) {return false;}
+                    }
+                    Some(state)
+                }
+                _=>return false,
+            };
+            if background.class.display_kind()!=self.display_tree.kind(owner).unwrap()
+                || background.active==0 || !self.graph_object_is_drawable(owner)
+                || !background.resources_are_current(|id|self.graph_resources.get(&id).map(|r|r.generation))
+            {return false;}
+            let has_secondary=matches!(background.secondary_resource_binding,Some(NativeBackgroundSecondaryResource::Bitmap{..}));
+            let (layer_id,bitmap,position)=if item.blend_mode==0x80&&has_secondary {
+                let Some(NativeBackgroundSecondaryResource::Bitmap{handle,..})=background.secondary_resource_binding else {return false;};
+                let (id,position)=backf.map_or((BACK_B_SECONDARY_LAYER_ID,(0,0)),|state|
+                    (BACK_F_SECONDARY_LAYER_ID,(state.secondary_x,state.secondary_y)));
+                (id,handle,position)
+            } else {
+                let mode=match background.secondary_resource_binding {
+                    Some(NativeBackgroundSecondaryResource::Sentinel(0x7000))=>0xc0,
+                    Some(NativeBackgroundSecondaryResource::Sentinel(0x7001))=>0xc1,
+                    Some(NativeBackgroundSecondaryResource::Bitmap{..})=>if backf.is_some(){1}else{0xf0},
+                    Some(NativeBackgroundSecondaryResource::Sentinel(0x7fff|-1)) if backf.is_some()=>{
+                        if self.graph_object_properties[&owner].transparency_parameter()==0 {0x80}else{0xc0}
+                    }
+                    _=>return false,
+                };
+                if item.blend_mode!=mode {return false;}
+                let Some((handle,_))=background.resource_binding else {return false;};
+                let position=if backf.is_some() {
+                    let Some(position)=background.integer_position() else {return false;};
+                    position
+                }else{(0,0)};
+                (owner,handle,position)
+            };
+            if item.x!=-(position.0 as f32)||item.y!=-(position.1 as f32) {return false;}
+            let Some(layer)=self.graph_layers.get(&layer_id) else {return false;};
+            let Some((key,region))=self.resource_image_region(bitmap) else {return false;};
+            return layer.owner_object==Some(owner)
+                && layer.target_surface.is_none() && layer.opacity==1.0
+                && layer.scale_x==1.0 && layer.scale_y==1.0
+                && !self.native_filters.contains_key(&layer_id)
+                && !self.native_sprite_masks.contains_key(&layer_id)
+                && !self.aux_masked_sprites.contains_key(&layer_id)
+                && self.bitmap_formats.get(&bitmap)==Some(&if item.ignore_source_alpha {1}else{2})
+                && key==item.key && layer.key==item.key
+                && item.src_x==region.x && item.src_y==region.y
+                && item.src_width==region.width && item.src_height==region.height;
+        }
+        if self.display_tree.kind(owner) == Some(NativeDisplayKind::Window) {
+            // push_surface_draw_items retains the actual window buffer's
+            // resource, integer viewport crop, clip and quantized global *
+            // own opacity. Do not accidentally admit its text or controls.
+            return self.graph_surfaces.get(&owner).is_some_and(|surface| {
+                if self.direct_native_window_buffer(surface) {
+                    let Some((key,region))=self.resource_image_region(owner) else{return false;};
+                    let (x,y)=self.surface_world_position(owner);
+                    let vx=surface.viewport_x.max(0.0);let vy=surface.viewport_y.max(0.0);
+                    let w=surface.viewport_width.min(region.width-vx).max(0.0);
+                    let h=surface.viewport_height.min(region.height-vy).max(0.0);
+                    return !item.ignore_source_alpha&&key==item.key&&item.x==x&&item.y==y
+                        &&item.src_x==region.x+vx&&item.src_y==region.y+vy&&item.src_width==w&&item.src_height==h
+                        &&self.graph_object_properties.get(&owner).is_some_and(|p|(0..=256).contains(&p.alpha_parameter()));
+                }
+                // Preserve prior source-backed plain 0/1/20 contexts. New
+                // selectors do not inherit this broader historical route.
+                matches!(item.blend_mode,0|1|0x20)&&surface.display_attached&&surface.parent_surface.is_none()
+                    &&surface.resource_id.is_some_and(|bitmap| {
+                        let format=self.bitmap_formats.get(&bitmap).copied()
+                            .or_else(||(bitmap==owner).then_some(surface.own_buffer_format).flatten());
+                        format==Some(if item.ignore_source_alpha{1}else{2})
+                            &&self.resolve_resource_key(bitmap).is_some_and(|key|key==item.key)
+                    })
+            });
+        }
+        let Some(layer) = self.graph_layers.get(&owner) else { return false; };
+        if self.display_tree.kind(owner) != Some(NativeDisplayKind::Sprite)
+            || (matches!(item.blend_mode,2|3|4|5|6|7|8|9|0x21..=0x27|0x40|0x41|0x80|0xc0|0xc1|0xf0|0xff)
+                && (!self.graph_object_is_drawable(owner)||layer.opacity!=1.0))
+            || layer.target_surface.is_some() || layer.scale_x != 1.0 || layer.scale_y != 1.0
+            || (self.native_sprite_masks.contains_key(&owner)&&!self.sprite_uses_plain_bitmap_draw(owner))
+            || self.aux_masked_sprites.contains_key(&owner)
+            || self.native_filters.contains_key(&owner)
+        { return false; }
+        let expected_format = if item.ignore_source_alpha {1} else {2};
+        self.sprite_uses_plain_bitmap_draw(owner)&&self.graph_object_properties.get(&owner).and_then(|p|p.format_resource)
+            .is_some_and(|bitmap|self.bitmap_formats.get(&bitmap)==Some(&expected_format)
+                &&self.resolve_resource_key(bitmap).is_some_and(|key|key==item.key))
+    }
+
+    /// Current original plain Sprite source2 dispatch 42AED6
+    /// and current own-format2 Window Draw 42FF80 use the same raw
+    /// router; BackN Draw423CE0 uses it with literal raw80/p0.
+    /// BackB421800 and BackF42287A/422903/42292D use it for exact
+    /// generation-qualified native source roles, including masked secondary.
+    /// Private/child surfaces, specialized masked primary, other backgrounds and
+    /// projected two-source direct branches are independently qualified.
+    fn current_native_plain_argb_draw(&self,item:&RuntimeGraphDrawItem)->bool{
+        let Some(owner)=item.owner_object else{return false;};
+        if !self.native_host_plan_enabled||!self.native_renderer_bgi_16562||item.ignore_source_alpha{return false;}
+        if self.display_tree.kind(owner)==Some(NativeDisplayKind::Window){
+            return self.graph_surfaces.get(&owner).is_some_and(|surface|self.direct_native_window_buffer(surface))
+                &&self.is_legacy_rgbx_draw(item)&&self.native_rgbx_parameter_draw(item).is_some();
+        }
+        if self.display_tree.kind(owner)==Some(NativeDisplayKind::BackN){
+            return self.direct_background_copy_source_format(item)==Some(2);
+        }
+        if matches!(self.display_tree.kind(owner),Some(NativeDisplayKind::BackB|NativeDisplayKind::BackF)){
+            return self.current_native_direct_back_pair_draw(item);
+        }
+        if !matches!(self.graph90_sprite_mode(owner),Some(0|2|3|5))||!self.sprite_uses_plain_bitmap_draw(owner)
+            ||!self.native_sprite_color_filters(owner).is_empty()||!self.is_legacy_rgbx_draw(item)
+            ||(self.native_sprite_masks.contains_key(&owner)&&self.graph90_sprite_mode(owner)!=Some(3))||self.aux_masked_sprites.contains_key(&owner)
+            ||self.linked_sprite_draws.contains_key(&owner){return false;}
+        let Some(properties)=self.graph_object_properties.get(&owner) else{return false;};
+        let Some(bitmap)=properties.format_resource else{return false;};
+        properties.aux_resource.is_none()&&self.native_rgbx_parameter(item).is_some()
+            &&(self.graph90_sprite_mode(owner)!=Some(0)||properties.mode0_primary_generation==self.graph_resources.get(&bitmap).map(|r|r.generation))
+    }
+
+    fn current_plain_aux_route(&self,owner:i32)->bool{
+        self.native_host_plan_enabled&&self.native_renderer_bgi_16562&&self.graph90_sprite_mode(owner)==Some(0)
+            &&self.graph_object_properties.get(&owner).is_some_and(|p|p.aux_resource.is_some())
+    }
+    fn current_plain_aux_stale(&self,owner:i32)->bool{
+        self.current_plain_aux_route(owner)&&self.graph_object_properties.get(&owner).is_some_and(|p|
+            p.aux_native_generation.is_some()&&p.aux_resource.and_then(|id|self.graph_resources.get(&id)).map(|r|r.generation)!=p.aux_native_generation)
+    }
+    fn current_plain_aux_mask(&self,item:&RuntimeGraphDrawItem)->Option<graph::NativePlainAuxMask>{
+        let owner=item.owner_object?;
+        if !self.current_plain_aux_route(owner)||self.current_plain_aux_stale(owner)||!self.graph_object_is_drawable(owner)
+            ||self.display_tree.kind(owner)!=Some(NativeDisplayKind::Sprite)||self.display_tree.parent(owner).is_some()
+            ||self.linked_sprite_draws.contains_key(&owner)||self.native_filters.contains_key(&owner)||self.native_sprite_masks.contains_key(&owner)
+            ||item.hit_id!=owner||item.rotation_degrees!=0.0||item.destination_quad.is_some()
+            ||!matches!(item.blend_mode,0|1|0x20|2|3|4|5|6|7|8|9|0x21..=0x27|0x40|0x41|0x80|0xc0|0xc1|0xf0|0xff)
+            ||item.width!=item.src_width||item.height!=item.src_height
+            ||![item.x,item.y,item.width,item.height,item.src_x,item.src_y].iter().all(|v|v.is_finite()&&v.fract()==0.0&&(-8192.0..=8192.0).contains(v))
+            ||item.clip.is_some_and(|c|![c.x,c.y,c.width,c.height].iter().all(|v|v.is_finite()&&v.fract()==0.0))
+        {return None;}
+        let props=self.graph_object_properties.get(&owner)?;let source=props.format_resource?;let aux=props.aux_resource?;
+        let (sf,mf)=(*self.bitmap_formats.get(&source)?,*self.bitmap_formats.get(&aux)?);
+        if !matches!(sf,1|2)||!matches!(mf,2|3)||item.ignore_source_alpha!=(sf==1)
+            ||props.mode0_primary_generation!=Some(self.graph_resources.get(&source)?.generation)
+            ||props.aux_native_generation!=Some(self.graph_resources.get(&aux)?.generation){return None;}
+        let (source_key,source_region)=self.resource_image_region(source)?;let (mask_key,mask_region)=self.resource_image_region(aux)?;
+        let layer=self.graph_layers.get(&owner)?;
+        if source_key!=item.key||source_key==mask_key||layer.key!=source_key||layer.owner_object!=Some(owner)||layer.target_surface.is_some()||layer.scale_x!=1.0||layer.scale_y!=1.0||layer.opacity!=1.0
+            ||[item.src_x,item.src_y,item.src_width,item.src_height]!=[source_region.x,source_region.y,source_region.width,source_region.height]
+            ||![mask_region.x,mask_region.y,mask_region.width,mask_region.height].iter().all(|v|v.is_finite()&&v.fract()==0.0&&*v>=0.0)
+            ||!native_sprite_filters::NativeColorFilterPacket::valid(&self.native_sprite_color_filters(owner)){return None;}
+        let parameter=self.native_rgbx_parameter(item)?;
+        if matches!(item.blend_mode,0x40|0x41|0xff)&&!(0..=256).contains(&props.alpha_parameter()){return None;}
+        let mut dst=RuntimeClipRect{x:item.x,y:item.y,width:item.width,height:item.height}.intersection(RuntimeClipRect{x:0.0,y:0.0,width:self.screen_width as f32,height:self.screen_height as f32});
+        if let Some(c)=item.clip{dst=dst.intersection(c);}
+        let source=RuntimeClipRect{x:item.src_x+dst.x-item.x,y:item.src_y+dst.y-item.y,width:dst.width,height:dst.height};
+        // 409C00 clips the mask descriptor. The copied temporary retains its
+        // full extent: pixels beyond the smaller mask at right/bottom stay
+        // unchanged. A completely disjoint mask instead skips the draw.
+        let mask=dst.intersection(RuntimeClipRect{x:0.0,y:0.0,width:mask_region.width,height:mask_region.height});
+        let mask=RuntimeClipRect{x:mask_region.x+mask.x,y:mask_region.y+mask.y,width:mask.width,height:mask.height};
+        Some(graph::NativePlainAuxMask{owner,key:mask_key.to_owned(),source_format:sf as u8,mask_format:mf as u8,parameter,destination:dst,source,mask})
+    }
+
+    fn current_native_direct_back_pair_draw(&self,item:&RuntimeGraphDrawItem)->bool{
+        let Some(owner)=item.owner_object else{return false;};
+        if !self.native_host_plan_enabled||!self.native_renderer_bgi_16562
+            ||!matches!(self.display_tree.kind(owner),Some(NativeDisplayKind::BackB|NativeDisplayKind::BackF)){return false;}
+        // Current 42287A and 422903 both copy the actual secondary via
+        // 40B0F0 raw80/p0/option1. The specialized masked primary is
+        // a different callback (4186E0): never classify it from aliasing
+        // source keys. is_legacy_rgbx_draw proves the role and generations.
+        let Some(background)=self.graph_object_properties.get(&owner).and_then(|p|p.background) else{return false;};
+        let masked=background.backf.is_some_and(|state|state.mask_resource_binding.is_some());
+        (!masked||item.blend_mode==0x80&&matches!(background.secondary_resource_binding,Some(NativeBackgroundSecondaryResource::Bitmap{..})))
+            &&self.is_legacy_rgbx_draw(item)&&self.native_rgbx_parameter_draw(item).is_some()
+    }
+
+    /// Sprite mode 1, raw 0/1/20, with no mask/filter calls the direct
+    /// two-ARGB-source RGBX kernel. Its premultiply/mix/over arithmetic is
+    /// *not* the same as a rounded private cache followed by a normal blit.
+    /// Other transition branches stay unrecovered, rather than reusing this.
+    fn direct_backf_mask_sources(&self,item:&RuntimeGraphDrawItem)->Option<graph::DirectBackfMaskSources> {
+        let owner=item.owner_object?;
+        if !self.native_host_plan_enabled||item.blend_mode!=1||self.display_tree.kind(owner)!=Some(NativeDisplayKind::BackF)
+            ||item.opacity!=1.0||item.rotation_degrees!=0.0||item.destination_quad.is_some()
+            ||![item.x,item.y,item.width,item.height,item.src_x,item.src_y].iter().all(|v|v.is_finite()&&v.fract()==0.0)
+            ||item.width!=item.src_width||item.height!=item.src_height
+            ||item.clip.is_some_and(|clip|![clip.x,clip.y,clip.width,clip.height].iter().all(|v|v.is_finite()&&v.fract()==0.0))
+        {return None;}
+        let properties=self.graph_object_properties.get(&owner)?;
+        let background=properties.background?;
+        let state=background.backf?;
+        let (bitmap,_)=background.resource_binding?;
+        let (mask,_)=state.mask_resource_binding?;
+        if background.class!=NativeBackgroundClass::BackF||background.active==0||!self.graph_object_is_drawable(owner)
+            ||!background.resources_are_current(|id|self.graph_resources.get(&id).map(|r|r.generation))
+            || self.bitmap_formats.get(&mask)!=Some(&3) {return None;}
+        let source_format=*self.bitmap_formats.get(&bitmap)?;
+        if !matches!(source_format,1|2)||item.ignore_source_alpha!=(source_format==1) {return None;}
+        let layer=self.graph_layers.get(&owner)?;
+        let (primary_key,primary)=self.resource_image_region(bitmap)?;
+        let (mask_key,mask_region)=self.resource_image_region(mask)?;
+        let (x,y)=background.integer_position()?;
+        if item.x!=-(x as f32)||item.y!=-(y as f32)||layer.key!=primary_key||item.key!=primary_key
+            ||layer.owner_object!=Some(owner)||layer.target_surface.is_some()||layer.scale_x!=1.0||layer.scale_y!=1.0||layer.opacity!=1.0
+            ||self.native_filters.contains_key(&owner)||self.native_sprite_masks.contains_key(&owner)||self.aux_masked_sprites.contains_key(&owner)
+            ||item.src_x!=primary.x||item.src_y!=primary.y||item.src_width!=primary.width||item.src_height!=primary.height
+            ||![mask_region.x,mask_region.y,mask_region.width,mask_region.height].iter().all(|v|v.is_finite()&&v.fract()==0.0)
+        {return None;}
+        let transparency=properties.transparency_parameter();
+        let control=Self::graph90_backf_mask_control_value(properties,state);
+        if !(0..=256).contains(&transparency)||!(0..=256).contains(&control) {return None;}
+        // The mask's draw origin is the destination, not primary position:
+        // the 4186E0 flag=1 branch intersects destination, primary and mask
+        // descriptors before the specialized format-3 kernel runs.
+        let destination=RuntimeClipRect{x:item.x,y:item.y,width:item.width,height:item.height}
+            .intersection(RuntimeClipRect{x:0.0,y:0.0,width:mask_region.width,height:mask_region.height});
+        let primary_rect=RuntimeClipRect{x:primary.x+destination.x-item.x,y:primary.y+destination.y-item.y,
+            width:destination.width,height:destination.height};
+        let mask_rect=RuntimeClipRect{x:mask_region.x+destination.x,y:mask_region.y+destination.y,
+            width:destination.width,height:destination.height};
+        Some(graph::DirectBackfMaskSources{mask_key:mask_key.to_owned(),mask_rect,primary_rect,destination,source_format,
+            parameter:state.mask_parameter,transparency,control})
+    }
+
+    fn refresh_native_transition_sources(&mut self){
+        if !self.native_host_plan_enabled{return;}
+        let changed=self.graph_transition_nodes.iter().filter_map(|(&owner,transition)|{
+            if !self.native_transition_bindings_current(owner){return None;}
+            let (key,region)=self.resource_image_region(transition.primary_resource)?;
+            let layer=self.graph_layers.get(&owner)?;
+            (layer.key!=key||layer.src_x!=region.x||layer.src_y!=region.y||layer.width!=region.width||layer.height!=region.height).then_some(owner)
+        }).collect::<Vec<_>>();
+        for owner in changed{self.update_transition_node_image(owner);}
+    }
+
+    fn native_transition_bindings_current(&self,owner:i32)->bool{
+        self.graph_transition_nodes.get(&owner).is_none_or(|transition|transition.native_generations.is_none_or(|generations|
+            [transition.primary_resource,transition.secondary_resource].iter().zip(generations)
+                .all(|(id,generation)|self.graph_resources.get(id).is_some_and(|r|r.generation==generation))))
+    }
+
+    fn native_mode5_identity_current(&self,owner:i32)->bool{
+        self.native_host_plan_enabled&&self.native_renderer_bgi_16562&&self.graph90_sprite_mode(owner)==Some(5)
+            &&self.graph_mode5_render_states.get(&owner).is_some_and(|state|state.native_identity
+                &&state.native_source_generation.is_some()&&state.native_source_generation==self.graph_resources.get(&state.display_resource).map(|r|r.generation)
+                &&state.native_identity_dual.is_none_or(|(id,generation,..)|self.graph_resources.get(&id).is_some_and(|r|r.generation==generation)))
+            &&self.projected_bindings_current(owner)
+    }
+
+    fn native_mode1_route(&self,owner:i32)->bool{
+        self.graph90_sprite_mode(owner)==Some(1)||self.graph_mode5_render_states.get(&owner).is_some_and(|state|state.native_identity&&state.native_identity_dual.is_some())
+    }
+
+    // The identity mode5 draw uses the actual live source/mix, never its
+    // retained transform-cache snapshots. Keep the same typed consumer
+    // and scene stamp as mode1; the authored mode5 state is not rewritten.
+    fn native_mode1_render_transition(&self,owner:i32)->Option<graph::RuntimeGraphTransitionNode>{
+        if self.graph90_sprite_mode(owner)==Some(1){return self.graph_transition_nodes.get(&owner).copied();}
+        let state=self.graph_mode5_render_states.get(&owner)?;
+        if !state.native_identity{return None;}
+        let (secondary,generation,mix,profile)=state.native_identity_dual?;
+        let properties=self.graph_object_properties.get(&owner)?;
+        Some(graph::RuntimeGraphTransitionNode{primary_resource:state.display_resource,secondary_resource:secondary,
+            alpha_multiplier:i32::from(mix),alpha_parameter:properties.alpha_parameter(),render_priority:properties.native.priority as i32,
+            blend_selector:*properties.named_properties.get("mode5-secondary-parameter")?,materialized_format:None,
+            native_generations:Some([state.native_source_generation?,generation]),native_dual_profile:Some(profile)})
+    }
+
+    /// Original 42AEF9 unfiltered main-display mode1. Raw 0/1/20
+    /// enters 40CE20 even when it refuses non-format2 inputs; other
+    /// selectors use the same-format intermediate 40D1D0.
+    fn native_mode1_sources(&self,item:&RuntimeGraphDrawItem)->Option<graph::NativeMode1Sources>{
+        let owner=item.owner_object?;
+        if !self.native_host_plan_enabled||self.display_tree.kind(owner)!=Some(NativeDisplayKind::Sprite)
+            ||!self.native_mode1_route(owner)||item.hit_id!=owner
+            ||(if self.graph90_sprite_mode(owner)==Some(5){!self.native_mode5_identity_current(owner)}else{!self.native_transition_bindings_current(owner)})
+            ||item.rotation_degrees!=0.0||item.destination_quad.is_some()
+            ||item.width!=item.src_width||item.height!=item.src_height||item.width<=0.0||item.height<=0.0
+            ||![item.x,item.y,item.width,item.height,item.src_x,item.src_y].iter().all(|v|v.is_finite()&&v.fract()==0.0)
+            ||item.clip.is_some_and(|c|![c.x,c.y,c.width,c.height].iter().all(|v|v.is_finite()&&v.fract()==0.0))
+            ||self.native_sprite_masks.contains_key(&owner)||self.aux_masked_sprites.contains_key(&owner)
+            ||self.native_filters.contains_key(&owner)||self.native_sprite_filtered_draws.contains_key(&owner)
+            ||self.linked_sprite_draws.contains_key(&owner){return None;}
+        let layer=self.graph_layers.get(&owner)?;
+        let properties=self.graph_object_properties.get(&owner)?;
+        if layer.target_surface.is_some()||layer.opacity!=1.0||layer.scale_x!=1.0||layer.scale_y!=1.0
+            ||properties.aux_resource.is_some(){return None;}
+        let filters=self.native_sprite_color_filters(owner);
+        if !filters.is_empty()&&(!self.native_renderer_bgi_16562||!native_sprite_filters::NativeColorFilterPacket::valid(&filters)){
+            return None;
+        }
+        let transition=self.native_mode1_render_transition(owner)?;
+        if transition.native_generations.is_none()||!matches!(transition.blend_selector,-1..=3)||!(0..=256).contains(&transition.alpha_multiplier){return None;}
+        let (primary_key,primary_rect)=self.resource_image_region(transition.primary_resource)?;
+        let (secondary_key,secondary_rect)=self.resource_image_region(transition.secondary_resource)?;
+        let sf=*self.bitmap_formats.get(&transition.primary_resource)?;
+        let tf=*self.bitmap_formats.get(&transition.secondary_resource)?;
+        if !matches!(sf,1|2)||!matches!(tf,1|2)||item.ignore_source_alpha!=(sf==1)||item.key!=primary_key
+            ||item.src_x!=primary_rect.x||item.src_y!=primary_rect.y
+            ||[primary_rect,secondary_rect].iter().any(|r|r.width!=item.width||r.height!=item.height
+                ||![r.x,r.y].iter().all(|v|v.is_finite()&&v.fract()==0.0)){return None;}
+        let parameter=self.native_rgbx_parameter(item)?;
+        let kind=if filters.is_empty()&&matches!(item.blend_mode,0|1|0x20){
+            if sf==2&&tf==2{graph::NativeTransitionKind::DirectArgb}else{graph::NativeTransitionKind::DirectNoop}
+        }else if matches!(item.blend_mode,0|1|0x20|2|3|4|5|6|7|8|9|0x21..=0x27|0x40|0x41|0x80|0xc0|0xc1|0xf0|0xff){
+            if sf==1&&tf==1&&!(item.blend_mode==0xff&&parameter==3){graph::NativeTransitionKind::RgbCache}
+            else if sf==2&&tf==2{
+                let profile=transition.native_dual_profile?;
+                if profile.source_format()!=2||!self.host_projected_dual_profile_current(profile){return None;}
+                graph::NativeTransitionKind::ArgbCache{profile}
+            }else{return None;}
+        }else{return None;};
+        Some(graph::NativeMode1Sources {primary_key:primary_key.to_owned(),primary_rect,
+            secondary_key:secondary_key.to_owned(),secondary_rect,mix:transition.alpha_multiplier as u16,parameter,kind})
+    }
+
+    fn direct_rgbx_transition_sources(&self, item: &RuntimeGraphDrawItem) -> Option<graph::NativeMode1Sources> {
+        if self.native_host_plan_enabled{return self.native_mode1_sources(item).filter(|s|s.kind==graph::NativeTransitionKind::DirectArgb);}
+        let owner = item.owner_object?;
+        if self.display_tree.kind(owner)!=Some(NativeDisplayKind::Sprite)
+            || self.graph90_sprite_mode(owner)!=Some(1) || !matches!(item.blend_mode,0|1|0x20)
+            || item.ignore_source_alpha || item.rotation_degrees!=0.0 || item.destination_quad.is_some()
+            || item.width!=item.src_width || item.height!=item.src_height || item.width<=0.0 || item.height<=0.0
+            || ![item.x,item.y,item.width,item.height,item.src_x,item.src_y].iter().all(|v|v.is_finite()&&v.fract()==0.0)
+            || item.clip.is_some_and(|c| ![c.x,c.y,c.width,c.height].iter().all(|v|v.is_finite()&&v.fract()==0.0))
+            || !(0.0..=1.0).contains(&item.opacity) || (item.opacity*256.0).fract()!=0.0
+            || self.native_sprite_masks.contains_key(&owner) || self.aux_masked_sprites.contains_key(&owner)
+            || self.native_filters.contains_key(&owner) || self.native_sprite_filtered_draws.contains_key(&owner)
+            || self.linked_sprite_draws.contains_key(&owner)
+        { return None; }
+        let layer=self.graph_layers.get(&owner)?;
+        let properties=self.graph_object_properties.get(&owner)?;
+        if layer.target_surface.is_some() || layer.scale_x!=1.0 || layer.scale_y!=1.0
+            || item.key!=layer.key || properties.properties.range(0x1100..=0x110f)
+                .any(|(_, &(packed,_))| ((packed as u32>>8)&255)!=0)
+        { return None; }
+        let transition=self.graph_transition_nodes.get(&owner)?;
+        if transition.materialized_format!=Some(2) || !matches!(transition.blend_selector,-1..=3)
+            || !(0..=256).contains(&transition.alpha_multiplier)
+        { return None; }
+        let (primary_key,primary_rect)=self.resource_image_region(transition.primary_resource)?;
+        let (secondary_key,secondary_rect)=self.resource_image_region(transition.secondary_resource)?;
+        if self.bitmap_formats.get(&transition.primary_resource)!=Some(&2)
+            || self.bitmap_formats.get(&transition.secondary_resource)!=Some(&2)
+            || [primary_rect,secondary_rect].iter().any(|r| r.width!=item.width||r.height!=item.height
+                || ![r.x,r.y,r.width,r.height].iter().all(|v|v.is_finite()&&v.fract()==0.0))
+        { return None; }
+        Some(graph::NativeMode1Sources { primary_key:primary_key.to_owned(), primary_rect,
+            secondary_key:secondary_key.to_owned(), secondary_rect, mix:transition.alpha_multiplier as u16, parameter:self.native_rgbx_parameter(item)?,kind:graph::NativeTransitionKind::DirectArgb })
     }
 
     fn graph_draw_items(&self) -> Vec<RuntimeGraphDrawItem> {
@@ -9430,9 +10375,63 @@ impl RuntimeTraceApi {
         self.push_surface_draw_items(&mut items);
         self.push_message_caret_draw_item(&mut items);
         let mut inactive_backgrounds = BTreeSet::new();
-        let mut backf_secondaries = Vec::new();
+        // Common native background Draw invokes the subclass only while
+        // active, and clears the actual target on missing/stale source. The
+        // strict BackN path must not vanish behind previously drawn siblings.
+        // Qualify the actual drawable owner even if its stale layer is gone.
+        if self.native_host_plan_enabled {
+            for (&owner,properties) in &self.graph_object_properties {
+                let Some(bg)=properties.background else{continue;};
+                if bg.class==NativeBackgroundClass::BackMl&&self.display_tree.kind(owner)==Some(NativeDisplayKind::BackMl){
+                    if self.object_enabled_for_layer(Some(owner))&&self.graph_layers.get(&owner).is_some_and(|l|l.enabled&&l.draw_enabled){
+                        let (width,height)=snapshot::runtime_frame_size(self);
+                        items.push(RuntimeGraphDrawItem{owner_object:Some(owner),key:native_background::BACK_INACTIVE_FILL_KEY.to_owned(),
+                            x:0.0,y:0.0,width:width as f32,height:height as f32,src_x:0.0,src_y:0.0,src_width:1.0,src_height:1.0,
+                            opacity:1.0,ignore_source_alpha:true,rotation_degrees:0.0,destination_quad:None,linear_sampling:false,clip:None,
+                            z:self.display_tree.effective_depth(owner,properties.native.priority as i32),blend_mode:0x80,
+                            order_serial:self.display_order_serial(owner,None),hit_id:owner});
+                    }
+                    continue;
+                }
+                let backn=bg.class==NativeBackgroundClass::BackN&&self.display_tree.kind(owner)==Some(NativeDisplayKind::BackN);
+                let backs=bg.class==NativeBackgroundClass::BackS&&self.display_tree.kind(owner)==Some(NativeDisplayKind::BackS);
+                let backrpl=bg.class==NativeBackgroundClass::BackRpl&&self.display_tree.kind(owner)==Some(NativeDisplayKind::BackRpl);
+                let direct_effect=matches!(bg.class,NativeBackgroundClass::BackD|NativeBackgroundClass::BackDst|NativeBackgroundClass::BackGrd|NativeBackgroundClass::BackStr|NativeBackgroundClass::BackRtt|NativeBackgroundClass::BackMsc)
+                    &&matches!(self.display_tree.kind(owner),Some(NativeDisplayKind::BackD|NativeDisplayKind::BackDst|NativeDisplayKind::BackGrd|NativeDisplayKind::BackStr|NativeDisplayKind::BackRtt|NativeDisplayKind::BackMsc));
+                if !(backn||backs||backrpl||direct_effect)||!self.object_enabled_for_layer(Some(owner)){continue;}
+                let valid=if direct_effect {self.native_background_effect_source(owner).is_some()}else if backs {
+                    bg.resources_are_current(|id|self.graph_resources.get(&id).map(|r|r.generation))
+                        &&bg.quad_resource_bindings.is_some_and(|roles|roles.into_iter().all(|(id,_)|self.resource_image_region(id).is_some()))
+                }else if backrpl {
+                    self.native_vm_effect_bindings_current(owner)
+                        &&properties.format_resource.is_some_and(|id|self.resource_image_region(id).is_some())
+                }else{bg.resource_binding.is_some_and(|(id,generation)|self.graph_resources.get(&id).is_some_and(|r|r.generation==generation)
+                    &&self.resource_image_region(id).is_some())};
+                if bg.active!=0&&valid{continue;}
+                inactive_backgrounds.insert(owner);
+                let (width,height)=snapshot::runtime_frame_size(self);
+                items.push(RuntimeGraphDrawItem{owner_object:Some(owner),key:native_background::BACK_INACTIVE_FILL_KEY.to_owned(),
+                    x:0.0,y:0.0,width:width as f32,height:height as f32,src_x:0.0,src_y:0.0,src_width:1.0,src_height:1.0,
+                    opacity:1.0,ignore_source_alpha:true,rotation_degrees:0.0,destination_quad:None,linear_sampling:false,clip:None,
+                    z:self.display_tree.effective_depth(owner,properties.native.priority as i32),blend_mode:0x80,
+                    order_serial:self.display_order_serial(owner,None),hit_id:owner});
+            }
+        }
+        let mut background_secondaries = Vec::new();
         for (layer_id, layer) in &self.graph_layers {
-            let is_link_mask = mask_owners.contains(&layer.owner_object.unwrap_or(*layer_id));
+            let owner=layer.owner_object.unwrap_or(*layer_id);
+            if self.native_host_plan_enabled&&self.display_tree.kind(owner)==Some(NativeDisplayKind::BackMl){continue;}
+            let is_link_mask = mask_owners.contains(&owner);
+            if self.native_host_plan_enabled&&self.native_renderer_bgi_16562&&self.graph90_sprite_mode(owner)==Some(0)
+                &&self.graph_object_properties.get(&owner).is_some_and(|p|p.mode0_primary_generation.is_some_and(|generation|
+                    p.format_resource.and_then(|bitmap|self.graph_resources.get(&bitmap)).is_none_or(|r|r.generation!=generation))) {
+                continue;
+            }
+            if self.native_host_plan_enabled&&self.graph90_sprite_mode(owner)==Some(2)
+                &&self.graph_object_properties.get(&owner).is_some_and(|p|p.mode2_primary_generation.is_some_and(|generation|
+                    p.format_resource.and_then(|bitmap|self.graph_resources.get(&bitmap)).is_none_or(|r|r.generation!=generation))) {
+                continue;
+            }
             if !is_link_mask && !self.should_draw_graph_layer(*layer_id, layer) {
                 continue;
             }
@@ -9440,6 +10439,8 @@ impl RuntimeTraceApi {
                 .owner_object
                 .and_then(|object| self.graph_object_properties.get(&object))
                 .and_then(|properties| properties.background);
+            if self.native_host_plan_enabled && owner_background.is_some_and(|b|matches!(b.class,NativeBackgroundClass::BackN|NativeBackgroundClass::BackS|NativeBackgroundClass::BackRpl|NativeBackgroundClass::BackD|NativeBackgroundClass::BackDst|NativeBackgroundClass::BackGrd|NativeBackgroundClass::BackStr|NativeBackgroundClass::BackRtt|NativeBackgroundClass::BackMsc))
+                &&layer.owner_object.is_some_and(|owner|inactive_backgrounds.contains(&owner)){continue;}
             // CDspObjBack draw (sub_41C340) with +0x138 == 0 clears the
             // target to black instead of drawing any content layer.
             if let (Some(background), Some(object)) = (owner_background, layer.owner_object)
@@ -9479,6 +10480,11 @@ impl RuntimeTraceApi {
             let backf_secondary = *layer_id == BACK_F_SECONDARY_LAYER_ID
                 && owner_background
                     .is_some_and(|background| background.class == NativeBackgroundClass::BackF);
+            let backf_sentinel_solid=backf_secondary&&owner_background.is_some_and(|b|
+                matches!(b.secondary_resource_binding,Some(NativeBackgroundSecondaryResource::Sentinel(0x7000|0x7001))));
+            if backf_sentinel_solid && layer.owner_object.and_then(|owner|self.native_backf_sentinel(owner))
+                .is_some_and(|(background,_)|!self.native_backf_sentinel_needs_fill(background))
+            {continue;}
             let object_opacity = if backb_secondary
                 || backf_secondary
                 || (self.native_filters.contains_key(layer_id)
@@ -9494,10 +10500,13 @@ impl RuntimeTraceApi {
             let owner_properties = layer
                 .owner_object
                 .and_then(|object| self.graph_object_properties.get(&object));
+            let raw_backrpl=self.native_host_plan_enabled&&owner_background.is_some_and(|b|b.class==NativeBackgroundClass::BackRpl);
+            let raw_direct_effect=self.native_host_plan_enabled&&owner_background.is_some_and(|b|matches!(b.class,NativeBackgroundClass::BackD|NativeBackgroundClass::BackDst|NativeBackgroundClass::BackGrd|NativeBackgroundClass::BackStr|NativeBackgroundClass::BackRtt|NativeBackgroundClass::BackMsc));
             let node_opacity = node_properties
                 .map(RuntimeGraphObjectProperties::opacity)
                 .unwrap_or(1.0);
             let (blend_mode, node_opacity) = match owner_background {
+                Some(background) if matches!(background.class,NativeBackgroundClass::BackN|NativeBackgroundClass::BackS|NativeBackgroundClass::BackRpl|NativeBackgroundClass::BackD|NativeBackgroundClass::BackDst|NativeBackgroundClass::BackGrd|NativeBackgroundClass::BackStr|NativeBackgroundClass::BackRtt|NativeBackgroundClass::BackMsc)&&self.native_host_plan_enabled => (0x80,1.0),
                 Some(background) if background.class == NativeBackgroundClass::BackB => {
                     if backb_secondary {
                         (0x80, 1.0)
@@ -9530,58 +10539,23 @@ impl RuntimeTraceApi {
                             // object's transparency a second time.
                             (1, 1.0)
                         } else if sentinel {
-                            let primary_format = background
-                                .resource_binding
-                                .and_then(|(handle, _)| self.bitmap_formats.get(&handle).copied())
-                                .unwrap_or(2);
-                            if primary_format == 1 {
-                                // Recovered format-1 C0/C1 RGB transformation
-                                // is baked into the generated opaque primary.
-                                (0x80, 1.0)
-                            } else {
-                                // Format 2 has separate alpha-aware C0/C1
-                                // routines. Retain their raw selector instead
-                                // of applying the format-1 pre-bake. The
-                                // renderer still treats these as unrecovered.
-                                let transparency = owner_properties
-                                    .map(RuntimeGraphObjectProperties::transparency_parameter)
-                                    .unwrap_or(0);
-                                let mode = match background.secondary_resource_binding {
-                                    Some(NativeBackgroundSecondaryResource::Sentinel(0x7001)) => {
-                                        0xc1
-                                    }
-                                    Some(NativeBackgroundSecondaryResource::Sentinel(0x7000)) => {
-                                        0xc0
-                                    }
-                                    Some(NativeBackgroundSecondaryResource::Sentinel(
-                                        -1 | 0x7fff,
-                                    )) if transparency != 0 => 0xc0,
-                                    _ => 0x80,
-                                };
-                                (mode, node_opacity)
-                            }
-                        } else {
-                            // Target BackF uses selector 1 here. Only the
-                            // format-1 -> format-1 branch reaches sub_40B4B0,
-                            // whose constant interpolation is represented by
-                            // the renderer's 0xF0 path. Mixed/format-2 paths
-                            // dispatch to sub_40B5D0/40B6F0/40B9B0 instead, so
-                            // retain raw selector 1 there rather than applying
-                            // the format-1 formula to the wrong pixel layout.
-                            let primary_format = background
-                                .resource_binding
-                                .and_then(|(handle, _)| self.bitmap_formats.get(&handle).copied());
-                            let secondary_format = match background.secondary_resource_binding {
-                                Some(NativeBackgroundSecondaryResource::Bitmap {
-                                    handle, ..
-                                }) => self.bitmap_formats.get(&handle).copied(),
-                                _ => None,
+                            // Original unmasked sentinel invokes the same
+                            // raw clipped bitmap router, not a pre-baked
+                            // image. Fill is a separate conditional pass.
+                            let transparency=owner_properties.map(RuntimeGraphObjectProperties::transparency_parameter).unwrap_or(0);
+                            let mode=match background.secondary_resource_binding {
+                                Some(NativeBackgroundSecondaryResource::Sentinel(0x7001))=>0xc1,
+                                Some(NativeBackgroundSecondaryResource::Sentinel(0x7000))=>0xc0,
+                                Some(NativeBackgroundSecondaryResource::Sentinel(0x7fff|-1)) if transparency!=0=>0xc0,
+                                _=>0x80,
                             };
-                            if primary_format == Some(1) && secondary_format == Some(1) {
-                                (0xf0, node_opacity)
-                            } else {
-                                (1, node_opacity)
-                            }
+                            (mode,node_opacity)
+                        } else {
+                            // Actual unmasked BackF primary invokes raw
+                            // selector 1 through the clipped bitmap router,
+                            // regardless of the independently bound secondary
+                            // format. Preserve its genuine native selector.
+                            (1,node_opacity)
                         }
                     }
                 }
@@ -9608,9 +10582,6 @@ impl RuntimeTraceApi {
                 .map(|surface| self.surface_display_opacity(surface))
                 .unwrap_or(1.0)
                 * opacity;
-            if opacity <= 0.001 && !is_link_mask {
-                continue;
-            }
             if !is_link_mask && layer.target_surface.is_some_and(|surface| {
                 self.graph_surfaces
                     .get(&surface)
@@ -9628,11 +10599,20 @@ impl RuntimeTraceApi {
             // image without reconfiguring its sprites (e.g. Graph90:13).
             // Resolve raw bitmap bindings live, using mode 5's selected
             // source at a transition endpoint. Retain generated mode rasters.
-            let raw_sprite = self.display_tree.kind(layer.owner_object.unwrap_or(*layer_id))
+            let mode6_host=self.native_mode6_rasters.get(layer_id).and_then(|state|state.host.as_ref());
+            let raw_sprite = mode6_host.is_none()&&self.display_tree.kind(layer.owner_object.unwrap_or(*layer_id))
                 == Some(NativeDisplayKind::Sprite)
                 && (!layer.key.starts_with("runtime:") || layer.key.starts_with("runtime:bitmap:"));
-            let display_resource = mode5_render_state
-                .map(|state| state.display_resource)
+            // A raw projected descriptor is not revived by replacement of
+            // its numeric bitmap slot. Its configure/rebind owns a generation.
+            if mode5_render_state.is_some_and(|state|state.native_identity&&!self.native_mode5_identity_current(*layer_id)
+                ||state.native_fixed_raster.is_some()
+                &&(state.native_source_generation!=self.graph_resources.get(&state.display_resource).map(|r|r.generation)
+                    ||state.native_dual.is_some_and(|(_,resource,generation)|self.graph_resources.get(&resource).is_none_or(|r|r.generation!=generation)))){
+                continue;
+            }
+            let display_resource = (if raw_direct_effect {self.native_background_effect_source(owner)}else{None}).or_else(||mode5_render_state
+                .map(|state| state.display_resource))
                 .or_else(|| node_properties.or(owner_properties).and_then(|p| p.format_resource));
             let resource_key = display_resource.and_then(|bitmap| self.resolve_resource_key(bitmap));
             if raw_sprite && display_resource.is_some() && resource_key.is_none() {
@@ -9643,7 +10623,7 @@ impl RuntimeTraceApi {
                 .get(layer_id)
                 .map(|(key, _)| key.as_str())
                 .or_else(|| self.message_control_layer_draw_key(*layer_id, layer))
-                .or_else(|| raw_sprite.then_some(resource_key).flatten())
+                .or_else(|| (raw_sprite||raw_backrpl||raw_direct_effect).then_some(resource_key).flatten())
                 .unwrap_or(layer.key.as_str());
             let Some(image) = self.graph_images.get(draw_key) else {
                 continue;
@@ -9651,21 +10631,25 @@ impl RuntimeTraceApi {
             if layer.width <= 0.0 || layer.height <= 0.0 {
                 continue;
             }
-            let src_x = layer.src_x.clamp(0.0, image.width.saturating_sub(1) as f32);
-            let src_y = layer
-                .src_y
-                .clamp(0.0, image.height.saturating_sub(1) as f32);
+            let src_x = mode6_host.map_or_else(||layer.src_x.clamp(0.0,image.width.saturating_sub(1) as f32),|h|h.region.x);
+            let src_y = mode6_host.map_or_else(||layer.src_y.clamp(0.0,image.height.saturating_sub(1) as f32),|h|h.region.y);
             // Source crop and destination scale are independent in the
             // target blitters.  `layer.width/height` are the unscaled source
             // extent; applying scale before deriving src_width/src_height
             // cropped sprites for scale < 1 instead of shrinking them.
-            let src_width = layer.width.min(image.width as f32 - src_x).max(0.0);
-            let src_height = layer.height.min(image.height as f32 - src_y).max(0.0);
+            let src_width=mode6_host.map_or_else(||layer.width.min(image.width as f32-src_x).max(0.0),|h|h.region.width);
+            let src_height=mode6_host.map_or_else(||layer.height.min(image.height as f32-src_y).max(0.0),|h|h.region.height);
             if src_width <= 0.0 || src_height <= 0.0 {
                 continue;
             }
-            let width = (src_width * layer.scale_x).abs();
-            let height = (src_height * layer.scale_y).abs();
+            let raw_affine_background=raw_direct_effect&&owner_background.is_some_and(|b|matches!(b.class,NativeBackgroundClass::BackStr|NativeBackgroundClass::BackRtt));
+            let (width,height)=if backf_sentinel_solid||raw_backrpl||raw_affine_background {
+                (self.screen_width.max(1) as f32,self.screen_height.max(1) as f32)
+            } else if let Some(raster)=mode5_render_state.and_then(|state|state.native_fixed_raster){
+                (raster.extent[0] as f32,raster.extent[1] as f32)
+            } else if let Some(host)=mode6_host{
+                (host.extent[0] as f32,host.extent[1] as f32)
+            } else {((src_width*layer.scale_x).abs(),(src_height*layer.scale_y).abs())};
             if width <= 0.0 || height <= 0.0 {
                 continue;
             }
@@ -9675,7 +10659,7 @@ impl RuntimeTraceApi {
             } else {
                 (x, y)
             };
-            let destination_quad = mode5_render_state.map(|state| {
+            let destination_quad = mode5_render_state.filter(|state|!state.native_identity).map(|state| {
                 state
                     .local_affine_quad
                     .map(|[local_x, local_y]| [x + local_x, y + local_y])
@@ -9699,13 +10683,12 @@ impl RuntimeTraceApi {
                 });
             }
             let mut order_serial = self.display_order_serial(*layer_id, layer.owner_object);
-            if backf_secondary {
-                // The secondary is BackF's first pass (sub_41D590), so it
-                // takes the object's own place in the chain, the primary's,
-                // and is moved in front of the primary after sorting.
+            if backb_secondary || backf_secondary {
+                // The secondary is the object's first pass, not an
+                // independently sorted object. Pin its chain order to
+                // the primary, then explicitly order the copy first.
                 let owner = layer.owner_object.unwrap_or(*layer_id);
                 order_serial = self.display_order_serial(owner, None);
-                backf_secondaries.push((Some(owner), draw_key.to_string()));
             }
             if self.surface_controls.contains_layer(*layer_id)
                 && let Some(surface) = layer
@@ -9728,7 +10711,7 @@ impl RuntimeTraceApi {
                     order_serial = (u64::from(key & 65535) << 32) | (order_serial & 0xffff_ffff);
                 }
             }
-            items.push(RuntimeGraphDrawItem {
+            let mut item=RuntimeGraphDrawItem {
                 owner_object: layer.owner_object.or(Some(*layer_id)),
                 key: draw_key.to_string(),
                 x,
@@ -9752,7 +10735,48 @@ impl RuntimeTraceApi {
                 blend_mode,
                 order_serial,
                 hit_id: layer.hit_id,
-            });
+            };
+            if raw_direct_effect||self.native_host_plan_enabled&&owner_background.is_some_and(|b|b.class==NativeBackgroundClass::BackS){
+                item.ignore_source_alpha=true;item.opacity=1.0;item.linear_sampling=false;
+            }
+            if raw_backrpl {
+                // BackRPL writes the main display target directly. Source
+                // translation lives in its separate native descriptor;
+                // the vector amplitude is not a presentation alpha.
+                item.opacity=1.0;item.linear_sampling=false;
+            }
+            if let Some(raster)=self.native_sprite_fixed16_raster(&item,false){
+                if self.native_sprite_fixed16_sample(&item,false).is_some(){
+                    item.width=raster.extent[0] as f32;
+                    item.height=raster.extent[1] as f32;
+                    item.rotation_degrees=0.0;
+                    item.destination_quad=None;
+                    item.linear_sampling=false;
+                }
+            }
+            // CDspObj's real drawable predicate checks mask/multiplier, not
+            // the generic host opacity. Positive arithmetic p=256 is full
+            // intensity (not invisible). Keep that endpoint only for the
+            // source-proven untransformed native Sprite route.
+            let visible_native_endpoint=matches!(item.blend_mode,0|2|3|4|5|6|7|8|9|0x40|0x41|0x80|0xc0|0xc1|0xff)
+                && ((self.native_rgbx_parameter_draw(&item)==Some(256)
+                    &&!(item.blend_mode==0&&self.native_sprite_fixed16_sample(&item,true).is_some_and(|sample|sample.direct_alpha)))
+                    ||self.current_plain_aux_mask(&item).is_some_and(|source|source.parameter==256)
+                    ||self.native_mode1_sources(&item).is_some_and(|source|source.parameter==256)
+                    ||self.native_sprite_mask_draw(&item).is_some_and(|source|!source.direct&&source.parameter==256));
+            // The real plain mode-0 0x80 router discards p altogether;
+            // a still-drawable Sprite at p256 is a copy, not hidden. F0
+            // p256 is a no-op; C0/C1 p256 are the fade endpoints.
+            // Mask/clear/channel p is not generic opacity either.
+            // Qualified direct backgrounds use the same C0/C1 endpoints.
+            // Masked/synthetic or unqualified Window paths do not.
+            if opacity <= 0.001 && !is_link_mask && !visible_native_endpoint &&!raw_backrpl&&!raw_direct_effect {continue;}
+            if backb_secondary || backf_secondary {
+                // Record the actual producer role, never infer it later
+                // from a texture key (primary and secondary may alias).
+                background_secondaries.push(items.len());
+            }
+            items.push(item);
         }
         for rain in self.effects.rain_draw_instances() {
             let Some((key, region)) = self.resource_image_region(rain.resource_id) else {
@@ -9810,7 +10834,23 @@ impl RuntimeTraceApi {
         // Native CObjectManager inserts equal-depth objects after existing
         // entries. Preserve that chain order; the old reversed order is only
         // available through ETHORNELL_LEGACY_REVERSE_EQUAL_DEPTH.
-        items.retain_mut(|item| include_masks || self.apply_linked_sprite_draw(item));
+        let mut retained_secondaries=Vec::with_capacity(background_secondaries.len());
+        if background_secondaries.is_empty() {
+            items.retain_mut(|item| include_masks || self.apply_linked_sprite_draw(item));
+        } else {
+            // Filtering can remove an earlier item. Carry the exact
+            // original source-role index into the retained item sequence.
+            let (mut original,mut retained)=(0,0);
+            items.retain_mut(|item| {
+                let keep=include_masks || self.apply_linked_sprite_draw(item);
+                if keep {
+                    if background_secondaries.contains(&original) {retained_secondaries.push(retained);}
+                    retained+=1;
+                }
+                original+=1;
+                keep
+            });
+        }
         for item in &mut items {
             if !include_masks {
                 self.apply_aux_masked_mode5_draw(item);
@@ -9831,25 +10871,27 @@ impl RuntimeTraceApi {
                 }
             }
         }
-        items.sort_by_key(native_draw_order);
-        for (owner, key) in backf_secondaries {
-            let Some(secondary) = items
-                .iter()
-                .position(|item| item.owner_object == owner && item.key == key)
-            else {
-                continue;
-            };
-            let order = native_draw_order(&items[secondary]);
-            if let Some(first) = items
-                .iter()
-                .position(|item| item.owner_object == owner && native_draw_order(item) == order)
-                && first < secondary
+        if retained_secondaries.is_empty() {
+            items.sort_by_key(native_draw_order);
+            return items;
+        }
+        // Only paired backgrounds need the role receipt. Preserve the
+        // existing stable ordering of all other items; move just the
+        // exact secondary ahead of its same-owner, same-chain primary.
+        let mut indexed=items.into_iter().enumerate().collect::<Vec<_>>();
+        indexed.sort_by_key(|(_,item)|native_draw_order(item));
+        for source in retained_secondaries {
+            let Some(secondary)=indexed.iter().position(|(original,_)|*original==source) else {continue;};
+            let owner=indexed[secondary].1.owner_object;
+            let order=native_draw_order(&indexed[secondary].1);
+            if let Some(first)=indexed.iter().position(|(_,item)|item.owner_object==owner&&native_draw_order(item)==order)
+                && first<secondary
             {
-                let item = items.remove(secondary);
-                items.insert(first, item);
+                let item=indexed.remove(secondary);
+                indexed.insert(first,item);
             }
         }
-        items
+        indexed.into_iter().map(|(_,item)|item).collect()
     }
 
     fn graph_output_draw_items(&self) -> Vec<RuntimeGraphDrawItem> {
@@ -9857,6 +10899,7 @@ impl RuntimeTraceApi {
             .graph_draw_items()
             .into_iter()
             .filter(|item| {
+                if self.native_effector_main_identity(item)||self.native_rain_stale_mask(item)||item.owner_object.is_some_and(|owner|self.current_plain_aux_stale(owner)){return false;}
                 let Some(owner) = item.owner_object else {
                     return true;
                 };
@@ -9876,6 +10919,8 @@ impl RuntimeTraceApi {
                 ) {
                     return true;
                 }
+                if self.native_host_plan_enabled&&matches!(background.class,NativeBackgroundClass::BackN|NativeBackgroundClass::BackS)
+                    &&item.key==native_background::BACK_INACTIVE_FILL_KEY {return true;}
                 background.resources_are_current(|handle| {
                     self.graph_resources
                         .get(&handle)
@@ -9996,10 +11041,27 @@ impl RuntimeTraceApi {
             .properties.insert(0x88, (value, 0));
     }
 
+    /// Original CDspObjWindow::Draw 42FF80 uses its actual own format2
+    /// backing and one quantized global/own integer p, never a composed
+    /// generic parent-opacity factor. Child/private targets stay separate.
+    fn direct_native_window_buffer(&self,surface:&RuntimeSurface)->bool {
+        self.native_host_plan_enabled&&self.display_tree.kind(surface.id)==Some(NativeDisplayKind::Window)
+            &&surface.display_attached&&surface.enabled&&surface.parent_surface.is_none()
+            &&surface.opacity==1.0&&surface.resource_id==Some(surface.id)&&surface.own_buffer_format==Some(2)
+            &&self.bitmap_formats.get(&surface.id).is_none_or(|format|*format==2)
+            &&self.display_tree.chain_drawable(surface.id)&&self.graph_object_is_drawable(surface.id)
+            &&self.resource_image_region(surface.id).is_some()
+    }
+
     fn push_surface_draw_items(&self, items: &mut Vec<RuntimeGraphDrawItem>) {
         for surface in self.graph_surfaces.values() {
-            if !surface.display_attached || !self.surface_display_chain_visible(surface.id, surface)
-            {
+            let native_direct=self.direct_native_window_buffer(surface);
+            if self.native_host_plan_enabled&&self.display_tree.kind(surface.id)==Some(NativeDisplayKind::Window)
+                &&surface.resource_id==Some(surface.id)&&surface.own_buffer_format==Some(2)
+                &&!self.graph_object_is_drawable(surface.id) {
+                continue;
+            }
+            if !surface.display_attached || (!native_direct&&!self.surface_display_chain_visible(surface.id, surface)) {
                 continue;
             }
             if !self.window_background_enabled(surface.id) {
@@ -10047,7 +11109,12 @@ impl RuntimeTraceApi {
                 let own = properties.map_or(0, |properties| properties.transparency_parameter());
                 let own_factor = 1.0 - own as f32 / 256.0;
                 let combined = 256 - (((256 - global as u32) * (256 - own as u32)) >> 8) as i32;
-                if own_factor > 0.0 {
+                if native_direct {
+                    // The native drawable predicate is independent of p:
+                    // positive arithmetic/fade and raw copy may operate at
+                    // p256. Pass the exact combined integer even there.
+                    opacity=(256-combined) as f32/256.0;
+                }else if own_factor > 0.0 {
                     opacity = opacity / own_factor * (1.0 - combined as f32 / 256.0);
                 }
             }
@@ -10156,16 +11223,16 @@ impl RuntimeTraceApi {
             return false;
         }
         if let Some(object) = layer.owner_object {
+            if !self.native_transition_bindings_current(object){return false;}
             if !self.projected_bindings_current(object) {
                 return false;
             }
-            if layer.key.starts_with("runtime:sprite-mode6:")
+            if self.graph90_sprite_mode(object)==Some(6)
                 && !self.mode6_bindings_current(object)
             {
                 return false;
             }
-            if layer.key.starts_with("runtime:sprite-mask:")
-                && !self.sprite_mask_binding_current(object)
+            if !self.sprite_mask_binding_current(object)
             {
                 return false;
             }
@@ -10174,7 +11241,7 @@ impl RuntimeTraceApi {
             {
                 return false;
             }
-            if layer.key.starts_with("runtime:vm-effect:")
+            if (layer.key.starts_with("runtime:vm-effect:")||self.native_host_plan_enabled&&self.graph90_sprite_mode(object)==Some(4))
                 && self
                     .native_vm_effect_bindings
                     .get(&object)
@@ -10255,6 +11322,14 @@ impl RuntimeTraceApi {
             || node.text.is_empty()
         {
             return false;
+        }
+        if self.native_host_plan_enabled&&let Some(owner)=node.owner_object
+            &&let Some(transition)=self.graph_transition_nodes.get(&owner){
+            if !self.native_transition_bindings_current(owner){return false;}
+            if self.graph_object_properties.get(&owner).is_some_and(|p|matches!(p.blend_mode,0|1|0x20))
+                &&[transition.primary_resource,transition.secondary_resource].iter().any(|id|self.bitmap_formats.get(id)!=Some(&2)){
+                return false;
+            }
         }
         if node.target_surface.is_some_and(|surface| {
             !self.window_text_visible(surface) || self.graph_surfaces
@@ -11244,13 +12319,14 @@ impl RuntimeEngine {
         self.api.defer_mode5_resync = prev_defer_mode5;
         self.api.flush_deferred_backf();
         self.api.flush_deferred_mode5();
+        self.api.refresh_native_selected_backgrounds();
         self.api.sync_display_tree_from_runtime();
         self.api.materialize_active_draw_images();
         self.api.refresh_aux_masked_sprites();
         self.api.refresh_aux_masked_mode5_sprites();
         self.api.refresh_linked_sprite_masks();
         self.api.refresh_native_sprite_filters();
-        self.api.refresh_native_filters();
+        self.api.refresh_native_filters_for_display();
         self.api.sweep_unreferenced_archive_images();
         report
     }
@@ -13689,7 +14765,7 @@ mod input_tests {
         store_test_bitmap(&mut api, 8, "test:legacy-vector", [0; 4]);
         api.bitmap_formats.insert(8, 6);
         api.effects.create_vector_map(8, 4, 3);
-        assert!(api.effects.configure_compact_wave_table(&[2, 1, 4, 1, 0].map(Value::Int)));
+        assert!(api.effects.configure_compact_wave_table(&[2, 1, 4, 1, 0].map(Value::Int),false));
         let mut fill = vec![Value::Int(window), Value::Int(0)];
         call_graph(&mut api, 0x92, 0x8a, &mut fill).unwrap();
         let mut vm = Vm::new();
@@ -14013,6 +15089,238 @@ mod input_tests {
         assert_eq!(api.graph_surfaces[&child].parent_surface, None);
         assert!(!api.surface_text_states.contains_key(&parent));
         assert!(!api.surface_text_buffers.contains_key(&parent));
+    }
+
+    #[test]
+    fn retained_window_backing_is_native_copy_not_alpha_composite_when_cropped_or_padded() {
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        // Deliberately nonzero hidden RGB, fractional source alpha and
+        // opaque samples. Compare all four channels and transparent padding.
+        let source=[[90,20,250,0],[0,0,200,200],[140,95,30,255],[5,200,140,1],[50,3,9,127],[128,180,240,254]];
+        for sf in [1,2] {
+            let bitmap=1800+sf;
+            let key=format!("authored:window-copy:{sf}");
+            api.store_graph_image(key.clone(),DecodedImage{width:3,height:2,rgba:source.concat()});
+            api.graph_resources.insert(bitmap,RuntimeGraphResource::whole(key));
+            api.bitmap_dimensions.insert(bitmap,(3,2));api.bitmap_formats.insert(bitmap,sf);
+            for (w,h) in [(3,2),(2,1),(4,3),(2,3),(4,1)] {
+                let window=api.alloc_window_surface(w,h).unwrap();
+                // Actual native Graph90:86, not a generic crop helper.
+                call_graph(&mut api,0x90,0x86,&mut [window,0,0,bitmap].map(Value::Int).to_vec()).unwrap();
+                let actual=api.graph_bitmap_image(window).unwrap();
+                let mut expected=vec![0;w as usize*h as usize*4];
+                for y in 0..h.min(2) {for x in 0..w.min(3) {
+                    let mut px=source[(y*3+x) as usize];if sf==1{px[3]=255;}
+                    expected[((y*w+x)*4) as usize..((y*w+x)*4+4) as usize].copy_from_slice(&px);
+                }}
+                assert_eq!((actual.width,actual.height),(w as u32,h as u32));
+                assert_eq!(actual.rgba,expected,"format {sf}: {w}x{h}");
+                assert_eq!(api.graph_surfaces[&window].own_buffer_format,Some(2));
+                assert_eq!(api.graph_bitmap_image(bitmap).unwrap().rgba,source.concat());
+                call_graph(&mut api,0x90,0x81,&mut vec![Value::Int(window)]).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn plain_window_capture_copies_own_format2_bytes_not_display_effects() {
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        let call=|api:&mut super::RuntimeTraceApi,id,args:&[i32]| {
+            call_graph(api,0x90,id,&mut args.iter().copied().map(Value::Int).collect()).unwrap()
+        };
+        let pattern=[[90,20,250,0],[0,0,200,200],[140,95,30,255],[5,200,140,1],[50,3,9,127],[128,180,240,254]];
+        let source=(0..33*21).flat_map(|i|pattern[i%pattern.len()]).collect::<Vec<_>>();
+        // Actual Graph90:80/86/85/84/83, with independently authored
+        // raw test pixels. No display composition helper in the oracle.
+        let mut failures=Vec::new();
+        for sf in [1,2] {
+            let bitmap=1800+sf;
+            api.store_runtime_bitmap(bitmap,DecodedImage{width:33,height:21,rgba:source.clone()},sf);
+            for (w,h) in [(33,21),(32,20),(35,23)] {
+                let Value::Int(window)=call(&mut api,0x80,&[w,h]) else {panic!("Window allocation failed")};
+                call(&mut api,0x86,&[window,0,0,bitmap]);
+                let key=api.graph_resources[&window].key.clone();
+                let revision=api.graph_image_revisions[&key];
+                let mut expected=vec![0;w as usize*h as usize*4];
+                for y in 0..h.min(21) {for x in 0..w.min(33) {
+                    let at=((y*33+x)*4) as usize;
+                    let mut px:[u8;4]=source[at..at+4].try_into().unwrap();
+                    if sf==1{px[3]=255;}
+                    expected[((y*w+x)*4) as usize..((y*w+x)*4+4) as usize].copy_from_slice(&px);
+                }}
+                assert_eq!(api.graph_bitmap_image(window).unwrap().rgba,expected);
+                let capture=1803;
+                // The destination is recreated, not drawn into an old slot.
+                call(&mut api,0x11,&[capture,8,7,1]);
+                for (mode,p,drawn) in [(128,0,1),(0,128,1),(1,128,1),(128,256,1),(0,0,0)] {
+                    call(&mut api,0x85,&[window,13,29,mode,p,0,51]);
+                    call(&mut api,0x84,&[window,drawn]);
+                    assert_eq!(api.graph_object_properties[&window].blend_mode,mode);
+                    assert_eq!(api.graph_object_properties[&window].transparency_parameter(),p);
+                    api.sync_display_tree_from_runtime();
+                    call(&mut api,0x83,&[capture,window]);
+                    let captured=api.graph_bitmap_image(capture).unwrap();
+                    assert_eq!((captured.width,captured.height),(w as u32,h as u32));
+                    assert_eq!(api.bitmap_formats[&capture],2);
+                    if captured.rgba!=expected {
+                        let differing=captured.rgba.chunks_exact(4).zip(expected.chunks_exact(4)).filter(|(a,b)|a!=b).count();
+                        failures.push((sf,w,h,mode,p,drawn,differing));
+                    }
+                    assert_eq!(api.graph_bitmap_image(window).unwrap().rgba,expected);
+                    assert_eq!(api.graph_image_revisions[&key],revision);
+                    assert_eq!(api.graph_bitmap_image(bitmap).unwrap().rgba,source);
+                    call(&mut api,0x13,&[capture,0x00123456]);
+                    assert_eq!(api.graph_bitmap_image(window).unwrap().rgba,expected);
+                }
+                call(&mut api,0x81,&[window]);
+            }
+        }
+        assert!(failures.is_empty(),"own-buffer capture failures (source format,width,height,display mode,p,drawn,differing pixels): {failures:?}");
+    }
+
+    #[test]
+    fn bgi16562_plain_private_capture_ignores_text_region_and_native_window_members() {
+        let call=|api:&mut super::RuntimeTraceApi,group,id,args:&[i32]| {
+            call_graph(api,group,id,&mut args.iter().copied().map(Value::Int).collect())
+                .unwrap_or_else(|error|panic!("{group:02x}:{id:02x} {args:?}: {error}"))
+        };
+        let create_window=|api:&mut super::RuntimeTraceApi,bitmap,color,format|{
+            call(api,0x90,0x11,&[bitmap,33,21,format]);
+            call(api,0x90,0x13,&[bitmap,color]);
+            let Value::Int(window)=call(api,0x90,0x80,&[33,21]) else{panic!("Window allocation failed")};
+            call(api,0x90,0x86,&[window,0,0,bitmap]);
+            call(api,0x90,0x85,&[window,12,17,128,0,0,51]);
+            window
+        };
+        let mut failures=Vec::new();
+        for variant in ["partial","single","reversed","child","parent","nested-partial"] {
+            for (fmt,color,expected) in [
+                (2,0x005a14fa,[90,20,250,0]),
+                (2,0x8064c850u32 as i32,[100,200,80,128]),
+                (1,0x005a14fa,[90,20,250,255]),
+            ] {
+                let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+                let mut api=super::RuntimeTraceApi::new(manager);
+                api.native_renderer_bgi_16562=true;
+                api.native_host_plan_enabled=true;
+                let window=create_window(&mut api,1910,color,fmt);
+                if matches!(variant,"parent"|"nested-partial") {
+                    let parent=create_window(&mut api,1912,0xff251189u32 as i32,2);
+                    call(&mut api,0x91,0x3e,&[parent,window,5,6]);
+                    assert_eq!(api.graph_native_owners.get(&window),Some(&parent));
+                }
+                if matches!(variant,"child"|"nested-partial") {
+                    let child=create_window(&mut api,1913,0xffed329au32 as i32,2);
+                    call(&mut api,0x91,0x3e,&[window,child,5,6]);
+                    assert_eq!(api.graph_native_owners.get(&child),Some(&window));
+                }
+                match variant {
+                    "partial"|"nested-partial"=>{call(&mut api,0x90,0x88,&[window,3,4,21,10]);}
+                    "single"=>{call(&mut api,0x90,0x88,&[window,7,8,1,1]);}
+                    // Both inclusive corners remain inside the bitmap. This
+                    // legal text rectangle does not select a capture crop.
+                    "reversed"=>{call(&mut api,0x90,0x88,&[window,9,7,-4,-3]);}
+                    _=>{}
+                }
+                api.sync_display_tree_from_runtime();
+                let owners=api.graph_native_owners.clone();
+                let draw_items=api.graph_output_draw_items();
+                let backing=api.graph_resources[&window].key.clone();
+                let revision=api.graph_image_revisions[&backing];
+                assert_eq!(api.graph_bitmap_image(window).unwrap().rgba,expected.repeat(693));
+                call(&mut api,0x90,0x11,&[1911,4,3,1]);
+                call(&mut api,0x90,0x83,&[1911,window]);
+                let image=api.graph_bitmap_image(1911).unwrap();
+                assert_eq!((image.width,image.height),(33,21),"{variant}");
+                assert_eq!(api.bitmap_formats[&1911],2);
+                if image.rgba!=expected.repeat(693) {
+                    failures.push((variant,fmt,color,image.rgba[..4].to_vec(),expected));
+                }
+                assert_eq!(api.graph_image_revisions[&backing],revision);
+                assert_eq!(api.graph_bitmap_image(window).unwrap().rgba,expected.repeat(693));
+                api.sync_display_tree_from_runtime();
+                assert_eq!(api.graph_native_owners,owners);
+                assert_eq!(api.graph_output_draw_items(),draw_items,"display path changed for {variant}");
+            }
+        }
+        assert!(failures.is_empty(),"private source pixels changed: {failures:?}");
+    }
+
+    #[test]
+    fn private_window_capture_does_not_qualify_unrecovered_composition() {
+        let call=|api:&mut super::RuntimeTraceApi,group,id,args:&[i32]| {
+            call_graph(api,group,id,&mut args.iter().copied().map(Value::Int).collect())
+                .unwrap_or_else(|error|panic!("{group:02x}:{id:02x} {args:?}: {error}"))
+        };
+        let variants=["plain-rebind","child","parent","text-bitmap","isolated","composition-order","valid-region","back-disabled","unknown-format","sprite-child"];
+        for (exact, variant) in [false,true].into_iter().flat_map(|exact|variants.into_iter().map(move |variant|(exact,variant))) {
+            // These three are qualified only in the exact newer profile,
+            // tested by the separate full-extent native-dispatch matrix.
+            if exact&&matches!(variant,"child"|"parent"|"valid-region"){continue;}
+            let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+            let mut api=super::RuntimeTraceApi::new(manager);
+            api.native_renderer_bgi_16562=exact;
+            // Create/fill the source through ordinary native commands too:
+            // alpha=0 with nonzero hidden RGB, then fractional-alpha replacement.
+            let (src,dst)=(1900,1901);
+            call(&mut api,0x90,0x11,&[src,32,20,2]);
+            call(&mut api,0x90,0x13,&[src,0x005a14fa]);
+            let Value::Int(window)=call(&mut api,0x90,0x80,&[32,20]) else{panic!("Window allocation failed")};
+            call(&mut api,0x90,0x86,&[window,0,0,src]);
+            let retained=[90,20,250,0].repeat(640);
+            assert_eq!(api.plain_native_window_capture(window,Some((32,20))).unwrap().rgba,retained);
+            match variant {
+                "plain-rebind"=>{
+                    call(&mut api,0x90,0x83,&[dst,window]);
+                    assert_eq!(api.graph_bitmap_image(dst).unwrap().rgba,retained);
+                    call(&mut api,0x90,0x13,&[src,0x800b1642u32 as i32]);
+                    call(&mut api,0x90,0x83,&[dst,window]);
+                    assert_eq!(api.graph_bitmap_image(dst).unwrap().rgba,retained);
+                    call(&mut api,0x90,0x86,&[window,0,0,src]);
+                    call(&mut api,0x90,0x83,&[dst,window]);
+                    assert_eq!(api.graph_bitmap_image(dst).unwrap().rgba,[11,22,66,128].repeat(640));
+                    call(&mut api,0x90,0x81,&[window]);
+                    assert!(api.plain_native_window_capture(window,Some((32,20))).is_none());
+                    continue;
+                }
+                "child" | "parent"=>{
+                    let Value::Int(other)=call(&mut api,0x90,0x80,&[32,20]) else{panic!("Window allocation failed")};
+                    let (owner,child)=if variant=="child"{(window,other)}else{(other,window)};
+                    call(&mut api,0x91,0x3e,&[owner,child,1,2]);
+                }
+                "sprite-child"=>{
+                    let Value::Int(sprite)=call(&mut api,0x90,0x50,&[]) else{panic!("Sprite allocation failed")};
+                    call(&mut api,0x90,0x56,&[sprite,0,0,src,128,0,51]);
+                    call(&mut api,0x91,0x3e,&[window,sprite,1,2]);
+                    assert_eq!(api.graph_native_owners.get(&sprite),Some(&window));
+                }
+                "text-bitmap"=>{
+                    call(&mut api,0x90,0x13,&[src,0xff0b1642u32 as i32]);
+                    call(&mut api,0x92,0x8d,&[window,1,2,src,128,0]);
+                    assert!(api.graph_images.contains_key(&super::snapshot::window_text_bitmap_key(window)));
+                }
+                "isolated"=>{call(&mut api,0x90,0x87,&[window,1]);}
+                "composition-order"=>{call(&mut api,0x90,0x82,&[window,1]);}
+                "valid-region"=>{call(&mut api,0x90,0x88,&[window,1,1,30,18]);}
+                "back-disabled"=>{call(&mut api,0x92,0x88,&[window,0]);}
+                "unknown-format"=>{
+                    call(&mut api,0x90,0x11,&[src,32,20,3]);
+                    call(&mut api,0x90,0x13,&[src,0x000000be]);
+                    call(&mut api,0x90,0x86,&[window,0,0,src]);
+                    assert_eq!(api.graph_surfaces[&window].own_buffer_format,None);
+                }
+                _=>unreachable!(),
+            }
+            api.sync_display_tree_from_runtime();
+            // These modes retain the pre-existing compositor; test its
+            // preservation, not an unproven native equivalence claim.
+            assert!(api.plain_native_window_capture(window,Some((32,20))).is_none(),"{variant}");
+            let previous=super::snapshot::compose_graph_object(&api,window,Some((32,20))).unwrap();
+            call(&mut api,0x90,0x83,&[dst,window]);
+            assert_eq!(api.graph_bitmap_image(dst).unwrap().rgba,previous.rgba,"{variant}");
+        }
     }
 
     #[test]
@@ -15222,13 +16530,11 @@ mod input_tests {
         call_graph(&mut api, 0x90, 0x43, &mut configure).unwrap();
 
         let layer = &api.graph_layers[&0];
-        assert_eq!(layer.key, "runtime:backf:0:primary");
+        assert_eq!(layer.key,key);
         assert_eq!((layer.width, layer.height, layer.z), (4.0, 3.0, 1152));
         assert_eq!((layer.x, layer.y), (-50.0, -50.0));
-        assert_eq!(
-            api.graph_images["runtime:backf:0:primary"].rgba,
-            vec![0, 0, 0, 255].repeat(4 * 3)
-        );
+        assert!(!api.graph_images.contains_key("runtime:backf:0:primary"));
+        assert_eq!(api.graph_images[&key].rgba,vec![255;4*3*4]);
         assert_eq!(
             api.display_tree.kind(0),
             Some(super::display_tree::NativeDisplayKind::BackF)
@@ -15252,8 +16558,9 @@ mod input_tests {
         );
         let initial = api.graph_draw_items();
         assert_eq!(initial.len(), 1);
-        assert_eq!(initial[0].blend_mode, 0x80);
-        assert_eq!(initial[0].opacity, 1.0);
+        assert_eq!(initial[0].blend_mode, 0xc0);
+        assert_eq!(initial[0].opacity, 0.0);
+        assert_eq!(api.native_rgbx_parameter_draw(&initial[0]),Some(256));
 
         let mut position = vec![Value::Int(0), Value::Int(-20), Value::Int(30)];
         call_graph(&mut api, 0x90, 0x33, &mut position).unwrap();
@@ -15456,6 +16763,59 @@ mod input_tests {
     }
 
     #[test]
+    fn graph90_43_backf_unmasked_native_pair_retains_actual_source_bytes_and_raw_selector() {
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        activate_backgrounds(&mut api);
+        for (id,format,color) in [(411,1,[190,11,80,17]),(412,2,[20,110,40,128])] {
+            let key=format!("authored:backf:{id}");
+            api.store_graph_image(key.clone(),DecodedImage{width:3,height:2,rgba:color.repeat(6)});
+            api.graph_resources.insert(id,RuntimeGraphResource::whole(key));
+            api.bitmap_formats.insert(id,format);api.bitmap_dimensions.insert(id,(3,2));
+        }
+        for (primary,secondary) in [(411,412),(412,411),(411,411),(412,412)] {
+            for p in [0,1,27,128,255,256] {
+                let args=[1,0,primary,0,1,secondary,-1,0,p].map(Value::Int).to_vec();
+                call_graph(&mut api,0x90,0x43,&mut args.clone()).unwrap();
+                api.sync_display_tree_from_runtime();
+                let items=api.graph_output_draw_items();
+                assert_eq!(items.len(),if p==256 {1}else{2});
+                assert_eq!(items[0].blend_mode,0x80);
+                assert_eq!(items[0].key,format!("authored:backf:{secondary}"),"the actual binding, not an opaque CPU copy");
+                assert_eq!((items[0].x,items[0].y),(0.0,-1.0));
+                assert_eq!(items[0].ignore_source_alpha,secondary==411);
+                assert_eq!(api.native_rgbx_parameter_draw(&items[0]),Some(0));
+                if p!=256 {
+                    assert_eq!(items[1].blend_mode,1,"native unmasked primary raw selector");
+                    assert_eq!(items[1].key,format!("authored:backf:{primary}"));
+                    assert_eq!((items[1].x,items[1].y),(-1.0,0.0));
+                    assert_eq!(items[1].ignore_source_alpha,primary==411);
+                    assert_eq!(api.native_rgbx_parameter_draw(&items[1]),Some(p as u16));
+                    let mut wrong=items[1].clone();wrong.rotation_degrees=1.0;
+                    assert!(api.native_rgbx_parameter_draw(&wrong).is_none());
+                }
+            }
+        }
+        assert!(!api.graph_images.contains_key("runtime:backf:0:primary"));
+        assert!(!api.graph_images.contains_key("runtime:backf:0:secondary"));
+        assert_eq!(api.graph_images["authored:backf:411"].rgba,[190,11,80,17].repeat(6));
+        // Sentinel and masked primary are distinct native draw branches.
+        let mut sentinel=[0,0,412,0,0,0x7001,-1,0,27].map(Value::Int).to_vec();
+        call_graph(&mut api,0x90,0x43,&mut sentinel).unwrap();
+        let sentinel_items=api.graph_output_draw_items();
+        assert!(sentinel_items.iter().any(|item|item.blend_mode==0xc1&&api.native_rgbx_parameter_draw(item)==Some(27)));
+        assert!(sentinel_items.iter().all(|item|api.native_rgbx_parameter_draw(item).is_none()||item.blend_mode==0xc1));
+        // The masked route uses a different native operation. A prior
+        // direct qualification cannot be borrowed by either masked pass.
+        api.store_graph_image("authored:backf:mask".into(),DecodedImage{width:3,height:2,rgba:[0,0,0,128].repeat(6)});
+        api.graph_resources.insert(413,RuntimeGraphResource::whole("authored:backf:mask".into()));
+        api.bitmap_formats.insert(413,3);api.bitmap_dimensions.insert(413,(3,2));
+        let mut masked=[0,0,411,0,0,412,413,0,27].map(Value::Int).to_vec();
+        call_graph(&mut api,0x90,0x43,&mut masked).unwrap();
+        assert!(api.graph_output_draw_items().iter().all(|item|api.native_rgbx_parameter_draw(item).is_none()));
+    }
+
+    #[test]
     fn graph90_43_backf_normal_secondary_uses_target_selector1_weight_and_raw_alpha_state() {
         let manager =
             crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
@@ -15497,7 +16857,7 @@ mod input_tests {
         assert_eq!(items[0].blend_mode, 0x80);
         assert_eq!(items[0].opacity, 1.0);
         assert_eq!(items[1].key, "test:backf-selector1-primary");
-        assert_eq!(items[1].blend_mode, 0xf0);
+        assert_eq!(items[1].blend_mode, 1);
         assert!((items[1].opacity - 0.75).abs() < f32::EPSILON);
 
         // sub_47B7C0 rejects an alpha above 256 (sub_497DB0) before
@@ -15585,16 +16945,15 @@ mod input_tests {
             Value::Int(64),
         ];
         call_graph(&mut api, 0x90, 0x43, &mut configure).unwrap();
-        assert_eq!(
-            api.graph_images["runtime:backf:0:secondary"].rgba,
-            vec![10, 20, 30, 255]
-        );
+        assert!(!api.graph_images.contains_key("runtime:backf:0:secondary"));
+        assert_eq!(api.graph_images["test:backf-xrgb-secondary"].rgba,vec![10,20,30,7]);
         let items = api.graph_draw_items();
         assert_eq!(items.len(), 2);
-        assert_eq!(items[0].key, "runtime:backf:0:secondary");
+        assert_eq!(items[0].key,"test:backf-xrgb-secondary");
+        assert!(items[0].ignore_source_alpha);
         assert_eq!(items[0].blend_mode, 0x80);
         assert_eq!(items[0].opacity, 1.0);
-        assert_eq!(items[1].blend_mode, 0xf0);
+        assert_eq!(items[1].blend_mode, 1);
     }
 
     #[test]
@@ -15734,7 +17093,8 @@ mod input_tests {
         // 256 - (256 * (256-64) * (256-128) >> 16) = 160.
         assert_eq!(properties.transparency_parameter(), 160);
         let items = api.graph_draw_items();
-        assert_eq!(items[1].blend_mode, 0xf0);
+        assert_eq!(items[1].blend_mode, 1);
+        assert_eq!(api.native_rgbx_parameter_draw(&items[1]),Some(160));
         assert!((items[1].opacity - 0.375).abs() < f32::EPSILON);
     }
 
@@ -15791,7 +17151,151 @@ mod input_tests {
     }
 
     #[test]
-    fn graph90_43_backf_sentinel_paths_materialize_target_black_and_white_fades() {
+    fn strict_backn_capture_uses_literal_copy_and_fills_failed_descriptor(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        activate_backgrounds(&mut api);
+        api.native_host_plan_enabled=true;
+        api.screen_width=3;api.screen_height=2;
+        for (id,format,color) in [(601,2,[200,80,40,128]),(602,1,[17,90,220,255]),(603,3,[128,0,0,255])] {
+            let key=format!("authored:strict-backn:{id}");
+            api.store_graph_image(key.clone(),DecodedImage{width:3,height:2,rgba:color.repeat(6)});
+            api.graph_resources.insert(id,RuntimeGraphResource::whole(key));
+            api.bitmap_formats.insert(id,format);api.bitmap_dimensions.insert(id,(3,2));
+        }
+        call_graph(&mut api,0x90,0x40,&mut [601].map(Value::Int).to_vec()).unwrap();
+        call_graph(&mut api,0x90,0x38,&mut [0,1,4,0].map(Value::Int).to_vec()).unwrap();
+        call_graph(&mut api,0x90,0x38,&mut [0,2,256,0].map(Value::Int).to_vec()).unwrap();
+        call_graph(&mut api,0x90,0x11,&mut [604,4,2,1].map(Value::Int).to_vec()).unwrap();
+        let capture=|api:&mut super::RuntimeTraceApi|{
+            api.sync_display_tree_from_runtime();
+            assert_eq!(call_graph(api,0x91,0x05,&mut [604,0,0,32767].map(Value::Int).to_vec()).unwrap(),Value::Int(0));
+            api.graph_bitmap_pixels(604).unwrap().rgba.clone()
+        };
+        assert_eq!(capture(&mut api),[100,40,20,255,100,40,20,255,100,40,20,255,0,0,0,255].repeat(2));
+        assert_eq!(api.graph_images["authored:strict-backn:601"].rgba,[200,80,40,128].repeat(6));
+        // The actual generation fails after recreation; current source
+        // may only enter after an explicit native rebind.
+        call_graph(&mut api,0x90,0x11,&mut [601,3,2,2].map(Value::Int).to_vec()).unwrap();
+        assert_eq!(capture(&mut api),[0,0,0,255].repeat(8));
+        call_graph(&mut api,0x90,0x40,&mut [602].map(Value::Int).to_vec()).unwrap();
+        assert_eq!(capture(&mut api),[17,90,220,255,17,90,220,255,17,90,220,255,0,0,0,255].repeat(2));
+        call_graph(&mut api,0x90,0x4c,&mut [1,0].map(Value::Int).to_vec()).unwrap();
+        assert_eq!(capture(&mut api),[0,0,0,255].repeat(8));
+        call_graph(&mut api,0x90,0x40,&mut [603].map(Value::Int).to_vec()).unwrap();
+        call_graph(&mut api,0x90,0x4c,&mut [1,1].map(Value::Int).to_vec()).unwrap();
+        assert_eq!(capture(&mut api),[0,0,0,255].repeat(8));
+    }
+
+    #[test]
+    fn strict_backf_mask_capture_preserves_raw_sources_and_native_q12_geometry() {
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        activate_backgrounds(&mut api);
+        api.native_host_plan_enabled=true;
+        api.screen_width=3;api.screen_height=2;
+        for (id,format,pixels) in [(601,1,[190,11,80,17].repeat(6)),(602,2,[200,10,80,128].repeat(6)),
+            (603,3,[0,0,0,255,86,0,0,255,128,0,0,255].repeat(2))] {
+            let key=format!("authored:strict-mask:{id}");
+            api.store_graph_image(key.clone(),DecodedImage{width:3,height:2,rgba:pixels});
+            api.graph_resources.insert(id,RuntimeGraphResource::whole(key));
+            api.bitmap_formats.insert(id,format);api.bitmap_dimensions.insert(id,(3,2));
+        }
+        let mut args=[-1,0,601,0,0,0x7001,603,9,128].map(Value::Int).to_vec();
+        call_graph(&mut api,0x90,0x43,&mut args).unwrap();
+        api.sync_display_tree_from_runtime();
+        let items=api.graph_output_draw_items();
+        assert_eq!(items.len(),2);
+        let source=api.direct_backf_mask_sources(&items[1]).unwrap();
+        assert_eq!((source.destination.x,source.destination.y,source.destination.width,source.destination.height),(1.0,0.0,2.0,2.0));
+        assert_eq!((source.mask_rect.x,source.mask_rect.y,source.primary_rect.x),(1.0,0.0,0.0));
+        assert_eq!(super::graph::backf_display_coefficient(86,9,128,0),4048); // native double truncation, not rational 4064
+        assert_eq!(super::graph::backf_display_coefficient(128,9,128,0),2032);
+        assert_eq!(source.coefficient_image().rgba[4*86..4*86+4],[208,15,0,255]);
+        assert!(!api.graph_images.contains_key("runtime:backf:0:primary"));
+        assert_eq!(api.graph_images["authored:strict-mask:601"].rgba,[190,11,80,17].repeat(6));
+        let expected=[255,255,255,255,190,13,82,255,222,133,168,255,255,255,255,255].repeat(2);
+        call_graph(&mut api,0x90,0x11,&mut [604,4,2,1].map(Value::Int).to_vec()).unwrap();
+        assert_eq!(call_graph(&mut api,0x91,0x05,&mut [604,0,0,32767].map(Value::Int).to_vec()).unwrap(),Value::Int(0));
+        assert_eq!(api.graph_bitmap_pixels(604).unwrap().rgba,expected);
+        // Actual format2→RGBX1 masked router is a no-op *after* the fill.
+        let mut mismatch=[-1,0,602,0,0,0x7001,603,9,128].map(Value::Int).to_vec();
+        call_graph(&mut api,0x90,0x43,&mut mismatch).unwrap();
+        assert_eq!(call_graph(&mut api,0x91,0x05,&mut [604,0,0,32767].map(Value::Int).to_vec()).unwrap(),Value::Int(0));
+        assert_eq!(api.graph_bitmap_pixels(604).unwrap().rgba,[255;32]);
+        // Replacing the mask handle invalidates its bound generation. No
+        // stale primary, cached coefficients or substitute mask can present.
+        call_graph(&mut api,0x90,0x11,&mut [603,3,2,3].map(Value::Int).to_vec()).unwrap();
+        assert!(api.graph_output_draw_items().iter().all(|item|item.owner_object!=Some(0)));
+    }
+
+    #[test]
+    fn graph90_43_backf_unmasked_sentinel_uses_conditional_solid_and_native_pixels() {
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        activate_backgrounds(&mut api);
+        api.screen_width=3;api.screen_height=2;
+        for (id,format,color) in [(501,1,[191,11,81,17]),(502,2,[200,10,80,128])] {
+            let key=format!("authored:backf-sentinel:{id}");
+            api.store_graph_image(key.clone(),DecodedImage{width:3,height:2,rgba:color.repeat(6)});
+            api.graph_resources.insert(id,RuntimeGraphResource::whole(key));
+            api.bitmap_formats.insert(id,format);api.bitmap_dimensions.insert(id,(3,2));
+        }
+        // Fully covered main display: a format2->RGBX C1 mismatch is no-op;
+        // the original does *not* clear the full target white in this case.
+        let mut full=[0,0,502,0,0,0x7001,-1,0,27].map(Value::Int).to_vec();
+        call_graph(&mut api,0x90,0x43,&mut full).unwrap();
+        api.sync_display_tree_from_runtime();
+        let items=api.graph_output_draw_items();
+        assert_eq!(items.len(),1,"do not unconditionally fill an otherwise covered target");
+        assert_eq!(items[0].blend_mode,0xc1);
+        assert_eq!(api.native_rgbx_parameter_draw(&items[0]),Some(27));
+
+        // Partial clip leaves a white base visible. The source RGB formula
+        // combines full weighted RGB before one shift (not separate floors).
+        let mut partial=[1,0,501,0,0,0x7001,-1,0,1].map(Value::Int).to_vec();
+        call_graph(&mut api,0x90,0x43,&mut partial).unwrap();
+        api.sync_display_tree_from_runtime();
+        let items=api.graph_output_draw_items();
+        assert_eq!(items.len(),2);assert_eq!(items[0].blend_mode,0x80);
+        assert_eq!(items[1].blend_mode,0xc1);assert_eq!(api.native_rgbx_parameter_draw(&items[1]),Some(1));
+        let solid=&api.graph_images[&items[0].key];assert_eq!((solid.width,solid.height,solid.rgba.len()),(1,1,4));
+        assert_eq!(items[1].key,"authored:backf-sentinel:501");
+        assert!(!api.graph_images.contains_key("runtime:backf:0:primary"));
+        assert_eq!(api.graph_images[&items[1].key].rgba,[191,11,81,17].repeat(6));
+        let capture=super::snapshot::compose_runtime_region(&api,false,None,[0,0],(3,2));
+        let expected=[191,11,81,255,191,11,81,255,255,255,255,255].repeat(2);
+        assert_eq!(capture.rgba,expected,"exact direct native source plus conditional fill");
+        // The descriptor fill covers a larger offscreen RGB snapshot too,
+        // not just the ordinary display-sized bitmap's previous allocation.
+        let capture=super::snapshot::compose_runtime_region(&api,false,None,[0,0],(4,2));
+        assert_eq!(&capture.rgba[12..16],&[255,255,255,255]);
+        // The real script-visible RGB bitmap capture uses the same exact
+        // native operation, without a resident display or faded CPU cache.
+        call_graph(&mut api,0x90,0x11,&mut [503,4,2,1].map(Value::Int).to_vec()).unwrap();
+        assert_eq!(call_graph(&mut api,0x91,0x05,&mut [503,0,0,32767].map(Value::Int).to_vec()).unwrap(),Value::Int(0));
+        let rgb=api.graph_bitmap_pixels(503).unwrap();
+        assert_eq!(rgb.rgba,capture.rgba);
+        let white_key=items[0].key.clone();
+        let revision=api.graph_image_revision(&white_key);
+        let mut partial_again=[1,0,501,0,0,0x7001,-1,0,27].map(Value::Int).to_vec();
+        call_graph(&mut api,0x90,0x43,&mut partial_again).unwrap();
+        assert_eq!(api.graph_image_revision(&white_key),revision,"do not rebuild constant fill for fading source");
+        let mut position=[0,0,0].map(Value::Int).to_vec();
+        call_graph(&mut api,0x90,0x33,&mut position).unwrap();
+        assert_eq!(api.graph_output_draw_items().len(),1,"panning back into full coverage removes the fill");
+        for (primary,x,sentinel,p,expected) in [
+            (502,0,0x7001,27,[0,0,0,255]),(502,1,0x7001,27,[255,255,255,255]),
+            (502,0,0x7000,27,[89,4,35,255]),(502,0,-1,0,[100,5,40,255]),
+        ] {
+            let mut args=[x,0,primary,0,0,sentinel,-1,0,p].map(Value::Int).to_vec();
+            call_graph(&mut api,0x90,0x43,&mut args).unwrap();
+            assert_eq!(super::snapshot::compose_runtime_region(&api,false,None,[0,0],(1,1)).rgba,expected);
+        }
+    }
+
+    #[test]
+    fn graph90_43_backf_sentinel_paths_keep_native_raw_source_and_exact_snapshot_fades() {
         let manager =
             crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
         let mut api = super::RuntimeTraceApi::new(manager);
@@ -15822,17 +17326,19 @@ mod input_tests {
             Value::Int(128),
         ];
         call_graph(&mut api, 0x90, 0x43, &mut white).unwrap();
-        assert_eq!(
-            &api.graph_images["runtime:backf:0:primary"].rgba[..4],
-            &[227, 177, 152, 255]
-        );
+        assert!(!api.graph_images.contains_key("runtime:backf:0:primary"));
+        assert_eq!(api.graph_images[key].rgba,[200,100,50,255]);
+        let output=super::snapshot::compose_runtime_region(&api,false,None,[0,0],(1,1));
+        assert_eq!(output.rgba,[227,177,152,255]);
         assert_eq!(
             &api.graph_images["runtime:backf:0:sentinel:28673"].rgba[..4],
             &[255, 255, 255, 255]
         );
         let white_items = api.graph_draw_items();
         assert_eq!(white_items.len(), 2);
-        assert!(white_items.iter().all(|item| item.opacity == 1.0));
+        assert_eq!(white_items[0].opacity,1.0);
+        assert_eq!(white_items[1].opacity,0.5);
+        assert_eq!(white_items[1].blend_mode,0xc1);
 
         let mut black = vec![
             Value::Int(0),
@@ -15846,10 +17352,9 @@ mod input_tests {
             Value::Int(128),
         ];
         call_graph(&mut api, 0x90, 0x43, &mut black).unwrap();
-        assert_eq!(
-            &api.graph_images["runtime:backf:0:primary"].rgba[..4],
-            &[100, 50, 25, 255]
-        );
+        let output=super::snapshot::compose_runtime_region(&api,false,None,[0,0],(1,1));
+        assert_eq!(output.rgba,[100,50,25,255]);
+        assert!(!api.graph_images.contains_key("runtime:backf:0:primary"));
         assert_eq!(
             &api.graph_images["runtime:backf:0:sentinel:28672"].rgba[..4],
             &[0, 0, 0, 255]
@@ -15868,10 +17373,9 @@ mod input_tests {
         ];
         call_graph(&mut api, 0x90, 0x43, &mut no_base).unwrap();
         assert!(!api.graph_layers.contains_key(&BACK_F_SECONDARY_LAYER_ID));
-        assert_eq!(
-            &api.graph_images["runtime:backf:0:primary"].rgba[..4],
-            &[100, 50, 25, 255]
-        );
+        let output=super::snapshot::compose_runtime_region(&api,false,None,[0,0],(1,1));
+        assert_eq!(output.rgba,[100,50,25,255]);
+        assert!(!api.graph_images.contains_key("runtime:backf:0:primary"));
     }
 
     #[test]
@@ -16138,6 +17642,85 @@ mod input_tests {
     }
 
     #[test]
+    fn graph90_41_backb_main_rgbx_mixed_format_router_ownership() {
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        activate_backgrounds(&mut api);
+        for (id,format,color) in [(301,1,[190,11,80,17]),(302,2,[20,110,40,128])] {
+            let key=format!("authored:backb:{id}");
+            api.store_graph_image(key.clone(),DecodedImage{width:3,height:2,rgba:color.repeat(6)});
+            api.graph_resources.insert(id,RuntimeGraphResource::whole(key));
+            api.bitmap_formats.insert(id,format);api.bitmap_dimensions.insert(id,(3,2));
+        }
+        for (primary,secondary) in [(301,302),(302,301),(301,301),(302,302)] {
+            for p in [0,1,27,128,255,256] {
+                call_graph(&mut api,0x90,0x41,&mut vec![Value::Int(primary),Value::Int(secondary),Value::Int(p)]).unwrap();
+                api.sync_display_tree_from_runtime();
+                let items=api.graph_output_draw_items();
+                assert_eq!(items.len(),if p==256 {1}else{2});
+                assert_eq!(items[0].blend_mode,0x80);
+                assert_eq!(items[0].key,format!("authored:backb:{secondary}"));
+                assert_eq!(items[0].ignore_source_alpha,secondary==301,"secondary's actual bound format, never primary's");
+                assert_eq!(api.native_rgbx_parameter_draw(&items[0]),Some(0));
+                if p!=256 {
+                    assert_eq!(items[1].blend_mode,0xf0);
+                    assert_eq!(items[1].key,format!("authored:backb:{primary}"));
+                    assert_eq!(items[1].ignore_source_alpha,primary==301);
+                    assert_eq!(api.native_rgbx_parameter_draw(&items[1]),Some(p as u16));
+                }
+            }
+        }
+        for primary in [301,302] {
+            for (sentinel,mode) in [(0x7000,0xc0),(0x7001,0xc1)] {
+                for p in [0,1,27,128,255,256] {
+                    call_graph(&mut api,0x90,0x41,&mut vec![Value::Int(primary),Value::Int(sentinel),Value::Int(p)]).unwrap();
+                    api.sync_display_tree_from_runtime();
+                    let items=api.graph_output_draw_items();
+                    assert_eq!(items.len(),1);
+                    assert_eq!(items[0].blend_mode,mode);
+                    assert_eq!(items[0].ignore_source_alpha,primary==301);
+                    assert_eq!(api.native_rgbx_parameter_draw(&items[0]),Some(p as u16));
+                    let mut transformed=items[0].clone();transformed.rotation_degrees=1.0;
+                    assert!(api.native_rgbx_parameter_draw(&transformed).is_none());
+                    let mut clipped=items[0].clone();
+                    clipped.clip=Some(super::RuntimeClipRect{x:1.0,y:0.0,width:1.0,height:2.0});
+                    assert_eq!(api.native_rgbx_parameter_draw(&clipped),Some(p as u16));
+                    clipped.clip.as_mut().unwrap().x=0.5;
+                    assert!(api.native_rgbx_parameter_draw(&clipped).is_none());
+                    let mut wrong_source=items[0].clone();wrong_source.src_x=1.0;
+                    assert!(api.native_rgbx_parameter_draw(&wrong_source).is_none());
+                    let mut wrong_format=items[0].clone();wrong_format.ignore_source_alpha=!wrong_format.ignore_source_alpha;
+                    assert!(api.native_rgbx_parameter_draw(&wrong_format).is_none());
+                    let mut wrong_key=items[0].clone();wrong_key.key="unbound".into();
+                    assert!(api.native_rgbx_parameter_draw(&wrong_key).is_none());
+                }
+            }
+        }
+        // The same texture key in both background roles, and two other
+        // nearby display owners with that very key, must not be mistaken
+        // for the secondary copy during the source-role ordering.
+        call_graph(&mut api,0x90,0x41,&mut vec![Value::Int(302),Value::Int(302),Value::Int(27)]).unwrap();
+        call_graph(&mut api,0x90,0x3a,&mut vec![Value::Int(0),Value::Int(100)]).unwrap();
+        let mut sprites=Vec::new();
+        for priority in [99,101] {
+            let Value::Int(sprite)=call_graph(&mut api,0x90,0x50,&mut vec![]).unwrap() else {panic!("Sprite");};
+            call_graph(&mut api,0x90,0x56,&mut vec![Value::Int(sprite),Value::Int(0),Value::Int(0),Value::Int(302),Value::Int(128),Value::Int(0),Value::Int(priority)]).unwrap();
+            call_graph(&mut api,0x90,0x54,&mut vec![Value::Int(sprite),Value::Int(1)]).unwrap();
+            sprites.push(sprite);
+        }
+        api.sync_display_tree_from_runtime();
+        let items=api.graph_output_draw_items();
+        assert_eq!(items.len(),4);
+        assert_eq!(items.iter().map(|i|i.owner_object).collect::<Vec<_>>(),vec![Some(sprites[0]),Some(0),Some(0),Some(sprites[1])]);
+        assert_eq!(items.iter().map(|i|i.blend_mode).collect::<Vec<_>>(),vec![0x80,0x80,0xf0,0x80]);
+        for sprite in sprites {call_graph(&mut api,0x90,0x51,&mut vec![Value::Int(sprite)]).unwrap();}
+        // Replacing a bound resource generation invalidates both BackB
+        // passes rather than letting stale or mismatched pixels be admitted.
+        api.graph_resources.insert(302,RuntimeGraphResource::whole("authored:backb:302".into()));
+        assert!(api.graph_output_draw_items().is_empty());
+    }
+
+    #[test]
     fn graph90_42_backs_uses_target_quad_seam_and_generation_checks() {
         let manager =
             crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
@@ -16313,6 +17896,1916 @@ mod input_tests {
         let mut draw = vec![Value::Int(sprite), Value::Int(1)];
         call_graph(&mut api, 0x90, 0x54, &mut draw).unwrap();
         assert_eq!(api.graph_draw_items().len(), 1);
+    }
+
+    #[test]
+    fn native_mode2_identity_uses_plain_router_without_reclassifying_vm(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;
+        let bitmap=1204;
+        call_graph(&mut api,0x90,0x11,&mut [bitmap,5,3,2].map(Value::Int).to_vec()).unwrap();
+        let Value::Int(sprite)=call_graph(&mut api,0x90,0x50,&mut vec![]).unwrap() else{panic!("Sprite");};
+        for p in [0,27,256] {
+            call_graph(&mut api,0x90,0x59,&mut [sprite,-1,5,bitmap,2,1,0,65536,65536,1,4,p,100].map(Value::Int).to_vec()).unwrap();
+            call_graph(&mut api,0x90,0x54,&mut [sprite,1].map(Value::Int).to_vec()).unwrap();
+            api.sync_display_tree_from_runtime();
+            let item=api.graph_draw_items().into_iter().find(|i|i.owner_object==Some(sprite)).unwrap();
+            assert_eq!(api.graph90_sprite_mode(sprite),Some(2));
+            assert_eq!((item.x,item.y,item.width,item.height),(-3.0,4.0,5.0,3.0));
+            assert_eq!(api.native_rgbx_parameter_draw(&item),Some(p as u16));
+        }
+        // Native descriptor replacement invalidates this stored generation.
+        call_graph(&mut api,0x90,0x11,&mut [bitmap,5,3,2].map(Value::Int).to_vec()).unwrap();
+        assert!(api.graph_draw_items().iter().all(|i|i.owner_object!=Some(sprite)));
+        call_graph(&mut api,0x90,0x57,&mut [sprite,bitmap].map(Value::Int).to_vec()).unwrap();
+        assert!(api.graph_draw_items().iter().any(|i|i.owner_object==Some(sprite)&&api.native_rgbx_parameter_draw(i)==Some(256)));
+        // Actual property 0x41 immediately rebuilds, then a new
+        // constructor resets its base override rather than reusing it.
+        call_graph(&mut api,0x90,0x38,&mut [sprite,0x41,65536,0].map(Value::Int).to_vec()).unwrap();
+        assert!(!api.sprite_uses_plain_bitmap_draw(sprite));
+        call_graph(&mut api,0x90,0x59,&mut [sprite,-1,5,bitmap,2,1,0,131072,65536,0,4,27,100].map(Value::Int).to_vec()).unwrap();
+        let item=api.graph_draw_items().into_iter().find(|i|i.owner_object==Some(sprite)).unwrap();
+        assert_eq!(api.native_rgbx_parameter_draw(&item),Some(27));
+    }
+
+    #[test]
+    fn actual_mode5_raw_level0_uses_native_fixed16_samples_and_source_generation(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;
+        api.screen_width=5;api.screen_height=5;
+        let source=[200,0,0,128,0,200,0,255,0,0,200,64,121,43,181,254,121,43,181,254,121,43,181,254].to_vec();
+        for sf in [1,2]{
+            let bitmap=1220+sf;
+            let key=format!("runtime:bitmap:{bitmap}");
+            api.store_graph_image(key.clone(),DecodedImage{width:3,height:2,rgba:source.clone()});
+            api.graph_resources.insert(bitmap,RuntimeGraphResource::whole(key.clone()));
+            api.bitmap_dimensions.insert(bitmap,(3,2));api.bitmap_formats.insert(bitmap,sf);
+            let Value::Int(sprite)=call_graph(&mut api,0x90,0x50,&mut vec![]).unwrap() else{panic!("Sprite");};
+            // perspective=640 and z=-640 select exact scale 2;
+            // actual projected vector (-1,-1) reaches (0,0) at centre(2,2).
+            for (interpolation,mode,parameter) in [(0,4,128),(1,1,27),(1,0,0)]{
+                let args=[sprite,-65536,-65536,-640*65536,bitmap,-1,0,0,0,0,0,640,1,interpolation,mode,parameter,100];
+                call_graph(&mut api,0x90,0x5c,&mut args.map(Value::Int).to_vec()).unwrap();
+                call_graph(&mut api,0x90,0x54,&mut vec![Value::Int(sprite),Value::Int(1)]).unwrap();
+                api.sync_display_tree_from_runtime();
+                let item=api.graph_draw_items().into_iter().find(|i|i.owner_object==Some(sprite)).unwrap();
+                assert_eq!([item.x,item.y,item.width,item.height],[0.0,0.0,5.0,3.0]);
+                let sample=api.native_sprite_fixed16_sample(&item,true).expect("actual projected raw sample");
+                assert_eq!((sample.destination,sample.start_q16,sample.step_x_q16,sample.step_y_q16),([0,0,5,3],[0,0],[32768,0],[0,32768]));
+                assert_eq!((sample.source_format,sample.bilinear_q4,sample.direct_alpha),(sf as u8,interpolation!=0,sf==2&&matches!(mode,0|1|0x20)));
+                assert_eq!(api.native_rgbx_parameter_draw(&item),Some(parameter as u16));
+                assert!(item.destination_quad.is_none()&&!item.linear_sampling);
+                assert_eq!(api.graph_images[&item.key].rgba,source);
+            }
+            // Projected low word is the real fractional display origin;
+            // 0x8000's mode 0 only suppresses it at z=0, mode 1 also
+            // suppresses it at nonzero Z. The 42E2D0 bounds low words
+            // remain independent in both cases.
+            for (enabled,rounding,expected_fraction) in [(0,0,[32768,0]),(1,0,[32768,0]),(1,1,[0,0])]{
+                call_graph(&mut api,0x90,0x38,&mut [sprite,0x8000,enabled,rounding].map(Value::Int).to_vec()).unwrap();
+                let args=[sprite,-49152,-32768,-640*65536,bitmap,-1,0,0,0,0,0,640,1,1,4,128,100];
+                call_graph(&mut api,0x90,0x5c,&mut args.map(Value::Int).to_vec()).unwrap();
+                call_graph(&mut api,0x90,0x54,&mut [sprite,1].map(Value::Int).to_vec()).unwrap();
+                api.sync_display_tree_from_runtime();
+                let item=api.graph_draw_items().into_iter().find(|i|i.owner_object==Some(sprite)).unwrap();
+                let expected_y=if enabled!=0&&rounding==1{2.0}else{1.0};
+                assert_eq!([item.x,item.y,item.width,item.height],[0.0,expected_y,5.0,3.0]);
+                let applied=&api.graph_object_properties[&sprite].native;
+                assert_eq!([applied.fixed_position_x_16_16,applied.fixed_position_y_16_16],
+                    if enabled!=0&&rounding==1{[-65536,0]}else{[-49152,-32768]});
+                let raster=api.graph_mode5_render_states[&sprite].native_fixed_raster.unwrap();
+                assert_eq!(raster.display_fraction_q16,expected_fraction);
+                let sample=api.native_sprite_fixed16_sample(&item,true).unwrap();
+                assert_eq!((sample.destination,sample.start_q16,sample.step_x_q16,sample.step_y_q16),([0,expected_y as i32,5,3],[-expected_fraction[0]/2,0],[32768,0],[0,32768]));
+            }
+            // Replacing the numeric bitmap slot invalidates the retained
+            // descriptor; explicit configure, not an ordinary progress
+            // update, is needed to bind the new source.
+            call_graph(&mut api,0x90,0x11,&mut [bitmap,3,2,sf].map(Value::Int).to_vec()).unwrap();
+            call_graph(&mut api,0x90,0x35,&mut [sprite,128].map(Value::Int).to_vec()).unwrap();
+            api.sync_display_tree_from_runtime();
+            assert!(api.graph_draw_items().iter().all(|i|i.owner_object!=Some(sprite)));
+        }
+    }
+
+    #[test]
+    fn actual_mode5_raw_mip_retains_source_until_explicit_native_refresh(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.screen_width=5;api.screen_height=5;
+        let bitmap=1230;
+        api.store_runtime_bitmap(bitmap,DecodedImage{width:8,height:8,rgba:[200,0,0,128].repeat(64)},2);
+        let Value::Int(sprite)=call_graph(&mut api,0x90,0x50,&mut vec![]).unwrap() else{panic!("Sprite");};
+        call_graph(&mut api,0x90,0x5c,&mut [sprite,-2*65536,-2*65536,640*65536,bitmap,-1,0,0,0,0,0,640,0,1,4,128,100].map(Value::Int).to_vec()).unwrap();
+        call_graph(&mut api,0x90,0x54,&mut [sprite,1].map(Value::Int).to_vec()).unwrap();
+        api.sync_display_tree_from_runtime();
+        let key=format!("runtime:sprite-mode5-mip:{sprite}");
+        let item=api.graph_draw_items().into_iter().find(|i|i.owner_object==Some(sprite)).unwrap();
+        assert_eq!(item.key,key);
+        assert_eq!([item.x,item.y,item.width,item.height],[0.0,0.0,4.0,4.0]);
+        assert_eq!((api.graph_images[&key].width,api.graph_images[&key].height),(4,4));
+        assert_eq!(api.graph_images[&key].rgba,[200,0,0,128].repeat(16));
+        let sample=api.native_sprite_fixed16_sample(&item,true).unwrap();
+        assert_eq!((sample.destination,sample.start_q16,sample.step_x_q16,sample.step_y_q16),([0,0,4,4],[0,0],[65536,0],[0,65536]));
+        let revision=api.graph_image_revision(&key);
+        api.store_runtime_bitmap(1231,DecodedImage{width:8,height:8,rgba:[0,0,200,254].repeat(64)},2);
+        api.composite_graph_bitmap(bitmap,1231,0,0,0x80,0).unwrap();
+        call_graph(&mut api,0x90,0x35,&mut [sprite,128].map(Value::Int).to_vec()).unwrap();
+        api.sync_display_tree_from_runtime();
+        assert_eq!(api.graph_images[&key].rgba,[200,0,0,128].repeat(16));
+        assert_eq!(api.graph_image_revision(&key),revision);
+        call_graph(&mut api,0x90,0x53,&mut [sprite,0,0,8,8].map(Value::Int).to_vec()).unwrap();
+        api.sync_display_tree_from_runtime();
+        assert_eq!(api.graph_images[&key].rgba,[0,0,200,254].repeat(16));
+        assert_ne!(api.graph_image_revision(&key),revision);
+        let item=api.graph_draw_items().into_iter().find(|i|i.owner_object==Some(sprite)).unwrap();
+        assert_eq!(api.native_sprite_fixed16_sample(&item,true).unwrap(),sample);
+        assert!(!api.graph_images.contains_key(&format!("runtime:sprite-mode5-raster:{sprite}")));
+    }
+
+    #[test]
+    fn actual_mode5_mip_four_odd_levels_have_exact_original_source_bytes_and_owner_release(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.screen_width=64;api.screen_height=64;
+        let mut rgba=Vec::new();
+        for y in 0..35{for x in 0..33{
+            rgba.extend([x*17+y*3+1,x*5+y*13+2,x*7+y*11+3,x*9+y*2+4].map(|v|v as u8));
+        }}
+        let original=[
+            ([17,18],0x65a70defe520050du64,[12,12,13,10],[135,92,89,104]),
+            ([9,9],0x38e5cf7991d7ec3d,[32,30,31,21],[133,83,81,103]),
+            ([5,5],0xcf733db7a1691af9,[72,66,67,43],[133,83,81,103]),
+            ([3,3],0xac1ae8ecddbcefe4,[122,133,135,87],[133,83,81,103]),
+        ];
+        for sf in [1,2]{
+            let bitmap=1232+sf;
+            api.store_runtime_bitmap(bitmap,DecodedImage{width:33,height:35,rgba:rgba.clone()},sf);
+            let Value::Int(sprite)=call_graph(&mut api,0x90,0x50,&mut vec![]).unwrap() else{panic!("Sprite");};
+            let key=format!("runtime:sprite-mode5-mip:{sprite}");
+            let mut previous_revision=0;
+            for (n,(dimensions,digest,first,last)) in original.into_iter().enumerate(){
+                let level=n+1;
+                let z=64*65536*((1<<level)-1);
+                call_graph(&mut api,0x90,0x5c,&mut [sprite,-32*65536,-32*65536,z,bitmap,-1,0,0,0,0,0,64,0,1,4,128,100].map(Value::Int).to_vec()).unwrap();
+                call_graph(&mut api,0x90,0x54,&mut [sprite,1].map(Value::Int).to_vec()).unwrap();
+                api.sync_display_tree_from_runtime();
+                let item=api.graph_draw_items().into_iter().find(|i|i.owner_object==Some(sprite)).unwrap();
+                let image=&api.graph_images[&key];
+                assert_eq!([image.width,image.height],dimensions);
+                assert_eq!(&image.rgba[..4],&first);
+                assert_eq!(&image.rgba[image.rgba.len()-4..],&last);
+                let actual=image.rgba.iter().fold(14695981039346656037u64,|h,&b|(h^u64::from(b)).wrapping_mul(1099511628211));
+                assert_eq!(actual,digest,"native format {sf}, mip level {level}");
+                let sample=api.native_sprite_fixed16_sample(&item,true).unwrap();
+                assert_eq!(sample.source_format,sf as u8);
+                assert_eq!((sample.destination,sample.start_q16,sample.step_x_q16,sample.step_y_q16),
+                    ([0,0,dimensions[0] as i32,dimensions[1] as i32],[0,0],[65536,0],[0,65536]));
+                let revision=api.graph_image_revision(&key);
+                assert_ne!(revision,previous_revision);
+                previous_revision=revision;
+            }
+            // Numerical bitmap replacement is not a new live source
+            // until explicit native configure; release retires mip key.
+            api.store_runtime_bitmap(bitmap,DecodedImage{width:33,height:35,rgba:[0,0,0,255].repeat(33*35)},sf);
+            call_graph(&mut api,0x90,0x35,&mut [sprite,128].map(Value::Int).to_vec()).unwrap();
+            api.sync_display_tree_from_runtime();
+            assert!(api.graph_draw_items().iter().all(|i|i.owner_object!=Some(sprite)));
+            call_graph(&mut api,0x90,0x51,&mut [sprite].map(Value::Int).to_vec()).unwrap();
+            assert!(!api.graph_images.contains_key(&key));
+            let Value::Int(next)=call_graph(&mut api,0x90,0x50,&mut vec![]).unwrap() else{panic!("Sprite");};
+            call_graph(&mut api,0x90,0x5c,&mut [next,-32*65536,-32*65536,64*65536,bitmap,-1,0,0,0,0,0,64,0,1,4,128,100].map(Value::Int).to_vec()).unwrap();
+            call_graph(&mut api,0x90,0x54,&mut [next,1].map(Value::Int).to_vec()).unwrap();
+            api.sync_display_tree_from_runtime();
+            let item=api.graph_draw_items().into_iter().find(|i|i.owner_object==Some(next)).unwrap();
+            assert_eq!(api.graph_images[&item.key].rgba,[0,0,0,255].repeat(17*18));
+            assert_ne!(api.graph_image_revision(&item.key),previous_revision);
+            call_graph(&mut api,0x90,0x51,&mut [next].map(Value::Int).to_vec()).unwrap();
+        }
+    }
+
+    #[test]
+    fn actual_mode5_virtual_row_source_keeps_exact_offsets_and_owner(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.screen_width=20;api.screen_height=20;
+        let source=DecodedImage{width:5,height:4,rgba:(0..80).map(|i|(i*7+11) as u8).collect()};
+        for sf in [1,2]{
+            let bitmap=1260+sf;
+            api.store_runtime_bitmap(bitmap,source.clone(),sf);
+            let Value::Int(sprite)=call_graph(&mut api,0x90,0x50,&mut vec![]).unwrap() else{panic!("Sprite");};
+            let key=format!("runtime:sprite-mode5-deform:{sprite}");
+            call_graph(&mut api,0x90,0x5c,&mut [sprite,-2*65536,-2*65536,0,bitmap,-1,0,0,0,0,0,640,0,1,4,128,100].map(Value::Int).to_vec()).unwrap();
+            call_graph(&mut api,0x90,0x54,&mut [sprite,1].map(Value::Int).to_vec()).unwrap();
+            let mut revision=0;
+            // Four exact cardinal offsets, obtained independently from
+            // 41D3D0 on this authored 5x4 bitmap. Phase rotates the table,
+            // including both positive subpixel and negative reverse taps.
+            let cardinal=[-65536i32,16384,-65536,-147456];
+            for phase in [0,1,2,3]{
+                call_graph(&mut api,0x90,0x38,&mut [sprite,0x60,(4<<16)|phase,32768].map(Value::Int).to_vec()).unwrap();
+                // Property 0x60 is a pending source value; the original
+                // 0x41 setter immediately rebuilds the projected Sprite.
+                assert_eq!(api.graph_image_revision(&key),revision);
+                call_graph(&mut api,0x90,0x38,&mut [sprite,0x41,0,0].map(Value::Int).to_vec()).unwrap();
+                api.sync_display_tree_from_runtime();
+                let state=api.graph_mode5_render_states[&sprite];
+                assert_eq!(state.native_deform_extent,Some([7,4]));
+                let image=&api.graph_images[&key];
+                assert_eq!((image.width,image.height),(1,4));
+                let offsets:Vec<_>=image.rgba.chunks_exact(4).map(|c|i32::from_le_bytes(c.try_into().unwrap())).collect();
+                let expected:Vec<_>=(0..4).map(|i|cardinal[((i+phase) as usize)%4]).collect();
+                assert_eq!(offsets,expected);
+                assert_ne!(api.graph_image_revision(&key),revision);
+                revision=api.graph_image_revision(&key);
+                let item=api.graph_draw_items().into_iter().find(|i|i.owner_object==Some(sprite)).unwrap();
+                let sample=api.native_sprite_fixed16_sample(&item,true).unwrap();
+                assert_eq!(sample.source_format,sf as u8);
+                assert_eq!((item.src_width,item.src_height),(5.0,4.0));
+                assert_eq!(api.graph_images[&item.key].rgba,source.rgba);
+                assert!(!api.graph_images.contains_key(&format!("runtime:sprite-mode5-raster:{sprite}")));
+                // Graph91:05 is a script-visible native bitmap capture,
+                // not an ordinary CPU presentation. Independently build
+                // the original virtual source then the exact unit inverse.
+                assert_eq!((sample.destination,sample.start_q16,sample.step_x_q16,sample.step_y_q16),([6,8,8,4],[-65536,0],[65536,0],[0,65536]));
+                let mut rgba=Vec::new();
+                for y in 0..4{
+                    let q=expected[y as usize];
+                    let frac=(q>>12)&15;
+                    let raw=|x:i32|-> [u8;4]{
+                        if !(0..5).contains(&x){return [0;4];}
+                        let at=((y*5+x)*4) as usize;
+                        source.rgba[at..at+4].try_into().unwrap()
+                    };
+                    for vx in -1..7{
+                        let mut pixel=[0;4];
+                        if vx>=0{
+                            let a=raw((q>>16)+vx);let b=raw((q>>16)+vx+1);
+                            for c in 0..4{pixel[c]=((i32::from(a[c])*(16-frac)+i32::from(b[c])*frac)/16) as u8;}
+                            if sf==1{pixel[3]=255;}
+                        }
+                        rgba.extend(pixel);
+                    }
+                }
+                let mut expected_capture=DecodedImage{width:20,height:20,rgba:[0,0,0,255].repeat(400)};
+                assert!(super::bitmap_blend::blit_mode(&mut expected_capture,1,&DecodedImage{width:8,height:4,rgba},2,6,8,4,128));
+                for pixel in expected_capture.rgba.chunks_exact_mut(4){pixel[3]=255;}
+                call_graph(&mut api,0x90,0x11,&mut [1270,20,20,1].map(Value::Int).to_vec()).unwrap();
+                assert_eq!(call_graph(&mut api,0x91,0x05,&mut [1270,0,0,32767].map(Value::Int).to_vec()).unwrap(),Value::Int(0));
+                assert_eq!(api.graph_bitmap_pixels(1270).unwrap().rgba,expected_capture.rgba);
+                // A read-only progress change with identical phase
+                // must keep the exact owned coefficient generation.
+                call_graph(&mut api,0x90,0x35,&mut [sprite,128].map(Value::Int).to_vec()).unwrap();
+                api.sync_display_tree_from_runtime();
+                assert_eq!(api.graph_image_revision(&key),revision);
+            }
+            call_graph(&mut api,0x90,0x51,&mut [sprite].map(Value::Int).to_vec()).unwrap();
+            assert!(!api.graph_images.contains_key(&key));
+        }
+    }
+
+    #[test]
+    fn actual_mode5_rgb_dual_retains_cache_level_both_sources_and_mix_until_native_rebuild(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.screen_width=20;api.screen_height=20;
+        let first=DecodedImage{width:8,height:8,rgba:[200,20,11,3].repeat(64)};
+        let second=DecodedImage{width:8,height:8,rgba:[10,180,100,91].repeat(64)};
+        api.store_runtime_bitmap(1280,first.clone(),1);api.store_runtime_bitmap(1281,second.clone(),1);
+        let Value::Int(sprite)=call_graph(&mut api,0x90,0x50,&mut vec![]).unwrap() else{panic!("Sprite");};
+        let primary_key=format!("runtime:sprite-mode5-dual:{sprite}:primary");
+        let secondary_key=format!("runtime:sprite-mode5-dual:{sprite}:secondary");
+        call_graph(&mut api,0x90,0x5c,&mut [sprite,-2*65536,-2*65536,-640*65536,1280,1281,27,3,0,0,0,640,0,1,4,128,100].map(Value::Int).to_vec()).unwrap();
+        call_graph(&mut api,0x90,0x54,&mut [sprite,1].map(Value::Int).to_vec()).unwrap();
+        api.sync_display_tree_from_runtime();
+        let receipt=api.graph_mode5_render_states[&sprite].native_dual.unwrap().0;
+        assert_eq!((receipt.level,receipt.mix,receipt.dimensions),(0,27,[8,8]));
+        let revisions=[api.graph_image_revision(&primary_key),api.graph_image_revision(&secondary_key)];
+        assert_eq!(api.graph_images[&primary_key],first);assert_eq!(api.graph_images[&secondary_key],second);
+        // Bitmap mutation of same numeric generation and moving from
+        // scale2 to scale0.5 do not rebuild the existing dual cache.
+        api.store_runtime_bitmap(1282,DecodedImage{width:8,height:8,rgba:[0,99,200,1].repeat(64)},1);
+        api.composite_graph_bitmap(1280,1282,0,0,0x80,0).unwrap();
+        call_graph(&mut api,0x90,0x38,&mut [sprite,0x42,16384,16384].map(Value::Int).to_vec()).unwrap();
+        api.sync_display_tree_from_runtime();
+        let state=api.graph_mode5_render_states[&sprite];
+        assert_eq!(state.native_dual.unwrap().0,receipt);
+        assert_eq!(state.native_fixed_raster.unwrap().scales,[32768;2]);
+        assert_eq!(api.graph_images[&primary_key],first);
+        assert_eq!([api.graph_image_revision(&primary_key),api.graph_image_revision(&secondary_key)],revisions);
+        // Real fixed-parameter progress changes mix. The native retained
+        // cache is rebuilt at selected mip1 from the existing mip chain,
+        // whose snapshot remains old until explicit native mip refresh.
+        call_graph(&mut api,0x90,0x35,&mut [sprite,128].map(Value::Int).to_vec()).unwrap();
+        api.sync_display_tree_from_runtime();
+        let state=api.graph_mode5_render_states[&sprite];
+        let new=state.native_dual.unwrap().0;
+        assert_eq!((new.level,new.mix,new.dimensions),(1,128,[4,4]));
+        assert_eq!(api.graph_images[&primary_key].rgba,[200,20,11,3].repeat(16));
+        assert_eq!(api.graph_images[&secondary_key].rgba,[10,180,100,91].repeat(16));
+        let item=api.graph_draw_items().into_iter().find(|i|i.owner_object==Some(sprite)).unwrap();
+        assert_eq!(item.key,primary_key);assert_eq!(api.native_sprite_fixed16_sample(&item,true).unwrap().source_format,1);
+        assert!(!api.graph_images.contains_key(&format!("runtime:sprite-mode5-raster:{sprite}")));
+        assert!(!api.graph_images.contains_key(&format!("runtime:sprite-mode5:{sprite}:cache")));
+        let versions=[api.graph_image_revision(&primary_key),api.graph_image_revision(&secondary_key)];
+        call_graph(&mut api,0x90,0x35,&mut [sprite,129].map(Value::Int).to_vec()).unwrap();
+        api.sync_display_tree_from_runtime();
+        assert_eq!(api.graph_mode5_render_states[&sprite].native_dual.unwrap().0.mix,129);
+        assert_eq!([api.graph_image_revision(&primary_key),api.graph_image_revision(&secondary_key)],versions);
+        // Actual source slot replacement cannot make a retained descriptor
+        // silently read the new bitmap. Explicit rebind reconstructs it.
+        api.store_runtime_bitmap(1281,DecodedImage{width:8,height:8,rgba:[80,70,60,255].repeat(64)},1);
+        call_graph(&mut api,0x90,0x35,&mut [sprite,192].map(Value::Int).to_vec()).unwrap();
+        api.sync_display_tree_from_runtime();
+        assert!(api.graph_draw_items().iter().all(|i|i.owner_object!=Some(sprite)));
+        call_graph(&mut api,0x90,0x5c,&mut [sprite,-2*65536,-2*65536,-640*65536,1280,1281,256,3,0,0,0,640,0,0,4,128,100].map(Value::Int).to_vec()).unwrap();
+        call_graph(&mut api,0x90,0x54,&mut [sprite,1].map(Value::Int).to_vec()).unwrap();
+        api.sync_display_tree_from_runtime();
+        assert_eq!(api.graph_mode5_render_states[&sprite].native_dual.unwrap().0.mix,256);
+        assert_eq!(api.graph_images[&secondary_key].rgba,[80,70,60,255].repeat(64));
+        call_graph(&mut api,0x90,0x51,&mut [sprite].map(Value::Int).to_vec()).unwrap();
+        assert!(!api.graph_images.contains_key(&primary_key)&&!api.graph_images.contains_key(&secondary_key));
+        // Explicit source qualification: unknown hardware-dependent ARGB
+        // reciprocal is not a portable cache fallback in strict render IR.
+        api.store_runtime_bitmap(1283,first,2);api.store_runtime_bitmap(1284,second,2);
+        let Value::Int(argb)=call_graph(&mut api,0x90,0x50,&mut vec![]).unwrap() else{panic!("Sprite");};
+        call_graph(&mut api,0x90,0x5c,&mut [argb,0,0,-640*65536,1283,1284,128,3,0,0,0,640,0,0,4,128,100].map(Value::Int).to_vec()).unwrap();
+        assert_eq!(super::snapshot::take_raster_error().as_deref(),Some("Unqualified native ARGB projected dual cache reciprocal"));
+    }
+
+    #[test]
+    fn actual_mode5_level_zero_downscale_adjusts_inverse_pivot_not_native_bounds(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.screen_width=5;api.screen_height=5;
+        let bitmap=1229;
+        call_graph(&mut api,0x90,0x11,&mut [bitmap,5,5,2].map(Value::Int).to_vec()).unwrap();
+        let Value::Int(sprite)=call_graph(&mut api,0x90,0x50,&mut vec![]).unwrap() else{panic!("Sprite");};
+        // 640/(640+160)=0.8, original 42B83D adjusts only inverse
+        // sampling by (65536-scale)/2 when no mip was selected.
+        call_graph(&mut api,0x90,0x5c,&mut [sprite,-65536,-65536,160*65536,bitmap,-1,0,0,0,0,0,640,0,1,4,128,100].map(Value::Int).to_vec()).unwrap();
+        call_graph(&mut api,0x90,0x54,&mut [sprite,1].map(Value::Int).to_vec()).unwrap();
+        api.sync_display_tree_from_runtime();
+        let item=api.graph_draw_items().into_iter().find(|i|i.owner_object==Some(sprite)).unwrap();
+        let raster=api.graph_mode5_render_states[&sprite].native_fixed_raster.unwrap();
+        assert_eq!((raster.scales,raster.pivot_q16,raster.extent),([52428;2],[6554;2],[4;2]));
+        let sample=api.native_sprite_fixed16_sample(&item,true).unwrap();
+        assert_eq!([item.x,item.y,item.width,item.height],[1.0,1.0,4.0,4.0]);
+        assert_eq!((sample.destination,sample.start_q16,sample.step_x_q16,sample.step_y_q16),
+            ([1,1,4,4],[6554;2],[81921,0],[0,81921]));
+        assert_eq!(api.graph_images[&item.key].width,5);
+    }
+
+    #[test]
+    fn native_mode2_nearest_uses_inclusive_raster_and_retained_source(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;
+        let bitmap=1205;
+        call_graph(&mut api,0x90,0x11,&mut [bitmap,3,2,2].map(Value::Int).to_vec()).unwrap();
+        let Value::Int(sprite)=call_graph(&mut api,0x90,0x50,&mut vec![]).unwrap() else{panic!("Sprite");};
+        for scale in [2,4,8,16]{
+            call_graph(&mut api,0x90,0x59,&mut [sprite,-1,5,bitmap,0,0,0,scale*65536,65536,0,4,128,100].map(Value::Int).to_vec()).unwrap();
+            call_graph(&mut api,0x90,0x54,&mut [sprite,1].map(Value::Int).to_vec()).unwrap();
+            api.sync_display_tree_from_runtime();
+            let item=api.graph_draw_items().into_iter().find(|i|i.owner_object==Some(sprite)).unwrap();
+            assert_eq!((item.x,item.y,item.width,item.height),(-1.0,5.0,(2*scale+1) as f32,2.0));
+            let axis=api.native_sprite_fixed16_sample(&item,true).unwrap();
+            assert_eq!((axis.step_x_q16,axis.step_y_q16,axis.start_q16,axis.bilinear_q4),([65536/scale,0],[0,65536],[65536/scale,0],false));
+            assert_eq!(api.native_rgbx_parameter_draw(&item),Some(128));
+            assert!(!item.linear_sampling);
+            assert_eq!(api.graph_images[&item.key].width,3);
+        }
+        for (rotation,sx,sy,raster,mode) in [(0,3,1,0,4),(0,2,3,0,4),(65536,2,1,0,4),(65536,2,1,1,4),(65536,2,1,1,1)]{
+            call_graph(&mut api,0x90,0x59,&mut [sprite,-1,5,bitmap,0,0,rotation,sx*65536,sy*65536,raster,mode,128,100].map(Value::Int).to_vec()).unwrap();
+            api.sync_display_tree_from_runtime();
+            let item=api.graph_draw_items().into_iter().find(|i|i.owner_object==Some(sprite)).unwrap();
+            let sample=api.native_sprite_fixed16_sample(&item,true).expect("qualified positive native transform");
+            assert_eq!(sample.bilinear_q4,raster!=0);
+            assert_eq!(api.native_rgbx_parameter_draw(&item),Some(128));
+        }
+    }
+
+    #[test]
+    fn strict_current_plain_property11_all_raw_selectors_capture(){current_property11_all_raw_selectors_capture(false);}
+
+    #[test]
+    fn strict_current_transformed_property11_all_raw_selectors_capture(){current_property11_all_raw_selectors_capture(true);}
+
+    fn current_property11_all_raw_selectors_capture(transformed:bool){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.native_renderer_bgi_16562=true;api.screen_width=800;api.screen_height=600;
+        let call=|api:&mut super::RuntimeTraceApi,g,id,args:&[i32]|call_graph(api,g,id,&mut args.iter().copied().map(Value::Int).collect()).unwrap();
+        api.store_runtime_bitmap(1400,DecodedImage{width:800,height:600,rgba:[100,80,60,255].repeat(800*600)},1);
+        call(&mut api,0x90,0x40,&[1400]);call(&mut api,0x90,0x4c,&[1,1]);
+        let source=(0..6).flat_map(|i|[17*i+5,201-5*i,11*i+3,[0,0,1,127,254,255][i as usize]]).collect::<Vec<u8>>();
+        api.store_runtime_bitmap(1401,DecodedImage{width:3,height:2,rgba:source.clone()},2);
+        let rgb_source=source.iter().enumerate().map(|(i,&v)|if i%4==3{255}else{v}).collect::<Vec<_>>();
+        api.store_runtime_bitmap(1402,DecodedImage{width:3,height:2,rgba:rgb_source.clone()},1);
+        let Value::Int(sprite)=call(&mut api,0x90,0x50,&[])else{panic!("Sprite");};
+        let selectors=[2,0,1,0x20,3,4,5,6,7,8,9,0x21,0x22,0x23,0x24,0x25,0x26,0x27,0x40,0x41,0x80,0xc0,0xc1,0xf0,0xff,0x21,0x27,0xf0];
+        let parameters=[0,1,27,128,255,256];
+        // Complete normalized RGBX, independently recovered original
+        // property11 initializer/rows and current raw final callback.
+        let changed:&[&[(usize,[u8;3])]]=if transformed{&[
+            &[],
+            &[(479199,[25,108,15]),(479999,[25,67,19])],
+            &[(7206,[66,82,39]),(7207,[34,72,27]),(7208,[34,72,27]),(7209,[34,70,31]),(7210,[34,70,31]),(8006,[66,82,39]),(8007,[34,72,27]),(8008,[34,72,27]),(8009,[34,70,31]),(8010,[34,70,31])],
+            &[(800,[63,75,42]),(801,[63,75,42]),(802,[63,74,44])],
+            &[(479199,[100,0,60]),(479999,[100,0,60])],
+            &[(6406,[25,48,15]),(6407,[25,49,15]),(6408,[26,48,15]),(6409,[25,35,15]),(7206,[25,35,15]),(7207,[25,35,15]),(7208,[25,34,16]),(7209,[25,36,16])],
+            &[(0,[0,0,0]),(1,[0,0,0]),(2,[0,0,0]),(3,[0,0,0]),(800,[6,31,1]),(801,[3,42,3]),(802,[11,41,4]),(803,[0,46,7]),(1600,[0,57,8]),(1601,[0,51,8]),(1602,[0,50,10]),(1603,[0,48,12])],
+            &[],
+            &[(6406,[92,73,55]),(6407,[92,73,55]),(6408,[92,73,55]),(6409,[92,73,55]),(6410,[92,73,55]),(7206,[92,73,55]),(7207,[92,73,55]),(7208,[92,73,55]),(7209,[92,73,55]),(7210,[92,73,55]),(8006,[92,73,55]),(8007,[92,73,55]),(8008,[92,73,55]),(8009,[92,73,55]),(8010,[92,73,55])],
+            &[(0,[63,79,37]),(1,[63,79,37]),(2,[62,65,37]),(800,[62,66,39]),(801,[62,66,39]),(802,[62,65,40])],
+            &[(479999,[59,66,33])],
+            &[(7206,[105,100,62]),(7207,[100,105,64]),(7208,[100,105,64]),(7209,[100,104,66])],
+            &[(0,[100,0,60]),(1,[97,0,60]),(2,[100,0,60]),(3,[100,32,60]),(800,[100,32,60]),(801,[100,33,58]),(802,[100,34,57]),(803,[100,29,55]),(1600,[100,29,55]),(1601,[100,29,52]),(1602,[100,31,50]),(1603,[100,32,48])],
+            &[(479199,[26,48,15]),(479999,[26,35,15])],
+            &[(7206,[105,100,60]),(7207,[104,100,61]),(7208,[102,106,63]),(7209,[107,105,64]),(7210,[100,109,65]),(8006,[107,106,64]),(8007,[100,115,66]),(8008,[100,111,66]),(8009,[100,111,67]),(8010,[100,110,69])],
+            &[(800,[75,60,45]),(801,[69,55,41]),(802,[69,55,41])],
+            &[(479199,[99,79,59]),(479999,[99,79,59])],
+            &[(6406,[62,77,37]),(6407,[63,79,37]),(6408,[63,79,37]),(6409,[62,65,37]),(7206,[62,64,38]),(7207,[62,66,39]),(7208,[62,66,39]),(7209,[62,65,40])],
+            &[],
+            &[(479199,[0,0,0]),(479999,[0,0,0])],
+            &[(6406,[0,88,0]),(6407,[0,93,0]),(6408,[3,92,0]),(6409,[0,91,0]),(6410,[0,48,0]),(7206,[0,91,0]),(7207,[0,48,0]),(7208,[0,47,2]),(7209,[0,46,3]),(7210,[0,51,5]),(8006,[0,46,4]),(8007,[0,51,5]),(8008,[0,51,8]),(8009,[0,49,10]),(8010,[0,48,12])],
+            &[(0,[25,66,15]),(1,[26,66,15]),(2,[25,45,15]),(800,[25,44,16]),(801,[25,43,17]),(802,[25,45,19])],
+            &[],
+            &[(6406,[49,39,29]),(6407,[49,39,29]),(6408,[49,39,29]),(6409,[49,39,29]),(7206,[60,86,31]),(7207,[53,82,32]),(7208,[57,80,35]),(7209,[49,84,37])],
+            &[(0,[191,191,191]),(1,[191,191,191]),(2,[191,191,191]),(3,[191,191,191]),(800,[191,191,191]),(801,[191,191,191]),(802,[191,191,191]),(803,[191,191,191]),(1600,[191,191,191]),(1601,[191,191,191]),(1602,[191,191,191]),(1603,[191,191,191])],
+            &[],
+            &[],
+            &[],
+        ]}else{&[
+            &[],
+            &[(479999,[62,82,36])],
+            &[(7206,[66,82,39]),(7207,[34,72,27]),(7208,[34,70,31])],
+            &[(800,[63,75,42]),(801,[63,74,44])],
+            &[(479999,[89,39,55])],
+            &[(7206,[55,53,31]),(7207,[25,36,16]),(7208,[25,35,17])],
+            &[(0,[0,0,0]),(1,[0,0,0]),(800,[0,51,8]),(801,[0,48,12])],
+            &[],
+            &[(7206,[94,75,56]),(7207,[92,73,55]),(7208,[92,73,55])],
+            &[(800,[62,66,39]),(801,[62,65,40])],
+            &[(479999,[59,66,33])],
+            &[(7206,[105,100,62]),(7207,[100,105,64]),(7208,[100,104,66])],
+            &[(800,[100,29,52]),(801,[100,32,48])],
+            &[(479999,[55,53,31])],
+            &[(7206,[107,106,64]),(7207,[100,111,66]),(7208,[100,110,69])],
+            &[(800,[62,50,37]),(801,[62,50,37])],
+            &[(479999,[99,79,59])],
+            &[(7206,[79,73,46]),(7207,[62,66,39]),(7208,[62,65,40])],
+            &[],
+            &[(479199,[0,0,0]),(479999,[0,0,0])],
+            &[(6406,[0,0,0]),(6407,[0,0,0]),(6408,[0,0,0]),(7206,[11,41,5]),(7207,[0,51,8]),(7208,[0,48,12])],
+            &[(800,[25,45,19]),(801,[25,45,21])],
+            &[],
+            &[(6406,[49,39,29]),(6407,[49,39,29]),(6408,[64,89,32]),(7206,[61,82,35]),(7207,[49,74,35]),(7208,[49,72,38])],
+            &[(0,[0,0,0]),(1,[0,0,0]),(800,[191,191,191]),(801,[191,191,191])],
+            &[],
+            &[],
+            &[],
+        ]};
+        for (i,raw) in selectors.into_iter().enumerate(){
+            let p=if i>=25{256}else if raw==0xff{3}else if matches!(raw,0x21|0x27|0xf0){127}else{parameters[i%6]};
+            let (x,y)=[(-1,0),(799,598),(6,8)][i%3];
+            let sf=if transformed{1+(i/2)%2}else{2};
+            let bitmap=if sf==1{1402}else{1401};
+            if transformed{
+                let raster=((i/4)%2) as i32;
+                if i%2==0{call(&mut api,0x90,0x59,&[sprite,x,y,bitmap,0,0,0,131072,131072,raster,raw,p,100]);}
+                else{call(&mut api,0x90,0x5c,&[sprite,(x-400)*65536,(y-300)*65536,-320*65536,bitmap,-1,0,0,0,0,0,640,0,raster,raw,p,100]);}
+            }else{match i%3{
+                0=>{call(&mut api,0x90,0x56,&[sprite,x,y,1401,raw,p,100]);},
+                1=>{call(&mut api,0x90,0x59,&[sprite,x,y,1401,0,0,0,65536,65536,0,raw,p,100]);},
+                _=>{call(&mut api,0x90,0x5c,&[sprite,(x-400)*65536,(y-300)*65536,0,1401,-1,0,0,0,0,0,640,0,0,raw,p,100]);},
+            }}
+            for (slot,kind,strength,color) in [(0,1,256,0xef3801u32),(1,3,127,0),(2,5,129,0x80f00419)]{
+                call(&mut api,0x90,0x38,&[sprite,0x11,(strength<<16)|(kind<<8)|slot,color as i32]);
+            }
+            call(&mut api,0x90,0x54,&[sprite,1]);api.sync_display_tree_from_runtime();
+            let item=api.graph_output_draw_items().into_iter().find(|i|i.owner_object==Some(sprite));
+            if i<25{
+                let item=item.expect("current ordinary live Sprite");
+                let sample=api.native_sprite_fixed16_sample(&item,true).expect("qualified current ARGB temporary filter");
+                let kind=if transformed{crate::render::shared::NativeFixed16Kind::Sprite}else{crate::render::shared::NativeFixed16Kind::SpritePlainColorFilter};
+                assert_eq!((sample.kind,sample.source_format,sample.direct_alpha),(kind,sf as u8,false));
+                assert_eq!((item.blend_mode,api.native_rgbx_parameter_draw(&item)),(raw,Some(p as u16)));
+            }else{assert!(item.is_none());}
+            call(&mut api,0x90,0x11,&[1406,800,600,1]);
+            assert_eq!(call(&mut api,0x91,0x05,&[1406,0,0,32767]),Value::Int(0));
+            let mut expected=[100,80,60,255].repeat(800*600);
+            for &(offset,rgb) in changed[i]{expected[offset*4..offset*4+3].copy_from_slice(&rgb);}
+            assert_eq!(api.graph_bitmap_pixels(1406).unwrap().rgba,expected,"raw {raw:x} parameter {p}");
+            assert_eq!(api.graph_images[&api.graph_resources[&1401].key].rgba,source);
+            assert_eq!(api.graph_images[&api.graph_resources[&1402].key].rgba,rgb_source);
+        }
+    }
+
+    #[test]
+    fn strict_native_fixed16_rgb1_color_filters_apply_after_sampling_and_preserve_raw_capture(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.native_renderer_bgi_16562=true;api.screen_width=5;api.screen_height=3;
+        let source=[200,6,11,7,0,200,22,8,33,0,200,9,121,43,181,10,37,201,119,11,5,12,238,12].to_vec();
+        api.store_runtime_bitmap(1210,DecodedImage{width:3,height:2,rgba:source.clone()},1);
+        let Value::Int(sprite)=call_graph(&mut api,0x90,0x50,&mut vec![]).unwrap() else{panic!("Sprite");};
+        let call=|api:&mut super::RuntimeTraceApi,g,id,args:&[i32]|call_graph(api,g,id,&mut args.iter().map(|v|Value::Int(*v)).collect()).unwrap();
+        call(&mut api,0x90,0x59,&[sprite,0,0,1210,0,0,0,131072,131072,0,1,0,100]);call(&mut api,0x90,0x54,&[sprite,1]);
+        call(&mut api,0x90,0x11,&[1211,5,3,1]);
+        let mut xor=false;let mut add=false;
+        for (packed,color) in [((256<<16)|(1<<8),0xff0f3c),((128<<16)|(4<<8)|1,0x8141f1),(0,0),(1,0)]{
+            call(&mut api,0x90,0x38,&[sprite,0x11,packed,color]);
+            if packed&255==0{xor=packed!=0;}else{add=packed!=1;}
+            api.sync_display_tree_from_runtime();
+            let item=api.graph_draw_items().into_iter().find(|i|i.owner_object==Some(sprite)).unwrap();
+            let axis=api.native_sprite_fixed16_sample(&item,true).expect("qualified filtered RGB1");
+            assert_eq!((axis.source_format,axis.direct_alpha,axis.destination),(1,false,[0,0,5,3]));
+            assert!(!api.native_sprite_filtered_draws.contains_key(&sprite));
+            let mut expected=Vec::new();
+            for y in [0,1,1]{for x in [0,1,1,2,2]{
+                let i=(y*3+x)*4;
+                for lane in 0..3{
+                    let mut c=source[i+lane];if xor{c^=[255,15,60][lane];}
+                    if add{c=c.saturating_add([64,32,120][lane]);}
+                    expected.push(c);
+                }expected.push(255);
+            }}
+            assert_eq!(call(&mut api,0x91,0x05,&[1211,0,0,32767]),Value::Int(0));
+            assert_eq!(api.graph_bitmap_pixels(1211).unwrap().rgba,expected);
+            assert_eq!(api.graph_images[&api.graph_resources[&1210].key].rgba,source);
+        }
+    }
+
+    #[test]
+    fn strict_native_mode2_nearest_capture_matches_original_rounding(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;
+        api.screen_width=5;api.screen_height=2;
+        let bitmap=1206;
+        let source=[200,0,0,128,0,200,0,255,0,0,200,64].repeat(2);
+        api.store_graph_image("authored:nearest-raw".into(),DecodedImage{width:3,height:2,rgba:source.clone()});
+        api.graph_resources.insert(bitmap,RuntimeGraphResource::whole("authored:nearest-raw".into()));
+        api.bitmap_dimensions.insert(bitmap,(3,2));api.bitmap_formats.insert(bitmap,2);
+        let Value::Int(sprite)=call_graph(&mut api,0x90,0x50,&mut vec![]).unwrap() else{panic!("Sprite");};
+        call_graph(&mut api,0x90,0x59,&mut [sprite,-1,0,bitmap,0,0,0,131072,65536,0,0x80,256,100].map(Value::Int).to_vec()).unwrap();
+        call_graph(&mut api,0x90,0x54,&mut [sprite,1].map(Value::Int).to_vec()).unwrap();
+        api.sync_display_tree_from_runtime();
+        call_graph(&mut api,0x90,0x11,&mut [1207,5,2,1].map(Value::Int).to_vec()).unwrap();
+        assert_eq!(call_graph(&mut api,0x91,0x05,&mut [1207,0,0,32767].map(Value::Int).to_vec()).unwrap(),Value::Int(0));
+        // Original horizontal nearest +0x8000: [0,1,1,2,2].
+        // Left clipping removes source0's single pixel, not its neighbor.
+        assert_eq!(api.graph_bitmap_pixels(1207).unwrap().rgba,
+            [0,198,0,255,0,198,0,255,0,0,50,255,0,0,50,255,0,0,0,255].repeat(2));
+        assert_eq!(api.graph_images["authored:nearest-raw"].rgba,source);
+    }
+
+    #[test]
+    fn strict_native_mode2_axis_q4_bilinear_and_negative_extent_refusal(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.screen_width=5;api.screen_height=3;
+        let bitmap=1213;
+        let source=[200,0,0,128,0,200,0,255,0,0,200,64,121,43,181,254,121,43,181,254,121,43,181,254].to_vec();
+        api.store_graph_image("authored:bilinear-raw".into(),DecodedImage{width:3,height:2,rgba:source.clone()});
+        api.graph_resources.insert(bitmap,RuntimeGraphResource::whole("authored:bilinear-raw".into()));
+        api.bitmap_dimensions.insert(bitmap,(3,2));api.bitmap_formats.insert(bitmap,2);
+        let Value::Int(sprite)=call_graph(&mut api,0x90,0x50,&mut vec![]).unwrap() else{panic!("Sprite");};
+        call_graph(&mut api,0x90,0x11,&mut [1214,5,3,1].map(Value::Int).to_vec()).unwrap();
+        for mode in [0x80,1]{
+            call_graph(&mut api,0x90,0x59,&mut [sprite,0,0,bitmap,0,0,0,131072,131072,1,mode,0,100].map(Value::Int).to_vec()).unwrap();
+            call_graph(&mut api,0x90,0x54,&mut [sprite,1].map(Value::Int).to_vec()).unwrap();
+            api.sync_display_tree_from_runtime();
+            let item=api.graph_draw_items().into_iter().find(|i|i.owner_object==Some(sprite)).unwrap();
+            assert_eq!((item.width,item.height),(5.0,3.0));
+            let axis=api.native_sprite_fixed16_sample(&item,true).unwrap();
+            assert_eq!((axis.step_x_q16,axis.step_y_q16,axis.start_q16,axis.bilinear_q4),([32768,0],[0,32768],[0,0],true));
+            assert_eq!(call_graph(&mut api,0x91,0x05,&mut [1214,0,0,32767].map(Value::Int).to_vec()).unwrap(),Value::Int(0));
+            let actual=api.graph_bitmap_pixels(1214).unwrap();
+            assert_eq!(&actual.rgba[24..28],&[95,61,78,255]); // two Q4 floors, then Q7 coverage
+            assert_eq!(&actual.rgba[40..44],if mode==1{&[121,43,181,255]}else{&[120,42,179,255]});
+        }
+        assert_eq!(api.graph_images["authored:bilinear-raw"].rgba,source);
+        for (sx,sy) in [(-65536,65536),(65536,-65536),(0,65536),(65536,0)] {
+            assert!(call_graph(&mut api,0x90,0x59,&mut [sprite,0,0,bitmap,0,0,0,sx,sy,0,1,0,100].map(Value::Int).to_vec()).is_err());
+        }
+        call_graph(&mut api,0x90,0x59,&mut [sprite,0,0,bitmap,1,0,0,131072,131072,1,4,128,100].map(Value::Int).to_vec()).unwrap();
+        let item=api.graph_draw_items().into_iter().find(|i|i.owner_object==Some(sprite)).unwrap();
+        assert_eq!((item.x,item.y,item.width,item.height),(-2.0,0.0,5.0,3.0));
+        let sample=api.native_sprite_fixed16_sample(&item,true).unwrap();
+        assert_eq!(sample.start_q16,[65536,0]);
+    }
+
+    #[test]
+    fn native_mode2_dynamic_properties_rebuild_only_when_original_does(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.screen_width=800;api.screen_height=600;
+        let bitmap=1217;
+        call_graph(&mut api,0x90,0x11,&mut [bitmap,3,2,2].map(Value::Int).to_vec()).unwrap();
+        let Value::Int(sprite)=call_graph(&mut api,0x90,0x50,&mut vec![]).unwrap() else{panic!("Sprite");};
+        // Values obtained independently from original pure 42E6F0,
+        // 42E290 and 419A10 under standard Windows control flags.
+        let expected=[
+            ("initial",[0,0,0,131072,131072],[5,6,5,3],[5,6,5,3],[0,0],[32768,0],[0,32768]),
+            ("pending-pivot",[0,0,0,131072,131072],[5,6,5,3],[5,6,5,3],[0,0],[32768,0],[0,32768]),
+            ("immediate-rotation",[65536,65536,2949120,131072,131072],[2,3,5,5],[2,3,5,5],[65535,-73486],[23170,23170],[-23170,23170]),
+            ("pending-offset",[65536,65536,2949120,131072,131072],[2,3,5,5],[2,3,5,5],[65535,-73486],[23170,23170],[-23170,23170]),
+            ("pending-coefficients",[65536,65536,2949120,131072,131072],[2,3,5,5],[2,3,5,5],[65535,-73486],[23170,23170],[-23170,23170]),
+            ("progress-quarter",[73728,57344,5206230,156672,142848],[2,3,4,6],[2,3,4,6],[139505,-47857],[5023,29557],[-26949,5509]),
+            ("progress-half",[81920,49152,7119720,184320,153600],[2,3,5,7],[2,3,5,7],[170500,-3525],[-7447,26495],[-22079,-8936]),
+            ("same-scale",[81920,49152,7119720,258048,215040],[1,2,7,10],[1,2,7,10],[166281,-1016],[-5319,18925],[-15771,-6383]),
+            ("coupled-scale",[81920,49152,7119720,262144,278528],[1,2,7,10],[1,2,7,10],[164963,10418],[-5236,14611],[-15524,-4928]),
+            ("apply-pending-reset",[0,0,0,196608,262144],[5,6,7,5],[5,6,7,5],[0,0],[21845,0],[0,16384]),
+            ("invalid-retained",[0,0,0,196608,262144],[5,6,7,5],[5,6,7,5],[0,0],[21845,0],[0,16384]),
+            ("recover",[0,0,0,131072,131072],[5,6,5,3],[5,6,5,3],[0,0],[32768,0],[0,32768]),
+            ("position-no-rebuild",[0,0,0,131072,131072],[0,0,5,3],[0,0,5,3],[0,0],[32768,0],[0,32768]),
+            ("reconfigure",[163840,-81920,-1966080,98304,163840],[-1,2,5,5],[0,2,4,5],[-63183,-3276],[37837,-13107],[21845,22702]),
+            ("progress-end",[196608,-98304,-1966080,98304,163840],[-2,2,5,5],[0,2,3,5],[-30415,-19660],[37837,-13107],[21845,22702]),
+        ];
+        for (phase,(label,effective,rect,dest,start,dx,dy)) in expected.into_iter().enumerate(){
+            let call=|api:&mut super::RuntimeTraceApi,op:u16,args:&[i32]|{
+                call_graph(api,0x90,op,&mut args.iter().copied().map(Value::Int).collect::<Vec<_>>()).unwrap();
+            };
+            match phase {
+                0=>{call(&mut api,0x59,&[sprite,5,6,bitmap,0,0,0,131072,131072,1,4,128,100]);call(&mut api,0x54,&[sprite,1]);},
+                1=>call(&mut api,0x38,&[sprite,0x40,1,1]),
+                2=>call(&mut api,0x38,&[sprite,0x41,2949120,0]),
+                3=>call(&mut api,0x38,&[sprite,0x80,32768,-32768]),
+                4=>{call(&mut api,0x38,&[sprite,0x81,5898240,32768]);call(&mut api,0x38,&[sprite,0x82,32768,-16384]);call(&mut api,0x38,&[sprite,0x8f,2,0]);},
+                5=>call(&mut api,0x35,&[sprite,64]),
+                6=>call(&mut api,0x35,&[sprite,128]),
+                7=>call(&mut api,0x38,&[sprite,0x42,98304,0]),
+                8=>call(&mut api,0x38,&[sprite,0x42,98304,131072]),
+                9=>{for property in [0x40,0x80,0x81,0x82,0x8f,0x41]{call(&mut api,0x38,&[sprite,property,0,0]);}},
+                10=>call(&mut api,0x38,&[sprite,0x42,0,0]),
+                11=>call(&mut api,0x38,&[sprite,0x42,65536,65536]),
+                12=>call(&mut api,0x33,&[sprite,0,0]),
+                13=>{call(&mut api,0x38,&[sprite,0x80,65536,-32768]);call(&mut api,0x59,&[sprite,6,2,bitmap,2,-1,-1966080,98304,163840,1,4,128,100]);call(&mut api,0x54,&[sprite,1]);},
+                14=>call(&mut api,0x35,&[sprite,256]),
+                _=>unreachable!(),
+            }
+            api.sync_display_tree_from_runtime();
+            let item=api.graph_draw_items().into_iter().find(|i|i.owner_object==Some(sprite)).unwrap();
+            let raster=api.graph_object_properties[&sprite].mode2_native_raster.unwrap();
+            assert_eq!([raster.pivot_q16[0],raster.pivot_q16[1],raster.rotation,raster.scales[0],raster.scales[1]],effective,"{label}");
+            assert_eq!([item.x as i32,item.y as i32,item.width as i32,item.height as i32],rect,"{label}");
+            let affine=api.native_sprite_fixed16_sample(&item,true).unwrap();
+            assert_eq!((affine.destination,affine.start_q16,affine.step_x_q16,affine.step_y_q16),(dest,start,dx,dy),"{label}");
+        }
+    }
+
+    #[test]
+    fn current_mode5_mixed_opaque_temporary_uses_global_raw_profile_in_graph91(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.native_renderer_bgi_16562=true;api.screen_width=800;api.screen_height=600;
+        let call=|api:&mut super::RuntimeTraceApi,group,id,args:&[i32]|call_graph(api,group,id,&mut args.iter().copied().map(Value::Int).collect()).unwrap();
+        api.store_runtime_bitmap(10,DecodedImage{width:800,height:600,rgba:[30u8,180,90,255].repeat(800*600)},1);
+        call(&mut api,0x90,0x40,&[10]);call(&mut api,0x90,0x4c,&[1,1]);
+        let rgba=(0..20).flat_map(|i|[20+i*9,180-i*5,200-i*7,[255,127,254,1,255][i%5]]).map(|v|v as u8).collect();
+        api.store_runtime_bitmap(12,DecodedImage{width:5,height:4,rgba},2);
+        let rgba=(0..20).flat_map(|i|{let(x,y)=(i%5,i/5);[190-x*9+y*3,31+x*7-y*4,220-x*13-y*5,255-x*7-y*3]}).map(|v|v as u8).collect();
+        api.store_runtime_bitmap(76,DecodedImage{width:5,height:4,rgba},2);
+        let Value::Int(sprite)=call(&mut api,0x90,0x50,&[])else{panic!("Sprite");};
+        let configure=|api:&mut super::RuntimeTraceApi,raw,p|{
+            call(api,0x90,0x5c,&[sprite,-400*65536,-293*65536,-640*65536,12,76,0,3,0,0,0,640,0,0,raw,p,300]);
+            call(api,0x90,0x38,&[sprite,0x60,0,0]);call(api,0x90,0x38,&[sprite,0x41,0,0]);call(api,0x90,0x54,&[sprite,1]);
+        };
+        // Independent actual current raw output for 9x7 mixed pairs, with
+        // exact adjacent scaled p1 and direct unfiltered endpoint controls.
+        let controls:[(i32,i32,bool,&[(usize,[u8;3])]);3]=[
+            (0,0,true,&[(112,[21,178,200]),(113,[30,176,140]),(114,[30,176,140]),(115,[39,169,186]),(116,[39,169,186]),(119,[56,159,171]),(120,[56,159,171]),(128,[66,154,165]),(129,[51,164,123]),(130,[51,164,123]),(131,[83,144,151]),(132,[83,144,151]),(135,[101,134,137]),(136,[101,134,137]),(144,[66,154,165]),(145,[51,164,123]),(146,[51,164,123]),(147,[83,144,151]),(148,[83,144,151]),(151,[101,134,137]),(152,[101,134,137]),(160,[110,129,130]),(161,[73,152,106]),(162,[73,152,106]),(163,[128,119,116]),(164,[128,119,116]),(167,[146,109,102]),(168,[146,109,102]),(176,[110,129,130]),(177,[73,152,106]),(178,[73,152,106]),(179,[128,119,116]),(180,[128,119,116]),(183,[146,109,102]),(184,[146,109,102]),(192,[155,104,95]),(193,[95,140,89]),(194,[95,140,89]),(195,[173,94,81]),(196,[173,94,81]),(199,[190,84,67]),(200,[190,84,67]),(208,[155,104,95]),(209,[95,140,89]),(210,[95,140,89]),(211,[173,94,81]),(212,[173,94,81]),(215,[190,84,67]),(216,[190,84,67])]),
+            (1,1,true,&[(112,[21,178,198]),(113,[30,176,139]),(114,[30,176,139]),(115,[38,169,184]),(116,[38,169,184]),(119,[55,159,169]),(120,[55,159,169]),(128,[65,154,163]),(129,[51,164,122]),(130,[51,164,122]),(131,[82,144,150]),(132,[82,144,150]),(135,[99,134,136]),(136,[99,134,136]),(144,[65,154,163]),(145,[51,164,122]),(146,[51,164,122]),(147,[82,144,150]),(148,[82,144,150]),(151,[99,134,136]),(152,[99,134,136]),(160,[108,129,129]),(161,[73,152,105]),(162,[73,152,105]),(163,[126,119,115]),(164,[126,119,115]),(167,[144,110,101]),(168,[144,110,101]),(176,[108,129,129]),(177,[73,152,105]),(178,[73,152,105]),(179,[126,119,115]),(180,[126,119,115]),(183,[144,110,101]),(184,[144,110,101]),(192,[153,105,94]),(193,[94,140,89]),(194,[94,140,89]),(195,[170,95,81]),(196,[170,95,81]),(199,[187,85,67]),(200,[187,85,67]),(208,[153,105,94]),(209,[94,140,89]),(210,[94,140,89]),(211,[170,95,81]),(212,[170,95,81]),(215,[187,85,67]),(216,[187,85,67])]),
+            (0,0,false,&[(112,[21,178,200]),(113,[30,176,140]),(114,[30,176,140]),(115,[39,169,186]),(116,[39,169,186]),(119,[56,159,171]),(120,[56,159,171]),(128,[66,154,165]),(129,[51,164,123]),(130,[51,164,123]),(131,[83,144,151]),(132,[83,144,151]),(135,[101,134,137]),(136,[101,134,137]),(144,[66,154,165]),(145,[51,164,123]),(146,[51,164,123]),(147,[83,144,151]),(148,[83,144,151]),(151,[101,134,137]),(152,[101,134,137]),(160,[110,129,130]),(161,[73,152,106]),(162,[73,152,106]),(163,[128,119,116]),(164,[128,119,116]),(167,[146,109,102]),(168,[146,109,102]),(176,[110,129,130]),(177,[73,152,106]),(178,[73,152,106]),(179,[128,119,116]),(180,[128,119,116]),(183,[146,109,102]),(184,[146,109,102]),(192,[155,104,95]),(193,[95,140,89]),(194,[95,140,89]),(195,[173,94,81]),(196,[173,94,81]),(199,[190,84,67]),(200,[190,84,67]),(208,[155,104,95]),(209,[95,140,89]),(210,[95,140,89]),(211,[173,94,81]),(212,[173,94,81]),(215,[190,84,67]),(216,[190,84,67])]),
+        ];
+        for (raw,p,filtered,patch) in controls{
+            configure(&mut api,raw,p);
+            call(&mut api,0x90,0x38,&[sprite,0x11,if filtered{1<<8}else{0},if filtered{0x010203}else{0}]);
+            api.sync_display_tree_from_runtime();
+            let item=api.graph_output_draw_items().into_iter().find(|i|i.owner_object==Some(sprite)).unwrap();
+            let sample=api.native_sprite_fixed16_sample(&item,true).unwrap();assert_eq!(sample.direct_alpha,!filtered);
+            call(&mut api,0x90,0x11,&[80,16,16,1]);
+            assert_eq!(call(&mut api,0x91,0x05,&[80,0,0,32767]),Value::Int(0));
+            let mut expected=[30u8,180,90,255].repeat(16*16);
+            for &(at,rgb) in patch{expected[at*4..at*4+3].copy_from_slice(&rgb);}
+            assert_eq!(api.graph_bitmap_pixels(80).unwrap().rgba,expected,"current raw {raw} p{p} filtered{filtered}");
+        }
+    }
+
+    #[test]
+    fn strict_current_mode1_filtered_cache_actual_graph91_and_retention(){current_mode1_or_identity_filtered_capture(false);}
+
+    #[test]
+    fn strict_current_mode5_identity_filtered_cache_actual_graph91_and_retention(){current_mode1_or_identity_filtered_capture(true);}
+
+    fn current_mode1_or_identity_filtered_capture(identity:bool){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.native_renderer_bgi_16562=true;api.screen_width=6;api.screen_height=2;
+        let call=|api:&mut super::RuntimeTraceApi,group,id,args:&[i32]|call_graph(api,group,id,&mut args.iter().copied().map(Value::Int).collect()).unwrap();
+        api.store_runtime_bitmap(1400,DecodedImage{width:6,height:2,rgba:[30u8,180,90,255].repeat(12)},1);
+        call(&mut api,0x90,0x40,&[1400]);call(&mut api,0x90,0x4c,&[1,1]);
+        let a=[[220u8,25,80,200],[10,220,200,255],[200,40,250,1],[5,90,200,128],[50,90,10,254],[100,90,60,0]];
+        let b=[[20u8,200,150,0],[180,20,30,128],[90,60,10,255],[211,40,36,1],[200,10,210,200],[240,220,160,253]];
+        api.store_runtime_bitmap(1403,DecodedImage{width:3,height:2,rgba:a.concat()},2);
+        api.store_runtime_bitmap(1404,DecodedImage{width:3,height:2,rgba:b.concat()},2);
+        let Value::Int(sprite)=call(&mut api,0x90,0x50,&[])else{panic!("Sprite");};
+        api.store_runtime_bitmap(1401,DecodedImage{width:3,height:2,rgba:a.into_iter().flatten().enumerate().map(|(i,x)|if i%4==3{255}else{x}).collect()},1);
+        api.store_runtime_bitmap(1402,DecodedImage{width:3,height:2,rgba:b.into_iter().flatten().enumerate().map(|(i,x)|if i%4==3{255}else{x}).collect()},1);
+        let configure=|api:&mut super::RuntimeTraceApi,a,b,raw,mix,p,x,selector|{
+            if identity{call(api,0x90,0x5c,&[sprite,(x-3)*65536,-65536,0,a,b,mix,3,0,0,0,640,0,0,raw,p,100]);}
+            else{call(api,0x90,0x58,&[sprite,x,0,a,b,mix,p,100,selector]);call(api,0x90,0x38,&[sprite,1,raw,0]);}
+            call(api,0x90,0x54,&[sprite,1]);
+        };
+        let filter=|api:&mut super::RuntimeTraceApi,slot,kind,strength,color:u32|{
+            call(api,0x90,0x38,&[sprite,0x11,(strength<<16)|(kind<<8)|slot,color as i32]);
+        };
+        // Whole clipped source-derived frames, not a second software draw
+        // oracle. They include named physical SSE cache, actual native
+        // current raw descriptors and the separate RGB1/ARGB2 slot rules.
+        for (tick,expected) in [
+            (1,[53,160,124,255,56,125,53,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,97,79,95,255,121,197,120,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255]),
+            (2,[123,166,124,255,97,101,54,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,128,49,96,255,30,201,121,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255]),
+            (4,[70,164,120,255,57,112,62,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,68,67,78,255,26,183,114,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255]),
+            (6,[49,108,83,255,50,73,42,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,41,40,47,255,19,144,94,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255]),
+            (8,[69,242,187,255,66,199,125,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,62,208,157,255,35,229,177,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255]),
+            (10,[11,223,153,255,16,192,108,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,10,199,132,255,17,211,141,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255]),
+            (12,[9,229,162,255,15,194,111,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,7,202,137,255,15,215,148,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255]),
+            (14,[30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,0,201,142,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,0,253,191,255]),
+            (16,[30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,0,189,114,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,0,189,114,255]),
+            (18,[30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,0,253,243,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,0,253,243,255]),
+            (20,[30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255]),
+            (22,[30,180,90,255,30,180,90,255,30,180,90,255,105,90,59,255,0,60,255,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,163,47,184,255,236,220,158,255,30,180,90,255]),
+            (24,[30,180,90,255,30,180,90,255,161,72,83,255,19,206,182,255,26,161,106,255,30,180,90,255,30,180,90,255,30,180,90,255,130,139,138,255,0,86,28,255,51,184,97,255,30,180,90,255]),
+            (26,[30,180,90,255,30,180,90,255,7,63,80,255,20,206,5,255,28,171,87,255,30,180,90,255,30,180,90,255,30,180,90,255,27,90,136,255,1,90,244,255,28,171,87,255,30,180,90,255]),
+            (30,[30,180,90,255,30,180,90,255,170,63,79,255,19,206,185,255,38,171,87,255,30,180,90,255,30,180,90,255,30,180,90,255,27,131,136,255,55,91,15,255,38,171,87,255,30,180,90,255]),
+            (32,[30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255]),
+        ]{
+            match tick{
+                1=>configure(&mut api,1403,1404,1,128,27,-1,0),
+                2=>filter(&mut api,0,1,256,0xef3801),
+                4=>filter(&mut api,1,2,128,0x13f1ce),
+                6=>filter(&mut api,2,3,127,0),
+                8=>filter(&mut api,3,4,255,0x19c07f),
+                10=>filter(&mut api,4,5,129,0x80f00419),
+                12=>configure(&mut api,1403,1404,0,128,256,-1,0),
+                14=>configure(&mut api,1401,1402,0,27,0,5,0),
+                16=>filter(&mut api,2,3,256,0),
+                18=>filter(&mut api,2,3,128,0x3070d2),
+                20=>{for slot in 0..5{filter(&mut api,slot,0,0,0);}configure(&mut api,1401,1402,1,27,27,5,0);},
+                22=>{configure(&mut api,1403,1404,1,255,0,2,1);filter(&mut api,0,1,1,0xffabcdef);filter(&mut api,1,2,65535,0xc9138f);},
+                24=>{call(&mut api,0x90,if identity{0x35}else{0x32},&[sprite,27]);},
+                26=>{call(&mut api,0x90,0x13,&[1404,0x80c81428u32 as i32]);},
+                30=>{filter(&mut api,0,0,0,0);filter(&mut api,1,0,0,0);},
+                32=>{call(&mut api,0x90,0x11,&[1404,3,2,2]);},
+                _=>unreachable!(),
+            }
+            api.sync_display_tree_from_runtime();
+            call(&mut api,0x90,0x11,&[1406,6,2,1]);
+            assert_eq!(call(&mut api,0x91,0x05,&[1406,0,0,32767]),Value::Int(0));
+            assert_eq!(api.graph_bitmap_pixels(1406).unwrap().rgba,expected,"native property11 tick{tick}");
+        }
+    }
+
+    #[test]
+    fn strict_current_mode1_argb_cache_actual_graph91_source_reference(){current_mode1_or_identity_argb_capture(false);}
+
+    #[test]
+    fn strict_current_mode5_fractional_identity_pivot_uses_native_ceil_origin(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.native_renderer_bgi_16562=true;api.screen_width=8;api.screen_height=6;
+        let call=|api:&mut super::RuntimeTraceApi,group,id,args:&[i32]|call_graph(api,group,id,&mut args.iter().copied().map(Value::Int).collect()).unwrap();
+        api.store_runtime_bitmap(1600,DecodedImage{width:8,height:6,rgba:[30u8,180,90,255].repeat(48)},1);
+        call(&mut api,0x90,0x40,&[1600]);call(&mut api,0x90,0x4c,&[1,1]);
+        let first=[[220u8,25,80,254],[10,220,200,127],[200,40,250,255],[5,90,200,1],[50,90,10,254],[100,90,60,0]];
+        let second=[[20u8,200,150,255],[180,20,30,128],[90,60,10,255],[211,40,36,1],[200,10,210,200],[240,220,160,253]];
+        api.store_runtime_bitmap(1601,DecodedImage{width:3,height:2,rgba:first.concat()},2);
+        api.store_runtime_bitmap(1602,DecodedImage{width:3,height:2,rgba:first.concat()},1);
+        api.store_runtime_bitmap(1603,DecodedImage{width:3,height:2,rgba:second.concat()},1);
+        let Value::Int(sprite)=call(&mut api,0x90,0x50,&[])else{panic!("Sprite");};
+        let controls=[([32768,-32768],[0,0],false,[1,0]),([-98304,98304],[0,0],false,[-1,2]),
+            ([1,-1],[6,5],true,[1,0]),([131071,-65537],[1,1],true,[2,-1]),
+            ([-65537,65535],[0,5],false,[-1,1]),([65537,-131071],[7,0],true,[2,-1])];
+        for (pivot,position,dual,origin) in controls{
+            // Native 42E2D0 generated source oracle: the full extent is
+            // unchanged and the applied signed fixed pivot rounds ceil.
+            let primary=if dual{1602}else{1601};let secondary=if dual{1603}else{-1};
+            call(&mut api,0x90,0x5c,&[sprite,(position[0]-4)*65536,(position[1]-3)*65536,0,primary,secondary,128,0,0,0,0,640,0,0,0x80,0,100]);
+            call(&mut api,0x90,0x38,&[sprite,0x80,pivot[0],pivot[1]]);
+            call(&mut api,0x90,0x35,&[sprite,256]);call(&mut api,0x90,0x54,&[sprite,1]);api.sync_display_tree_from_runtime();
+            let item=api.graph_draw_items().into_iter().find(|i|i.owner_object==Some(sprite)).expect("actual fractional pivot identity");
+            let x=position[0]-origin[0];let y=position[1]-origin[1];
+            assert_eq!([item.x,item.y,item.width,item.height],[x as f32,y as f32,3.,2.]);
+            assert!(api.native_mode5_identity_current(sprite)&&item.destination_quad.is_none()&&api.native_sprite_fixed16_sample(&item,true).is_none());
+            if dual{assert_eq!(api.native_mode1_sources(&item).unwrap().mix,128);}
+            else{assert!(api.current_native_plain_argb_draw(&item));}
+            call(&mut api,0x90,0x11,&[80,8,6,1]);assert_eq!(call(&mut api,0x91,0x05,&[80,0,0,32767]),Value::Int(0));
+            let mut expected=[30u8,180,90,255].repeat(48);
+            for py in 0..2{for px in 0..3{
+                let dx=x+px;let dy=y+py;if !(0..8).contains(&dx)||!(0..6).contains(&dy){continue;}
+                let i=(py*3+px) as usize;let at=(dy*8+dx) as usize*4;
+                if dual{for c in 0..3{expected[at+c]=((u16::from(first[i][c])+u16::from(second[i][c]))/2) as u8;}}
+                else{
+                    let k=if first[i][3]>=254{128}else{i32::from(first[i][3]>>1)};
+                    // Original current raw128 is destination-independent premult copy.
+                    for c in 0..3{expected[at+c]=(i32::from(first[i][c])*k>>7) as u8;}
+                }
+            }}
+            assert_eq!(api.graph_bitmap_pixels(80).unwrap().rgba,expected,"native fractional pivot {pivot:?}");
+        }
+    }
+
+    #[test]
+    fn strict_current_mode5_identity_live_roles_transform_cache_and_single_source(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.native_renderer_bgi_16562=true;api.screen_width=20;api.screen_height=20;
+        let call=|api:&mut super::RuntimeTraceApi,group,id,args:&[i32]|call_graph(api,group,id,&mut args.iter().copied().map(Value::Int).collect()).unwrap();
+        let first=DecodedImage{width:3,height:2,rgba:[220u8,25,80,255].repeat(6)};
+        let second=DecodedImage{width:3,height:2,rgba:[20u8,200,150,127].repeat(6)};
+        api.store_runtime_bitmap(1403,first.clone(),2);api.store_runtime_bitmap(1404,second.clone(),2);
+        let Value::Int(sprite)=call(&mut api,0x90,0x50,&[])else{panic!("Sprite");};
+        let configure=|api:&mut super::RuntimeTraceApi,secondary,mix|{call(api,0x90,0x5c,&[sprite,-10*65536,-10*65536,0,1403,secondary,mix,3,0,0,0,640,0,0,0,0,100]);call(api,0x90,0x54,&[sprite,1]);api.sync_display_tree_from_runtime();};
+        configure(&mut api,1404,27);
+        let primary_key=format!("runtime:sprite-mode5-dual:{sprite}:primary");
+        let secondary_key=format!("runtime:sprite-mode5-dual:{sprite}:secondary");
+        assert_eq!(api.graph_images[&primary_key],first);assert_eq!(api.graph_images[&secondary_key],second);
+        let original_revisions=[api.graph_image_revision(&primary_key),api.graph_image_revision(&secondary_key)];
+        let item=api.graph_draw_items().into_iter().find(|i|i.owner_object==Some(sprite)).unwrap();
+        assert!(api.native_mode5_identity_current(sprite));assert_eq!(api.native_mode1_sources(&item).unwrap().mix,27);
+        assert!(api.native_sprite_fixed16_sample(&item,true).is_none());
+        // Live identity display sees a source mutation and changed mix,
+        // but the forced transform cache remains exactly its initial state.
+        call(&mut api,0x90,0x13,&[1404,0x80c81428u32 as i32]);
+        call(&mut api,0x90,0x35,&[sprite,128]);api.sync_display_tree_from_runtime();
+        assert_eq!([api.graph_image_revision(&primary_key),api.graph_image_revision(&secondary_key)],original_revisions);
+        let item=api.graph_draw_items().into_iter().find(|i|i.owner_object==Some(sprite)).unwrap();
+        let live=api.native_mode1_sources(&item).unwrap();assert_eq!(live.mix,128);assert_eq!(api.graph_images[&live.secondary_key].rgba,[200,20,40,128].repeat(6));
+        assert!(!api.graph_images.contains_key(&format!("runtime:sprite-mode5:{sprite}:cache")));
+        // A real transform consumes the now changed mix and updates its
+        // retained role snapshot, never exposing it as the live source.
+        call(&mut api,0x90,0x38,&[sprite,0x42,131072,131072]);api.sync_display_tree_from_runtime();
+        let state=api.graph_mode5_render_states[&sprite];
+        assert!(!state.native_identity);assert_eq!(state.native_dual.unwrap().0.mix,128);
+        assert_eq!(api.graph_images[&secondary_key].rgba,[200,20,40,128].repeat(6));
+        call(&mut api,0x90,0x38,&[sprite,0x42,65536,65536]);api.sync_display_tree_from_runtime();
+        assert!(api.native_mode5_identity_current(sprite));
+        call(&mut api,0x90,0x11,&[1404,3,2,2]);api.sync_display_tree_from_runtime();
+        assert!(api.graph_draw_items().iter().all(|i|i.owner_object!=Some(sprite)));
+        configure(&mut api,-1,0); // same actual dispatch, ordinary mode0
+        let item=api.graph_draw_items().into_iter().find(|i|i.owner_object==Some(sprite)).unwrap();
+        assert!(!api.native_mode1_route(sprite)&&api.current_native_plain_argb_draw(&item));
+        assert!(item.destination_quad.is_none()&&api.native_sprite_fixed16_sample(&item,true).is_none());
+        call(&mut api,0x90,0x11,&[80,20,20,1]);assert_eq!(call(&mut api,0x91,0x05,&[80,0,0,32767]),Value::Int(0));
+        let mut expected=[0u8,0,0,255].repeat(400);
+        for y in 0..2{for x in 0..3{let i=(y*20+x)*4;expected[i..i+4].copy_from_slice(&[220,25,80,255]);}}
+        assert_eq!(api.graph_bitmap_pixels(80).unwrap().rgba,expected);
+    }
+
+    #[test]
+    fn strict_current_direct_back_pair_source_roles_and_capture(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.native_renderer_bgi_16562=true;api.screen_width=8;api.screen_height=6;
+        let call=|api:&mut super::RuntimeTraceApi,group,id,args:&[i32]|call_graph(api,group,id,&mut args.iter().copied().map(Value::Int).collect()).unwrap();
+        let alpha=[254u8,127,255,1,0];let first=DecodedImage{width:5,height:3,rgba:(0..15u8).flat_map(|i|[17*i+1,200-7*i,3+11*i,alpha[i as usize%5]]).collect()};
+        let second=DecodedImage{width:5,height:3,rgba:(0..15u8).flat_map(|i|[223-13*i,50+9*i,17+11*i,alpha[(i as usize+2)%5]]).collect()};
+        let red=DecodedImage{width:5,height:3,rgba:[190u8,11,80,255].repeat(15)};let green=DecodedImage{width:5,height:3,rgba:[0u8,200,10,255].repeat(15)};
+        let sources=[(11,1,&red),(12,2,&first),(13,2,&second),(14,1,&green)];for &(id,sf,image) in &sources{api.store_runtime_bitmap(id,image.clone(),sf);}
+        call(&mut api,0x90,0x4c,&[1,1]);
+        let phases=[(11,12,27,0,0,0,0),(13,14,0,0,0,0,0),(13,0x7000,27,0,0,0,0),(13,0x7001,0,0,0,0,0),
+            (13,12,128,0,0,0,0),(13,13,256,0,0,0,0),(11,12,27,1,0,0,1),(13,14,0,0,1,1,0),(13,12,0,0,0,0,0),(13,13,128,0,1,1,0),
+            (13,0x7001,27,0,0,0,0),(13,0x7000,27,-1,1,0,0),(13,-1,0,1,-1,0,0)];
+        for (phase,(primary,secondary,p,px,py,sx,sy)) in phases.into_iter().enumerate(){
+            let backf=phase>=6;let pair=(11..=14).contains(&secondary);
+            if backf{call(&mut api,0x90,0x43,&[px,py,primary,sx,sy,secondary,-1,0,p]);}else{call(&mut api,0x90,0x41,&[primary,secondary,p]);}
+            api.sync_display_tree_from_runtime();
+            let source_role_count=api.graph_draw_items().iter().filter(|item|api.current_native_plain_argb_draw(item)).count();
+            assert_eq!(source_role_count,usize::from(pair&&matches!(secondary,12|13))+usize::from((!pair||p!=256)&&matches!(primary,12|13)));
+            let color=if backf&&secondary==0x7001{255}else{0};let mut expected=DecodedImage{width:8,height:6,rgba:[color,color,color,255].repeat(48)};
+            let mut blit=|id,raw,param,x,y|{let &(_,sf,src)=sources.iter().find(|(key,_,_)|*key==id).unwrap();
+                if sf==2{assert!(super::bitmap_blend::blit_bgi16562_argb_rgbx(&mut expected,src,x,y,raw,param));}
+                else{assert!(super::bitmap_blend::blit_mode(&mut expected,1,src,sf,x,y,raw,param));}};
+            if pair{blit(secondary,0x80,0,-sx,-sy);}
+            if !pair||p!=256{blit(primary,if pair{if backf{1}else{0xf0}}else if secondary==0x7001{0xc1}else if secondary==0x7000||p!=0{0xc0}else{0x80},p,-px,-py);}
+            for pixel in expected.rgba.as_chunks_mut::<4>().0{pixel[3]=255;}
+            call(&mut api,0x90,0x11,&[80,8,6,1]);assert_eq!(call(&mut api,0x91,0x05,&[80,0,0,32767]),Value::Int(0));
+            assert_eq!(api.graph_bitmap_pixels(80).unwrap().rgba,expected.rgba,"current direct Back pair capture phase{phase}");
+        }
+    }
+
+    #[test]
+    fn current_plain_aux_source_and_capture_generation(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.native_renderer_bgi_16562=true;api.screen_width=8;api.screen_height=6;
+        let call=|api:&mut super::RuntimeTraceApi,group,id,args:&[i32]|call_graph(api,group,id,&mut args.iter().copied().map(Value::Int).collect()).unwrap();
+        let source=DecodedImage{width:5,height:3,rgba:[200u8,80,40,254].repeat(15)};
+        api.store_runtime_bitmap(11,source.clone(),1);api.store_runtime_bitmap(12,source.clone(),2);
+        let masks=[DecodedImage{width:4,height:2,rgba:[255u8,0,0,255].repeat(8)},DecodedImage{width:4,height:2,rgba:[2u8,3,4,128].repeat(8)}];
+        api.store_runtime_bitmap(16,masks[0].clone(),3);api.store_runtime_bitmap(17,masks[1].clone(),2);
+        let sprite=call(&mut api,0x90,0x50,&[]).as_i32();
+        for (source_id,sf) in [(11,1),(12,2)]{for (mask_id,mf) in [(16,3),(17,2)]{
+            for (x,y) in [(-1,-1),(2,1),(5,0)]{
+                call(&mut api,0x90,0x56,&[sprite,x,y,source_id,1,0,100]);call(&mut api,0x90,0x55,&[sprite,mask_id]);call(&mut api,0x90,0x54,&[sprite,1]);
+                api.refresh_aux_masked_sprites();api.sync_display_tree_from_runtime();let item=api.graph_output_draw_items().into_iter().find(|i|i.owner_object==Some(sprite)).unwrap();
+                let mask=api.current_plain_aux_mask(&item).unwrap();assert_eq!((mask.source_format,mask.mask_format),(sf,mf));assert_eq!(mask.visible(),x<4);
+                assert!(!api.aux_masked_sprites.contains_key(&sprite));assert!(!api.current_native_plain_argb_draw(&item)||!mask.visible());
+                let mut expected=[0u8,0,0,255].repeat(48);
+                if mask.visible(){for yy in y.max(0)..(y+3).min(6){for xx in x.max(0)..(x+5).min(8){
+                    let mut a=if sf==1{255i32}else{254};if xx<4&&yy<2{a=(a*if mf==3{255}else{128})>>8;}
+                    let k=if a>=254{128}else{a>>1};let i=((yy*8+xx)*4)as usize;for c in 0..3{expected[i+c]=(i32::from(source.rgba[c])*k>>7)as u8;}
+                }}}
+                call(&mut api,0x90,0x11,&[80,8,6,1]);assert_eq!(call(&mut api,0x91,0x05,&[80,0,0,32767]),Value::Int(0));
+                assert_eq!(api.graph_bitmap_pixels(80).unwrap().rgba,expected,"current auxiliary source {sf} mask {mf} {x}/{y}");
+            }
+        }}
+        call(&mut api,0x90,0x56,&[sprite,0,0,12,1,0,100]);call(&mut api,0x90,0x55,&[sprite,16]);call(&mut api,0x90,0x11,&[16,4,2,3]);api.sync_display_tree_from_runtime();
+        assert!(api.current_plain_aux_stale(sprite)&&api.graph_output_draw_items().iter().all(|i|i.owner_object!=Some(sprite)));
+        call(&mut api,0x90,0x55,&[sprite,16]);api.sync_display_tree_from_runtime();assert!(!api.current_plain_aux_stale(sprite));
+        call(&mut api,0x90,0x55,&[sprite,12]);api.sync_display_tree_from_runtime(); // same source/aux alias remains explicitly unqualified
+        let item=api.graph_output_draw_items().into_iter().find(|i|i.owner_object==Some(sprite)).unwrap();assert!(api.current_plain_aux_mask(&item).is_none());
+        call(&mut api,0x90,0x55,&[sprite,-1]);assert!(!api.current_plain_aux_route(sprite));
+    }
+
+    #[test]
+    fn strict_current_masked_backf_secondary_and_specialized_primary(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.native_renderer_bgi_16562=true;api.screen_width=8;api.screen_height=6;
+        let call=|api:&mut super::RuntimeTraceApi,group,id,args:&[i32]|call_graph(api,group,id,&mut args.iter().copied().map(Value::Int).collect()).unwrap();
+        let alpha=[254u8,127,255,1,0];let argb=DecodedImage{width:5,height:3,rgba:(0..15u8).flat_map(|i|[17*i+1,200-7*i,3+11*i,alpha[i as usize%5]]).collect()};
+        let rgb=DecodedImage{width:5,height:3,rgba:[190u8,11,80,255].repeat(15)};
+        api.store_runtime_bitmap(11,rgb.clone(),1);api.store_runtime_bitmap(12,argb.clone(),2);
+        let mask=DecodedImage{width:4,height:2,rgba:[0u8,1,86,255,128,254,127,200].into_iter().flat_map(|m|[m,0,0,255]).collect()};
+        api.store_runtime_bitmap(16,mask.clone(),3);call(&mut api,0x90,0x4c,&[1,1]);
+        for (primary,secondary,p,q,px,py,sx,sy) in [(11,12,128,0,1,0,0,1),(11,12,128,9,-1,-1,1,0),(12,12,128,15,0,0,0,0),(11,11,128,15,1,0,0,1),(11,0x7001,128,9,0,0,0,0),(11,-1,27,7,0,0,0,0)]{
+            call(&mut api,0x90,0x43,&[px,py,primary,sx,sy,secondary,16,q,p]);call(&mut api,0x90,0x38,&[0,0x40000000,0,0]);api.sync_display_tree_from_runtime();
+            let items=api.graph_draw_items();let raw=items.iter().find(|item|api.current_native_plain_argb_draw(item));
+            assert_eq!(raw.is_some(),secondary==12);
+            if let Some(raw)=raw{assert_eq!((raw.blend_mode,api.native_rgbx_parameter_draw(raw)),(0x80,Some(0)));let mut wrong=raw.clone();wrong.x+=1.0;assert!(!api.current_native_plain_argb_draw(&wrong));}
+            let specialized=items.iter().find_map(|item|api.direct_backf_mask_sources(item)).expect("actual specialized mask source");
+            assert_eq!(specialized.source_format,if primary==11{1}else{2});
+            assert!(items.iter().filter(|i|i.blend_mode==1).all(|i|!api.current_native_plain_argb_draw(i)));
+            let color=if secondary==0x7001{255u8}else{0};let mut expect=[color,color,color,255].repeat(48);
+            if secondary==11||secondary==12{for y in 0..6i32{for x in 0..8i32{
+                let (u,v)=(x+sx,y+sy);if !(0..5).contains(&u)||!(0..3).contains(&v){continue;}
+                let si=((v*5+u)*4)as usize;let di=((y*8+x)*4)as usize;let src=if secondary==11{&rgb.rgba}else{&argb.rgba};
+                let k=if secondary==11||src[si+3]>=254{128}else{i32::from(src[si+3]>>1)};
+                for c in 0..3{expect[di+c]=(i32::from(src[si+c])*k>>7)as u8;}
+            }}}
+            if primary==11{for y in 0..2i32{for x in 0..4i32{
+                let (u,v)=(x+px,y+py);if !(0..5).contains(&u)||!(0..3).contains(&v){continue;}
+                let mi=((y*4+x)*4)as usize;let di=((y*8+x)*4)as usize;
+                let k=i32::from(super::graph::backf_display_coefficient(mask.rgba[mi],q,p,0));
+                for c in 0..3{let d=i32::from(expect[di+c]);expect[di+c]=(d+((i32::from(rgb.rgba[c])-d)*k>>12))as u8;}
+            }}}
+            call(&mut api,0x90,0x11,&[80,8,6,1]);assert_eq!(call(&mut api,0x91,0x05,&[80,0,0,32767]),Value::Int(0));
+            assert_eq!(api.graph_bitmap_pixels(80).unwrap().rgba,expect,"current masked BackF primary {primary}, secondary {secondary}, q{q}");
+        }
+        call(&mut api,0x90,0x43,&[0,0,11,0,0,12,16,9,128]);call(&mut api,0x90,0x11,&[16,4,2,3]);api.sync_display_tree_from_runtime();
+        // The raw layer list retains the bookkeeping; the actual output
+        // route must reject *both* stale source roles before admission.
+        assert!(api.graph_draw_items().iter().all(|i|!api.current_native_plain_argb_draw(i)&&api.direct_backf_mask_sources(i).is_none()));
+        assert!(api.graph_output_draw_items().iter().all(|i|i.owner_object!=Some(0)));
+    }
+
+    #[test]
+    fn strict_current_backn_raw80_owner_generation_and_capture(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.native_renderer_bgi_16562=true;api.screen_width=8;api.screen_height=6;
+        let call=|api:&mut super::RuntimeTraceApi,group,id,args:&[i32]|call_graph(api,group,id,&mut args.iter().copied().map(Value::Int).collect()).unwrap();
+        let alpha=[254u8,127,255,1,0];
+        let first=DecodedImage{width:5,height:3,rgba:(0..15u8).flat_map(|i|[17*i+1,200-7*i,3+11*i,alpha[i as usize%5]]).collect()};
+        api.store_runtime_bitmap(1401,first.clone(),2);
+        call(&mut api,0x90,0x40,&[1401]);call(&mut api,0x90,0x4c,&[1,1]);
+        call(&mut api,0x90,0x38,&[0,1,4,0]);call(&mut api,0x90,0x38,&[0,2,256,0]);
+        let capture=|api:&mut super::RuntimeTraceApi,source:Option<&DecodedImage>|{
+            api.sync_display_tree_from_runtime();
+            let item=api.graph_draw_items().into_iter().find(|i|i.owner_object==Some(0)).expect("current BackN draw");
+            assert_eq!(api.current_native_plain_argb_draw(&item),source.is_some());
+            if source.is_some(){assert_eq!(api.direct_background_copy_source_format(&item),Some(2));assert_eq!(api.native_rgbx_parameter_draw(&item),Some(0));
+                let mut changed=item.clone();changed.src_x+=1.;assert!(!api.current_native_plain_argb_draw(&changed));}
+            call(api,0x90,0x11,&[80,8,6,1]);assert_eq!(call(api,0x91,0x05,&[80,0,0,32767]),Value::Int(0));
+            let mut expected=[0u8,0,0,255].repeat(48);
+            if let Some(source)=source{for y in 0..3{for x in 0..5{
+                let at=(y*8+x)*4;let pixel=&source.rgba[(y*5+x)*4..(y*5+x)*4+4];let k=if pixel[3]>=254{128}else{u32::from(pixel[3]>>1)};
+                for channel in 0..3{expected[at+channel]=((u32::from(pixel[channel])*k)>>7) as u8;}
+            }}}
+            assert_eq!(api.graph_bitmap_pixels(80).unwrap().rgba,expected);
+        };
+        capture(&mut api,Some(&first));
+        call(&mut api,0x90,0x11,&[1401,5,3,2]);call(&mut api,0x90,0x13,&[1401,0xfec80000u32 as i32]);
+        capture(&mut api,None); // stale selected generation clears actual target
+        call(&mut api,0x90,0x40,&[1401]);let rebound=DecodedImage{width:5,height:3,rgba:[200u8,0,0,254].repeat(15)};
+        capture(&mut api,Some(&rebound));
+    }
+
+    #[test]
+    fn strict_current_window_own_argb_uses_exact_raw_profile_and_capture(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.native_renderer_bgi_16562=true;api.screen_width=8;api.screen_height=6;
+        let call=|api:&mut super::RuntimeTraceApi,group,id,args:&[i32]|call_graph(api,group,id,&mut args.iter().copied().map(Value::Int).collect()).unwrap();
+        let base=DecodedImage{width:8,height:6,rgba:[30u8,180,90,255].repeat(48)};
+        api.store_runtime_bitmap(1400,base.clone(),1);
+        call(&mut api,0x90,0x40,&[1400]);call(&mut api,0x90,0x4c,&[1,1]);
+        let alpha=[254u8,127,255,1,0];
+        let first=DecodedImage{width:5,height:3,rgba:(0..15u8).flat_map(|i|[17*i+1,200-7*i,3+11*i,alpha[i as usize%5]]).collect()};
+        api.store_runtime_bitmap(1401,first.clone(),2);
+        let Value::Int(window)=call(&mut api,0x90,0x80,&[33,21])else{panic!("native Window");};
+        call(&mut api,0x90,0x86,&[window,0,0,1401]);
+        let mut padded=DecodedImage{width:33,height:21,rgba:vec![0;33*21*4]};
+        for y in 0..3usize{padded.rgba[y*33*4..y*33*4+20].copy_from_slice(&first.rgba[y*20..y*20+20]);}
+        assert_eq!(api.graph_bitmap_pixels(window).unwrap().as_ref(),&padded);
+        let mut captures=0;
+        for raw in [0,1,2,3,4,5,6,7,8,9,0x20,0x21,0x22,0x23,0x24,0x25,0x26,0x27,0x40,0x41,0x80,0xc0,0xc1,0xf0,0xff]{
+            for (own,global,x,y) in [(0,0,1,2),(27,64,-1,1),(256,0,5,4)]{
+                call(&mut api,0x90,0x85,&[window,x,y,raw,own,0,300]);
+                call(&mut api,0x90,0x0c,&[1,global]);api.sync_display_tree_from_runtime();
+                let item=api.graph_draw_items().into_iter().find(|item|item.owner_object==Some(window)).expect("actual current own buffer");
+                let p=256-(((256-global)*(256-own))>>8);
+                assert!(api.current_native_plain_argb_draw(&item));
+                assert_eq!(api.native_rgbx_parameter_draw(&item),Some(p as u16));
+                // Same owner/lease alone cannot qualify a displaced or
+                // arbitrary source; source geometry and root are explicit.
+                let mut foreign=item.clone();foreign.src_x+=1.;assert!(!api.current_native_plain_argb_draw(&foreign));
+                api.native_renderer_bgi_16562=false;assert!(!api.current_native_plain_argb_draw(&item));api.native_renderer_bgi_16562=true;
+                call(&mut api,0x90,0x11,&[80,8,6,1]);assert_eq!(call(&mut api,0x91,0x05,&[80,0,0,32767]),Value::Int(0));
+                let mut expected=base.clone();assert!(super::bitmap_blend::blit_bgi16562_argb_rgbx(&mut expected,&padded,x,y,raw,p));
+                for pixel in expected.rgba.as_chunks_mut::<4>().0{pixel[3]=255;}
+                assert_eq!(api.graph_bitmap_pixels(80).unwrap().as_ref(),&expected,"current Window capture raw{raw:#x} p{p}");
+                captures+=1;
+            }
+        }
+        assert_eq!(captures,75);
+        call(&mut api,0x90,0x0c,&[0,0]);api.sync_display_tree_from_runtime();
+        assert!(!api.graph_draw_items().iter().any(|item|item.owner_object==Some(window)));
+    }
+
+    #[test]
+    fn strict_current_mode5_identity_argb_cache_actual_graph91_source_reference(){current_mode1_or_identity_argb_capture(true);}
+
+    fn current_mode1_or_identity_argb_capture(identity:bool){
+        use super::graph::NativeTransitionKind;
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.native_renderer_bgi_16562=true;api.screen_width=6;api.screen_height=2;
+        let call=|api:&mut super::RuntimeTraceApi,group,id,args:&[i32]|call_graph(api,group,id,&mut args.iter().copied().map(Value::Int).collect()).unwrap();
+        api.store_runtime_bitmap(1400,DecodedImage{width:6,height:2,rgba:[30u8,180,90,255].repeat(12)},1);
+        call(&mut api,0x90,0x40,&[1400]);call(&mut api,0x90,0x4c,&[1,1]);
+        let a=[[220u8,25,80,200],[10,220,200,255],[200,40,250,1],[5,90,200,128],[50,90,10,254],[100,90,60,0]];
+        let b=[[20u8,200,150,0],[180,20,30,128],[90,60,10,255],[211,40,36,1],[200,10,210,200],[240,220,160,253]];
+        api.store_runtime_bitmap(1403,DecodedImage{width:3,height:2,rgba:a.concat()},2);
+        api.store_runtime_bitmap(1404,DecodedImage{width:3,height:2,rgba:b.concat()},2);
+        let Value::Int(sprite)=call(&mut api,0x90,0x50,&[])else{panic!("Sprite");};
+        let mut table=0;
+        // Independent original current raw callback and actual named physical
+        // SSE cache byte references. All 27 images include complete RGBX,
+        // native mode endpoints, clip widths1/2/3 and same-role alias.
+        for (raw,t,p,x,alias,expected) in [
+            (0x02,0,256,-1,false,[40,255,255,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,80,255,100,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255]),
+            (0x03,1,128,5,false,[30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,0,171,60,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,29,159,43,255]),
+            (0x04,27,27,2,false,[30,180,90,255,30,180,90,255,29,168,85,255,27,176,87,255,29,178,89,255,30,180,90,255,30,180,90,255,30,180,90,255,28,174,89,255,27,167,81,255,29,179,89,255,30,180,90,255]),
+            (0x05,128,0,-1,false,[49,112,105,255,45,30,5,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,102,47,87,255,118,108,78,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255]),
+            (0x06,255,255,5,false,[30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255]),
+            (0x07,256,1,2,false,[30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255]),
+            (0x08,128,256,-1,false,[18,191,96,255,25,160,48,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,27,142,71,255,42,207,100,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255]),
+            (0x09,27,128,5,false,[30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,85,129,78,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,23,167,110,255]),
+            (0x21,128,0,2,false,[30,180,90,255,30,180,90,255,115,190,121,255,79,255,195,255,75,210,95,255,30,180,90,255,30,180,90,255,30,180,90,255,32,202,139,255,132,227,177,255,148,255,168,255,30,180,90,255]),
+            (0x22,255,27,-1,false,[0,172,77,255,0,128,82,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,0,174,0,255,0,0,0,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255]),
+            (0x23,1,128,5,false,[30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,28,117,66,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,22,151,84,255]),
+            (0x24,27,255,2,false,[30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255]),
+            (0x25,128,1,-1,false,[7,46,23,255,15,90,45,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,3,21,10,255,15,92,46,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255]),
+            (0x26,255,128,5,false,[30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,179,89,255]),
+            (0x27,256,0,2,false,[30,180,90,255,30,180,90,255,30,180,90,255,76,104,55,255,21,84,7,255,30,180,90,255,30,180,90,255,30,180,90,255,30,179,89,255,130,50,174,255,226,235,132,255,30,180,90,255]),
+            (0x40,128,128,-1,false,[0,0,0,255,0,0,0,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,0,0,0,255,0,0,0,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255]),
+            (0x41,27,27,5,false,[30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,0,0,0,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,0,0,0,255]),
+            (0x80,128,256,2,false,[30,180,90,255,30,180,90,255,85,10,31,255,49,112,105,255,45,30,5,255,30,180,90,255,30,180,90,255,30,180,90,255,2,22,49,255,102,47,87,255,118,108,78,255,30,180,90,255]),
+            (0xc0,255,128,-1,false,[60,95,52,255,45,30,5,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,84,43,101,255,118,111,80,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255]),
+            (0xc1,27,128,5,false,[30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255]),
+            (0xf0,128,27,2,false,[30,180,90,255,30,180,90,255,198,41,81,255,63,154,136,255,83,72,18,255,30,180,90,255,30,180,90,255,30,180,90,255,10,98,186,255,107,66,98,255,218,215,152,255,30,180,90,255]),
+            (0xff,255,3,-1,false,[128,128,128,255,254,254,254,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,200,200,200,255,252,252,252,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255]),
+            (0xf0,0,0,5,false,[30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,170,20,62,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,3,44,99,255]),
+            (0xff,27,4,2,false,[30,180,90,255,30,180,90,255,160,72,83,255,20,205,182,255,36,167,82,255,30,180,90,255,30,180,90,255,30,180,90,255,19,139,138,255,61,86,28,255,51,184,97,255,30,180,90,255]),
+            (0xc0,256,0,-1,false,[90,10,15,255,90,60,10,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,156,7,164,255,236,216,157,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255]),
+            (0x80,0,0,5,false,[30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,170,20,62,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,30,180,90,255,3,44,99,255]),
+            (0x80,128,0,2,true,[30,180,90,255,30,180,90,255,171,19,62,255,10,220,200,255,0,0,0,255,30,180,90,255,30,180,90,255,30,180,90,255,2,45,100,255,50,90,10,255,0,0,0,255,30,180,90,255]),
+        ]{
+            if identity{call(&mut api,0x90,0x5c,&[sprite,(x-3)*65536,-65536,0,1403,if alias{1403}else{1404},t,3,0,0,0,640,0,0,raw,p,100]);}
+            else{call(&mut api,0x90,0x58,&[sprite,x,0,1403,if alias{1403}else{1404},t,p,100,0]);call(&mut api,0x90,0x38,&[sprite,1,raw,0]);}
+            call(&mut api,0x90,0x54,&[sprite,1]);api.sync_display_tree_from_runtime();
+            let item=api.graph_output_draw_items().into_iter().find(|i|i.owner_object==Some(sprite)).unwrap();
+            let receipt=api.native_mode1_sources(&item).expect("qualified current non-direct ARGB cache");
+            assert!(matches!(receipt.kind,NativeTransitionKind::ArgbCache{..}));assert_eq!(receipt.mix,t as u16);
+            let revision=api.graph_image_revision(super::perspective_blit::NATIVE_RCP_TEXTURE);
+            if table!=0{assert_eq!(table,revision);}table=revision;
+            call(&mut api,0x90,0x11,&[1406,6,2,1]);
+            assert_eq!(call(&mut api,0x91,0x05,&[1406,0,0,32767]),Value::Int(0));
+            assert_eq!(api.graph_bitmap_pixels(1406).unwrap().rgba,expected,"raw{raw} mix{t} parameter{p}");
+        }
+        let mut wrong=super::perspective_blit::native_reciprocal_texture();wrong.rgba[0]^=1;
+        api.store_graph_image(super::perspective_blit::NATIVE_RCP_TEXTURE.into(),wrong);
+        let item=api.graph_output_draw_items().into_iter().find(|i|i.owner_object==Some(sprite)).unwrap();
+        assert!(api.native_mode1_sources(&item).is_none(),"old profile generation must refuse");
+    }
+
+    #[test]
+    fn strict_native_mode1_source_roles_noop_and_cache_capture(){
+        use super::graph::NativeTransitionKind;
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.screen_width=6;api.screen_height=2;
+        let call=|api:&mut super::RuntimeTraceApi,group,id,args:&[i32]|call_graph(api,group,id,&mut args.iter().copied().map(Value::Int).collect()).unwrap();
+        let bg=[30u8,180,90,255];
+        api.store_runtime_bitmap(1400,DecodedImage{width:6,height:2,rgba:bg.repeat(12)},1);
+        call(&mut api,0x90,0x40,&[1400]);call(&mut api,0x90,0x4c,&[1,1]);
+        let a=[[220u8,25,80,200],[10,220,200,255],[200,40,250,1],[5,90,200,128],[50,90,10,254],[100,90,60,0]];
+        let b=[[20u8,200,150,0],[180,20,30,128],[90,60,10,255],[211,40,36,1],[200,10,210,200],[240,220,160,253]];
+        let c=[[120u8,40,100,90];6];
+        for (id,sf,data) in [(1401,1,a),(1402,1,b),(1403,2,a),(1404,2,b),(1405,1,c)]{
+            api.store_runtime_bitmap(id,DecodedImage{width:3,height:2,rgba:data.concat()},sf);
+        }
+        let Value::Int(sprite)=call(&mut api,0x90,0x50,&[])else{panic!("Sprite");};
+        let Value::Int(other)=call(&mut api,0x90,0x50,&[])else{panic!("Sprite");};
+        for (first,second,raw,t,p,kind) in [
+            (1401,1402,1,27,27,NativeTransitionKind::DirectNoop),(1401,1402,0,256,256,NativeTransitionKind::DirectNoop),
+            (1401,1404,0x20,128,0,NativeTransitionKind::DirectNoop),
+            (1401,1402,0x80,0,128,NativeTransitionKind::RgbCache),(1401,1402,0x80,27,0,NativeTransitionKind::RgbCache),
+            (1401,1402,0x80,128,0,NativeTransitionKind::RgbCache),(1401,1402,0x80,255,0,NativeTransitionKind::RgbCache),
+            (1401,1402,0x80,256,0,NativeTransitionKind::RgbCache),(1401,1402,0xf0,27,128,NativeTransitionKind::RgbCache),
+            (1403,1404,1,0,27,NativeTransitionKind::DirectArgb),(1403,1404,1,128,27,NativeTransitionKind::DirectArgb),
+            (1403,1404,0,255,256,NativeTransitionKind::DirectArgb),
+            (1403,1404,0x20,256,0,NativeTransitionKind::DirectArgb),
+            (1401,1402,2,128,256,NativeTransitionKind::RgbCache),(1401,1402,0xc1,27,128,NativeTransitionKind::RgbCache),
+            (1401,1402,0xff,128,0,NativeTransitionKind::RgbCache)]{
+            call(&mut api,0x90,0x58,&[sprite,-1,0,first,second,t,p,100,0]);
+            call(&mut api,0x90,0x38,&[sprite,1,raw,0]);
+            call(&mut api,0x90,0x54,&[sprite,1]);
+            api.sync_display_tree_from_runtime();
+            let item=api.graph_output_draw_items().into_iter().find(|i|i.owner_object==Some(sprite)).unwrap_or_else(||panic!("real mode1 Sprite raw{raw} pair{first}/{second} mix{t} p{p}, layer={:?}, drawable={}, current={}, properties={:?}",
+                api.graph_layers.get(&sprite),api.graph_object_is_drawable(sprite),api.native_transition_bindings_current(sprite),api.graph_object_properties.get(&sprite)));
+            let receipt=api.native_mode1_sources(&item).expect("exact source role");
+            assert_eq!((receipt.kind,receipt.mix),(kind,t as u16));
+            assert_eq!(receipt.primary_key,api.resolve_resource_key(first).unwrap());
+            assert_eq!(receipt.secondary_key,api.resolve_resource_key(second).unwrap());
+            assert!(!api.graph_images.contains_key(&format!("runtime:transition:{sprite}")));
+            // Another owner sharing the exact same primary, but distinct
+            // secondary role and parameter, must never alias this draw.
+            call(&mut api,0x90,0x58,&[other,3,0,1401,1405,128,0,101,0]);
+            call(&mut api,0x90,0x38,&[other,1,0x80,0]);
+            call(&mut api,0x90,0x54,&[other,1]);api.sync_display_tree_from_runtime();
+            let item=api.graph_output_draw_items().into_iter().find(|i|i.owner_object==Some(other)).unwrap();
+            let second_role=api.native_mode1_sources(&item).unwrap();
+            assert_eq!(second_role.secondary_key,api.resolve_resource_key(1405).unwrap());
+            call(&mut api,0x90,0x11,&[1406,6,2,1]);
+            assert_eq!(call(&mut api,0x91,0x05,&[1406,0,0,32767]),Value::Int(0));
+            let mut expected=bg.repeat(12);
+            let mix=|a:i32,b:i32,t:i32|a+(((b-a)*t)>>8);
+            for y in 0..2usize{for x in 0..2usize{
+                let i=y*3+x+1;let at=(y*6+x)*4;
+                if kind==NativeTransitionKind::RgbCache{
+                    for k in 0..3{
+                        let m=mix(i32::from(a[i][k]),i32::from(b[i][k]),t);
+                        expected[at+k]=match raw{
+                            0xf0=>(m+(((i32::from(bg[k])-m)*(p>>1))>>7)) as u8,
+                            2=>(i32::from(bg[k])+((m*p)>>8)).min(255) as u8,
+                            0xc1=>((m*(256-p)+255*p)>>8) as u8,
+                            0xff=>if k==2{m as u8}else{0},
+                            _=>m as u8,
+                        };
+                    }
+                }else if kind==NativeTransitionKind::DirectArgb{
+                    let p=if raw==0{0}else{p};
+                    let aw=(i32::from(a[i][3])*(256-p))>>8;let bw=(i32::from(b[i][3])*(256-p))>>8;
+                    let alpha=mix(aw,bw,t);if alpha==0{continue;}
+                    for k in 0..3{
+                        let color=mix((i32::from(a[i][k])*aw)>>8,(i32::from(b[i][k])*bw)>>8,t);
+                        expected[at+k]=(((i32::from(bg[k])*(256-alpha))>>8)+color) as u8;
+                    }
+                }
+            }}
+            for y in 0..2usize{for x in 0..3usize{
+                let i=y*3+x;let at=(y*6+x+3)*4;
+                for k in 0..3{expected[at+k]=mix(i32::from(a[i][k]),i32::from(c[i][k]),128) as u8;}
+            }}
+            assert_eq!(api.graph_bitmap_pixels(1406).unwrap().rgba,expected,"raw{raw} pair{first}/{second} mix{t} p{p}");
+        }
+        call(&mut api,0x90,0x58,&[sprite,0,0,1403,1404,128,0,100,0]);
+        call(&mut api,0x90,0x38,&[sprite,1,0x80,0]);api.sync_display_tree_from_runtime();
+        let item=api.graph_output_draw_items().into_iter().find(|i|i.owner_object==Some(sprite)).unwrap();
+        assert!(api.native_mode1_sources(&item).is_none(),"hardware-dependent ARGB cache must not be approved");
+        call(&mut api,0x90,0x11,&[1406,6,2,1]);
+        let rejected=call_graph(&mut api,0x91,0x05,&mut [1406,0,0,32767].map(Value::Int).to_vec());
+        assert!(rejected.is_err(),"unknown native ARGB cache must not silently complete an explicit capture");
+        let _=super::snapshot::take_raster_error();
+        call(&mut api,0x90,0x11,&[1403,3,2,2]);
+        api.sync_display_tree_from_runtime();
+        assert!(api.graph_output_draw_items().iter().all(|i|i.owner_object!=Some(sprite)));
+    }
+
+    #[test]
+    fn actual_native_backs_full_quadrants_and_all_required_generations(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.screen_width=8;api.screen_height=6;
+        api.bitmap_formats.insert(NATIVE_SCREEN_BITMAP,1);
+        let call=|api:&mut super::RuntimeTraceApi,group,id,args:&[i32]|call_graph(api,group,id,&mut args.iter().copied().map(Value::Int).collect()).unwrap();
+        let pattern=|role:usize|(0..48).flat_map(|i|[role*61+3*i,role*47+7*i,role*29+11*i,20+13*i].map(|v|v as u8)).collect::<Vec<_>>();
+        let mut images=[pattern(0),pattern(1),pattern(2),pattern(3)];
+        let ids=[1570,1571,1572,1573];
+        for (id,pixels) in ids.into_iter().zip(&images){api.store_runtime_bitmap(id,DecodedImage{width:8,height:6,rgba:pixels.clone()},1);}
+        for [sx,sy] in [[0,0],[3,2],[8,6],[0,6],[8,0]]{
+            call(&mut api,0x90,0x42,&[1570,1571,1572,1573,sx,sy]);call(&mut api,0x90,0x4c,&[1,1]);
+            api.sync_display_tree_from_runtime();let items=api.graph_output_draw_items();
+            assert_eq!(items.len(),4);
+            assert!(items.iter().all(|i|api.native_backs_source_format(i)==Some(1)));
+            for [ox,oy,w,h] in [[0,0,8,6],[-3,-2,13,11],[5,3,10,9],[-10,-7,8,6]]{
+                call(&mut api,0x90,0x11,&[1574,w,h,1]);
+                assert_eq!(call(&mut api,0x91,0x05,&[1574,ox,oy,32767]),Value::Int(0));
+                let mut expected=Vec::new();
+                for y in 0..h{for x in 0..w{
+                    let (a,b)=(x+sx+ox,y+sy+oy);
+                    if (0..16).contains(&a)&&(0..12).contains(&b){
+                        let role=(b/6*2+a/8) as usize;let at=(b%6*8+a%8) as usize*4;
+                        expected.extend_from_slice(&images[role][at..at+3]);expected.push(255);
+                    }else{expected.extend_from_slice(&[0,0,0,255]);}
+                }}
+                assert_eq!(api.graph_bitmap_pixels(1574).unwrap().rgba,expected,"seam{sx},{sy} capture{ox},{oy} {w}x{h}");
+            }
+        }
+        // Same texture belongs to two distinct source roles, never choose
+        // a role by key equality. Actual bitmap changes retain allocation.
+        call(&mut api,0x90,0x42,&[1570,1570,1572,1573,3,2]);
+        let generation=api.graph_resources[&1570].generation;
+        call(&mut api,0x90,0x13,&[1570,0x00123456]);
+        assert_eq!(api.graph_resources[&1570].generation,generation);
+        api.refresh_native_selected_backgrounds();api.sync_display_tree_from_runtime();
+        images[0]=vec![18,52,86,255].repeat(48);
+        call(&mut api,0x90,0x11,&[1574,8,6,1]);
+        assert_eq!(call(&mut api,0x91,0x05,&[1574,0,0,32767]),Value::Int(0));
+        let capture=api.graph_bitmap_pixels(1574).unwrap();let cap=&capture.rgba;
+        for y in 0..4{for x in 0..8{assert_eq!(&cap[(y*8+x)*4..(y*8+x)*4+4],&[18,52,86,255]);}}
+        // Every required generation is checked even if its quadrant is
+        // offscreen at seam zero. Inactive black is not a missing item.
+        for id in ids{
+            call(&mut api,0x90,0x42,&[1570,1571,1572,1573,0,0]);
+            call(&mut api,0x90,0x11,&[id,8,6,1]);
+            api.refresh_native_selected_backgrounds();api.sync_display_tree_from_runtime();
+            let items=api.graph_output_draw_items();assert_eq!(items.len(),1);
+            assert_eq!(items[0].key,super::native_background::BACK_INACTIVE_FILL_KEY);
+        }
+    }
+
+    #[test]
+    fn actual_native_background_affine_uses_capture_extent_and_ignores_translation(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.screen_width=11;api.screen_height=9;
+        let call=|api:&mut super::RuntimeTraceApi,group,id,args:&[i32]|call_graph(api,group,id,&mut args.iter().copied().map(Value::Int).collect()).unwrap();
+        let pixels:Vec<u8>=(0..15).flat_map(|i|[17*i+1,200-7*i,3+11*i,20+13*i].map(|v|v as u8)).collect();
+        api.store_runtime_bitmap(1560,DecodedImage{width:5,height:3,rgba:pixels.clone()},1);
+        api.store_runtime_bitmap(1561,DecodedImage{width:5,height:3,rgba:pixels.clone()},2);
+        let get=|x:i32,y:i32,c:usize|if (0..5).contains(&x)&&(0..3).contains(&y){i32::from(pixels[(y*5+x) as usize*4+c])}else{0};
+        for test in 0..8{
+            let linear=test<4;
+            let (p,base,angle,delta,d_angle)=match test{0=>(0,0,0,0,0),1=>(27,0,0,0,0),2=>(128,0,0,0,0),3=>(256,0,0,0,0),
+                4=>(0,65536,0,0,0),5=>(0,131072,45*65536,0,0),6=>(128,131072,30*65536,-32768,-60*65536),_ =>(256,196608,-90*65536,32768,45*65536)};
+            if linear{
+                call(&mut api,0x90,0x48,&[1560,-1,1,5,3]);
+                call(&mut api,0x90,0x38,&[0,0x102,(-1i32<<16)|1,(5<<16)|7]);
+            }else{
+                call(&mut api,0x90,0x49,&[1560,base,angle]);
+                if delta!=0{call(&mut api,0x90,0x38,&[0,0x80,delta,d_angle]);}
+            }
+            call(&mut api,0x90,0x32,&[0,p]);call(&mut api,0x90,0x4c,&[1,1]);
+            for [w,h] in [[11,9],[7,5],[3,2]]{
+                let (cx,cy,sx,sy,angle)=if linear{
+                    let extent=[5.0+2.0*f64::from(p)/256.0,3.0+2.0*f64::from(p)/256.0];
+                    let sx=(f64::from(w)*65540.0/extent[0]) as u32;let sy=(f64::from(h)*65540.0/extent[1]) as u32;
+                    let center=|c:usize,scale:u32,position:f64|{
+                        (position*65536.0).trunc()+((extent[c]*65536.0) as u32>>1) as f64
+                            +if scale<65536{((65536.0/f64::from(scale)-1.0)*32768.0).trunc()}else{0.0}
+                    };
+                    (center(0,sx,-1.0+2.0*f64::from(p)/256.0)/65536.0,center(1,sy,1.0-2.0*f64::from(p)/256.0)/65536.0,sx,sy,0)
+                }else{
+                    let wave=libm::sin(f64::from(p)*std::f64::consts::PI/512.0)*256.0;
+                    let scale=if delta==0||p==0{base as u32}else{
+                        let mag=f64::from(delta.unsigned_abs());let sign=if delta<0{1.0}else{-1.0};
+                        let ratio=sign*(256.0-wave)/256.0+f64::from(delta)/(mag-(mag-65536.0)*wave/256.0);
+                        (f64::from(base)+ratio*65536.0).trunc() as u32
+                    };
+                    (2.5,1.5,scale,scale,angle+((i64::from(d_angle)*i64::from(p))>>8) as i32)
+                };
+                let theta=-f64::from(angle)*std::f64::consts::PI/11_796_480.0;
+                let (co,si)=(libm::cos(theta),libm::sin(theta));let (ix,iy)=(65536.0/f64::from(sx),65536.0/f64::from(sy));
+                let start=[((cx+(-f64::from(w)*0.5*co-f64::from(h)*0.5*si)*ix)*65536.0) as i32,
+                    ((cy-(-f64::from(w)*0.5*si+f64::from(h)*0.5*co)*iy)*65536.0) as i32];
+                let stepx=[(ix*co*65536.0) as i32,(-iy*si*65536.0) as i32];
+                let stepy=[(-ix*libm::cos(theta+std::f64::consts::FRAC_PI_2)*65536.0) as i32,(iy*libm::sin(theta+std::f64::consts::FRAC_PI_2)*65536.0) as i32];
+                let mut expected=Vec::new();
+                for y in 0..h{for x in 0..w{
+                    let q:[i32;2]=std::array::from_fn(|c|start[c]+x*stepx[c]+y*stepy[c]);
+                    for c in 0..3{
+                        let v=if linear{
+                            let (xx,yy)=(q[0].div_euclid(65536),q[1].div_euclid(65536));
+                            let (fx,fy)=((q[0].rem_euclid(65536))/4096,(q[1].rem_euclid(65536))/4096);
+                            let mix=|a:i32,b:i32,f:i32|a+((b-a)*f).div_euclid(16);
+                            mix(mix(get(xx,yy,c),get(xx+1,yy,c),fx),mix(get(xx,yy+1,c),get(xx+1,yy+1,c),fx),fy)
+                        }else{get((q[0]+32768).div_euclid(65536),(q[1]+32768).div_euclid(65536),c)};
+                        expected.push(v as u8);
+                    }expected.push(255);
+                }}
+                for (ox,oy) in [(0,0),(2,-3)]{
+                    call(&mut api,0x90,0x11,&[1562,w,h,1]);
+                    assert_eq!(call(&mut api,0x91,0x05,&[1562,ox,oy,32767]),Value::Int(0));
+                    assert_eq!(api.graph_bitmap_pixels(1562).unwrap().rgba,expected,"affine {test} size {w}x{h} offset{ox},{oy}");
+                }
+            }
+        }
+        call(&mut api,0x90,0x49,&[1561,65536,0]);
+        api.refresh_native_selected_backgrounds();api.sync_display_tree_from_runtime();
+        assert!(api.graph_output_draw_items().is_empty(),"valid mismatching source format is native no-op");
+        call(&mut api,0x90,0x49,&[1560,65536,0]);call(&mut api,0x90,0x11,&[1560,5,3,1]);
+        api.refresh_native_selected_backgrounds();api.sync_display_tree_from_runtime();
+        assert_eq!(api.graph_output_draw_items()[0].key,super::native_background::BACK_INACTIVE_FILL_KEY);
+    }
+
+    #[test]
+    fn actual_native_backdst_signed_maps_clip_capture_and_qualified_producers(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.screen_width=9;api.screen_height=7;
+        let call=|api:&mut super::RuntimeTraceApi,group,id,args:&[i32]|call_graph(api,group,id,&mut args.iter().copied().map(Value::Int).collect()).unwrap();
+        let source:Vec<u8>=(0..63).flat_map(|i|[17*i+1,200-7*i,3+11*i,20+13*i].map(|v|v as u8)).collect();
+        api.store_runtime_bitmap(1550,DecodedImage{width:9,height:7,rgba:source.clone()},1);
+        api.store_runtime_bitmap(1551,DecodedImage{width:9,height:7,rgba:source.clone()},2);
+        for id in [1552,1553]{call(&mut api,0x90,0x11,&[id,9,7,4]);}
+        let maps=[[-2,1,10,6],[2,-1,8,9]];
+        for (id,q) in [1552,1553].into_iter().zip(maps){call(&mut api,0x91,0x10,&[id,q[0],q[1],q[2],q[3]]);}
+        assert!(call_graph(&mut api,0x90,0x45,&mut [1551,1552,-1,27,0].map(Value::Int).to_vec()).is_err());
+        let s16=|x:i32|(x+32768).rem_euclid(65536)-32768;
+        let word=|q:[i32;4],i:i32,c:usize| s16((q[c]-i)*16+i*q[c+2]*16/[9,7][c]);
+        for dual in [false,true]{for linear in [0,1]{for p in [0,1,27,128,255,256]{
+            call(&mut api,0x90,0x45,&[1550,1552,if dual{1553}else{-1},p,linear]);call(&mut api,0x90,0x4c,&[1,1]);
+            for [ox,oy,w,h] in [[0,0,9,7],[2,1,4,3],[-1,-2,8,7]]{
+                call(&mut api,0x90,0x11,&[1554,w,h,1]);
+                assert_eq!(call(&mut api,0x91,0x05,&[1554,ox,oy,32767]),Value::Int(0));
+                let (left,top,right,bottom)=(ox.max(0),oy.max(0),(ox+w).min(9),(oy+h).min(7));
+                let delta=|x:i32,c:usize|{
+                    let a=word(maps[0],x,c);let b=word(maps[1],x,c);
+                    let (v,k)=if dual&&p==0{(a,256)}else if dual&&p==256{(b,256)}else{(a,p)};
+                    if dual&&p!=0&&p!=256{
+                        let q=s16(a.div_euclid(2)+(s16(b-a)*p*128).div_euclid(65536));
+                        if linear!=0{q*2}else{s16(q+4).div_euclid(8)}
+                    }else if linear!=0{if k==256{v}else{(v*k).div_euclid(512)*2}}
+                    else{(v*k+8).div_euclid(4096)}
+                };
+                let get=|x:i32,y:i32,c:usize|if x>=left&&x<right&&y>=top&&y<bottom{
+                    i32::from(source[((y*9+x) as usize)*4+c])
+                }else{0};
+                let lerp=|a:i32,b:i32,f:i32|a+((b-a)*f).div_euclid(16);
+                let mut expected=Vec::new();
+                for y in oy..oy+h{for x in ox..ox+w{
+                    for c in 0..3{
+                        let mut color=0;
+                        if x>=left&&x<right&&y>=top&&y<bottom{
+                            let (dx,dy)=(delta(x,0),delta(y,1));
+                            if linear!=0{
+                                let (xx,yy)=(x+dx.div_euclid(16),y+dy.div_euclid(16));
+                                let (fx,fy)=(dx.rem_euclid(16),dy.rem_euclid(16));
+                                color=lerp(lerp(get(xx,yy,c),get(xx+1,yy,c),fx),lerp(get(xx,yy+1,c),get(xx+1,yy+1,c),fx),fy);
+                            }else{color=get(x+dx,y+dy,c);}
+                        }
+                        expected.push(color as u8);
+                    }expected.push(255);
+                }}
+                assert_eq!(api.graph_bitmap_pixels(1554).unwrap().rgba,expected,"dual{dual} p{p} linear{linear} clip {ox},{oy},{w},{h}");
+            }
+        }}}
+        // An actual stale required map is original black. In contrast,
+        // a present but semantically unqualified sampled generator must
+        // refuse, not pretend to be an ordinary black/fixed image.
+        call(&mut api,0x90,0x45,&[1550,1552,1553,256,0]);
+        call(&mut api,0x90,0x11,&[1552,9,7,4]);
+        api.refresh_native_selected_backgrounds();api.sync_display_tree_from_runtime();
+        assert_eq!(api.graph_output_draw_items()[0].key,super::native_background::BACK_INACTIVE_FILL_KEY);
+        call(&mut api,0x90,0x45,&[1550,1552,1553,256,0]);
+        assert!(api.effects.configure_displacement_map(0x11,&[Value::Int(3),Value::Int(1553)]));
+        api.refresh_native_selected_backgrounds();api.sync_display_tree_from_runtime();
+        let item=api.graph_output_draw_items().remove(0);
+        assert_ne!(item.key,super::native_background::BACK_INACTIVE_FILL_KEY);
+        assert!(api.native_backdst_draw(&item).is_none());
+        call(&mut api,0x91,0x10,&[1553,2,-1,8,9]);
+        api.refresh_native_selected_backgrounds();api.sync_display_tree_from_runtime();
+        assert!(api.native_backdst_draw(&api.graph_output_draw_items()[0]).is_some());
+    }
+
+    #[test]
+    fn actual_native_backmsc_exact_dual_roles_and_mosaic_styles(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.screen_width=9;api.screen_height=7;
+        let call=|api:&mut super::RuntimeTraceApi,group,id,args:&[i32]|call_graph(api,group,id,&mut args.iter().copied().map(Value::Int).collect()).unwrap();
+        let pattern=|seed:i32|(0..63).flat_map(|i|[seed+13*i,seed-7*i,seed*2+11*i,20+13*i].map(|v|v as u8)).collect::<Vec<_>>();
+        let front=pattern(19);let back=pattern(117);
+        for (id,format,pixels) in [(1540,1,&front),(1541,1,&back),(1542,2,&front)]{
+            api.store_runtime_bitmap(id,DecodedImage{width:9,height:7,rgba:pixels.clone()},format);
+        }
+        api.native_host_plan_enabled=false;
+        assert!(call_graph(&mut api,0x90,0x4a,&mut [1540,1541,1,27,1].map(Value::Int).to_vec()).is_err(),
+            "standalone legacy approximate style must not be silently admitted");
+        api.native_host_plan_enabled=true;
+        assert!(call_graph(&mut api,0x90,0x4a,&mut [1540,1542,0,27,1].map(Value::Int).to_vec()).is_err());
+        assert!(call_graph(&mut api,0x90,0x4a,&mut [1540,1541,2,27,1].map(Value::Int).to_vec()).is_err());
+        let reference=|pixels:&[u8],x:usize,y:usize,c:usize,level:usize,style:bool,w:usize,h:usize|{
+            let step=level+1;let (left,top)=(x/step*step,y/step*step);
+            let (right,bottom)=((left+step).min(w),(top+step).min(h));
+            let texel=|xx,yy|usize::from(pixels[(yy*9+xx)*4+c]);
+            if !style||level==0{return texel(left,top) as i32;}
+            let q16=|n,denominator:usize|{
+                let reciprocal=65535.min(65536/denominator+1);
+                ((n+1)*reciprocal+1)/65536
+            };
+            let vertical=(top..bottom).map(|yy|q16((left..right).map(|xx|texel(xx,yy)).sum::<usize>()%65536,right-left)).sum::<usize>().min(32767);
+            q16(vertical,bottom-top) as i32
+        };
+        for style in [0,1]{for linked in [0,1]{for level in [0,1,2,7,27,127,255,256]{
+            call(&mut api,0x90,0x4a,&[1540,1541,style,level,linked]);
+            call(&mut api,0x90,0x4c,&[1,1]);
+            api.sync_display_tree_from_runtime();
+            let item=api.graph_output_draw_items().into_iter().find(|i|i.owner_object==Some(0)).unwrap();
+            let (primary,secondary)=api.native_backmsc_draw(&item).expect("qualified primary");
+            assert_eq!((primary.level,primary.average,primary.transparency),(level as u16,style==1,if linked==1{level as u16}else{0}));
+            assert_eq!(secondary.is_some(),linked==1);assert_eq!(item.key,api.resolve_resource_key(1540).unwrap());
+            assert!(!api.graph_images.contains_key("runtime:background-effect:0"));
+            for (w,h) in [(9,7),(5,3)]{
+                // Native p0 copy consumes the whole source; only nonzero
+                // blocks qualify a smaller destination descriptor.
+                if (w,h)!=(9,7)&&(level==0||(linked==1&&level==256)){continue;}
+                call(&mut api,0x90,0x11,&[1543,w,h,1]);
+                assert_eq!(call(&mut api,0x91,0x05,&[1543,0,0,32767]),Value::Int(0));
+                let mut expected=Vec::new();
+                for y in 0..h as usize{for x in 0..w as usize{
+                    for c in 0..3{
+                        let d=if linked==1{reference(&back,x,y,c,256-level as usize,style==1,w as usize,h as usize).min(255)}else{0};
+                        let s=reference(&front,x,y,c,level as usize,style==1,w as usize,h as usize);
+                        let k=if linked==1{level}else{0};
+                        expected.push(if k==256{d as u8}else{(s+(((d-s)*k)>>8)).clamp(0,255) as u8});
+                    }expected.push(255);
+                }}
+                assert_eq!(api.graph_bitmap_pixels(1543).unwrap().rgba,expected,"style{style} linked{linked} p{level} {w}x{h}");
+            }
+        }}}
+        // Both role identity and the stale-secondary distinction survive
+        // a resource replacement; a stale primary clears the actual target.
+        call(&mut api,0x90,0x4a,&[1540,1540,1,27,1]);
+        api.sync_display_tree_from_runtime();let item=api.graph_output_draw_items().remove(0);
+        let (_,secondary)=api.native_backmsc_draw(&item).unwrap();
+        assert_eq!(secondary.unwrap().key(),item.key);
+        for sentinel in [0x7000,0x7001]{
+            call(&mut api,0x90,0x4a,&[1540,sentinel,0,256,1]);
+            call(&mut api,0x90,0x11,&[1543,9,7,1]);
+            assert_eq!(call(&mut api,0x91,0x05,&[1543,0,0,32767]),Value::Int(0));
+            let v=if sentinel==0x7000{0}else{255};assert_eq!(api.graph_bitmap_pixels(1543).unwrap().rgba,[v,v,v,255].repeat(63));
+        }
+        call(&mut api,0x90,0x4a,&[1540,1541,1,27,1]);
+        call(&mut api,0x90,0x11,&[1541,9,7,1]);api.sync_display_tree_from_runtime();
+        let item=api.graph_output_draw_items().remove(0);assert!(api.native_backmsc_draw(&item).unwrap().1.is_none());
+        call(&mut api,0x90,0x11,&[1540,9,7,1]);api.sync_display_tree_from_runtime();
+        assert_eq!(api.graph_output_draw_items()[0].key,super::native_background::BACK_INACTIVE_FILL_KEY);
+    }
+
+    #[test]
+    fn actual_native_backgrd_horizontal_q16_effective_parameter_and_descriptor_edges(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.screen_width=67;api.screen_height=3;
+        let call=|api:&mut super::RuntimeTraceApi,group,id,args:&[i32]|call_graph(api,group,id,&mut args.iter().copied().map(Value::Int).collect()).unwrap();
+        let source:Vec<u8>=(0..201).flat_map(|i|[17*i+1,200-7*i,3+11*i,20+13*i].map(|v|v as u8)).collect();
+        api.store_runtime_bitmap(1530,DecodedImage{width:67,height:3,rgba:source.clone()},1);
+        api.store_runtime_bitmap(1531,DecodedImage{width:67,height:3,rgba:source.clone()},2);
+        assert!(call_graph(&mut api,0x90,0x46,&mut [1531,0,1].map(Value::Int).to_vec()).is_err());
+        for edge in [0,1]{
+            call(&mut api,0x90,0x46,&[1530,edge,0]);call(&mut api,0x90,0x4c,&[1,1]);
+            for (raw,level,mask,mult,expected_level) in [(128,0,0,256,0),(128,1,0,256,1),
+                (128,31,0,256,31),(128,32,0,256,32),(128,63,0,256,63),(128,64,0,256,64),
+                (128,127,0,256,127),(128,128,0,256,128),(128,255,0,256,255),(128,256,0,256,256),
+                (1,27,64,128,171),(2,27,64,128,10)]{
+                call(&mut api,0x90,0x38,&[0,1,raw,0]);
+                call(&mut api,0x90,0x32,&[0,level]);call(&mut api,0x90,0x34,&[0,mask]);call(&mut api,0x90,0x39,&[0,mult]);
+                for width in [9,67]{
+                    call(&mut api,0x90,0x11,&[1532,width,3,1]);
+                    assert_eq!(call(&mut api,0x91,0x05,&[1532,0,0,32767]),Value::Int(0));
+                    api.sync_display_tree_from_runtime();
+                    let item=api.graph_output_draw_items().into_iter().find(|i|i.owner_object==Some(0)).unwrap();
+                    let filter=api.native_backgrd_draw(&item).expect("qualified horizontal RGBX");
+                    assert_eq!(filter.level,expected_level);assert_eq!(filter.clamp_edges,edge!=0);
+                    assert_eq!(item.key,api.resolve_resource_key(1530).unwrap());
+                    assert!(!api.graph_images.contains_key("runtime:background-effect:0"));
+                    let radius=i32::from(expected_level.min(255));let count=2*radius+1;
+                    let coefficient=(131072u32/count as u32+2)&65535;
+                    let mut expected=Vec::new();
+                    for y in 0..3usize{for x in 0..width{
+                        let get=|xx:i32,i:usize|->u32{
+                            let xx=if edge!=0{xx.clamp(0,width-1)}else if !(0..width).contains(&xx){return 0;}else{xx};
+                            u32::from(source[(y*67+xx as usize)*4+i])
+                        };
+                        for i in 0..3{
+                            let value=if expected_level==0{get(x,i)}else{
+                                let sum:u32=(-radius..=radius).map(|dx|get(x+dx,i)>>1).sum();
+                                (((sum&65535)*coefficient)>>16).min(255)
+                            };
+                            expected.push(value as u8);
+                        }
+                        expected.push(255);
+                    }}
+                    assert_eq!(api.graph_bitmap_pixels(1532).unwrap().rgba,expected,
+                        "edge{edge} raw{raw} level{level} effective{expected_level} width{width}");
+                }
+            }
+        }
+        call(&mut api,0x90,0x11,&[1530,67,3,1]);api.sync_display_tree_from_runtime();
+        assert_eq!(api.graph_output_draw_items()[0].key,super::native_background::BACK_INACTIVE_FILL_KEY);
+    }
+
+    #[test]
+    fn actual_native_backd_selected_frame_copy_stale_slot_and_black(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.screen_width=4;api.screen_height=3;
+        let call=|api:&mut super::RuntimeTraceApi,group,id,args:&[i32]|call_graph(api,group,id,&mut args.iter().copied().map(Value::Int).collect()).unwrap();
+        let a=[160,20,30,100];let b=[30,160,20,200];let c=[20,30,160,0];
+        for (id,p) in [(1520,a),(1521,b),(1522,c)]{api.store_runtime_bitmap(id,DecodedImage{width:4,height:3,rgba:p.repeat(12)},1);}
+        api.store_runtime_bitmap(1523,DecodedImage{width:4,height:3,rgba:b.repeat(12)},2);
+        api.store_runtime_bitmap(1524,DecodedImage{width:3,height:3,rgba:c.repeat(9)},1);
+        assert!(api.configure_background_frames(&[1520,1523],0).is_err());
+        assert!(api.configure_background_frames(&[1520,1524],0).is_err());
+        api.configure_background_frames(&[1520,1521,1522],0).unwrap();
+        call(&mut api,0x90,0x4c,&[1,1]);
+        let check=|api:&mut super::RuntimeTraceApi,bitmap:Option<i32>,color:[u8;4]|{
+            api.sync_display_tree_from_runtime();
+            let items=api.graph_output_draw_items();assert_eq!(items.len(),1);
+            if let Some(id)=bitmap{
+                assert_eq!(items[0].key,api.resolve_resource_key(id).unwrap());
+                assert_eq!(api.direct_background_copy_source_format(&items[0]),Some(1));
+                assert_eq!(items[0].opacity,1.0);
+            }else{assert_eq!(items[0].key,super::native_background::BACK_INACTIVE_FILL_KEY);}
+            assert!(!api.graph_images.contains_key("runtime:background-effect:0"));
+            call(api,0x90,0x11,&[1525,4,3,1]);
+            assert_eq!(call(api,0x91,0x05,&[1525,0,0,32767]),Value::Int(0));
+            assert_eq!(api.graph_bitmap_pixels(1525).unwrap().rgba,[color[0],color[1],color[2],255].repeat(12));
+        };
+        check(&mut api,Some(1520),a);
+        call(&mut api,0x90,0x32,&[0,1]);check(&mut api,Some(1521),b);
+        // Replacing unselected slot0 does not invalidate frame1.
+        call(&mut api,0x90,0x11,&[1520,4,3,1]);check(&mut api,Some(1521),b);
+        call(&mut api,0x90,0x32,&[0,0]);check(&mut api,None,[0;4]);
+        call(&mut api,0x90,0x32,&[0,2]);check(&mut api,Some(1522),c);
+        call(&mut api,0x90,0x32,&[0,3]);check(&mut api,None,[0;4]);
+        call(&mut api,0x90,0x32,&[0,2]);check(&mut api,Some(1522),c);
+        call(&mut api,0x90,0x4c,&[1,0]);check(&mut api,None,[0;4]);
+        call(&mut api,0x90,0x4c,&[1,1]);check(&mut api,Some(1522),c);
+        call(&mut api,0x90,0x4c,&[0,1]);api.sync_display_tree_from_runtime();
+        assert!(api.graph_output_draw_items().is_empty());
+        call(&mut api,0x90,0x4c,&[1,1]);
+        api.configure_background_frames(&[1522,1521,1522],1).unwrap();check(&mut api,Some(1521),b);
+        call(&mut api,0x90,0x13,&[1521,0x00123456]);check(&mut api,Some(1521),[0x12,0x34,0x56,255]);
+    }
+
+    #[test]
+    fn actual_native_backrpl_direct_vector_filter_crop_and_owned_wave(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.screen_width=5;api.screen_height=3;
+        let call=|api:&mut super::RuntimeTraceApi,group,id,args:&[i32]|call_graph(api,group,id,&mut args.iter().copied().map(Value::Int).collect()).unwrap();
+        let source:Vec<u8>=(0..24).flat_map(|i|[17*i+1,200-7*i,3+11*i,20+13*i].map(|v|v as u8)).collect();
+        api.store_runtime_bitmap(1510,DecodedImage{width:6,height:4,rgba:source.clone()},1);
+        api.store_runtime_bitmap(1511,DecodedImage{width:6,height:4,rgba:source.clone()},2);
+        call(&mut api,0x90,0x11,&[1512,7,5,6]);
+        call(&mut api,0x92,0x00,&[0,4,6,1,4]);
+        call(&mut api,0x92,0x11,&[1512,0]);
+        assert!(call_graph(&mut api,0x90,0x47,&mut [1511,1512,7,0,256].map(Value::Int).to_vec()).is_err());
+        call(&mut api,0x90,0x47,&[1510,1512,7,0,256]);call(&mut api,0x90,0x4c,&[1,1]);
+        // A rejected primary must not replace a still-valid existing
+        // native binding (423EC0 format validation precedes assignment).
+        assert!(call_graph(&mut api,0x90,0x47,&mut [1511,1512,7,0,256].map(Value::Int).to_vec()).is_err());
+        assert_eq!(api.graph_object_properties[&0].format_resource,Some(1510));
+        assert!(api.native_vm_effect_bindings_current(0));
+        let map_key="runtime:backrpl:0:map";let wave_key="runtime:backrpl:0:waves";
+        let crop=|rect:[i32;4],clip:[i32;4]|{
+            let [ox,oy,w,h]=rect;let [cx,cy,cw,ch]=clip;
+            let (l,t,r,b)=(cx.max(0),cy.max(0),(cx+cw).min(w),(cy+ch).min(h));
+            if l>=r||t>=b{rect}else{[ox+l,oy+t,r-l,b-t]}
+        };
+        for (mode,clip,bilinear,ox,oy,amp,offset) in [
+            (0,0,0,0,0,256,0),(0,1,1,2,1,128,1),
+            (1,0,0,-2,1,256,0),(1,1,1,-2,-1,128,1),
+            (2,0,1,7,0,27,0),(2,1,0,1,3,256,1),
+            (3,0,0,1,-4,256,0),(3,1,1,2,1,0,1),
+        ]{
+            call(&mut api,0x92,0x11,&[1512,mode]);
+            call(&mut api,0x91,0x0a,&[0x80111600u32 as i32,clip]);
+            call(&mut api,0x90,0x38,&[0,256,amp,offset]);
+            let wave_rev=api.graph_image_revisions[wave_key];
+            call(&mut api,0x90,0x38,&[0,255,bilinear,0]);
+            call(&mut api,0x90,0x33,&[0,ox,oy]);
+            assert_eq!(api.graph_image_revisions[wave_key],wave_rev);
+            call(&mut api,0x90,0x11,&[1513,5,3,1]);
+            assert_eq!(call(&mut api,0x91,0x05,&[1513,0,0,32767]),Value::Int(0));
+            api.sync_display_tree_from_runtime();
+            let item=api.graph_output_draw_items().into_iter().find(|i|i.owner_object==Some(0)).expect("visible BackRPL");
+            let (receipt,bg)=api.native_backrpl_vector_draw(&item).expect("qualified direct BackRPL");
+            assert_eq!(bg.source_translation,[ox,oy]);assert_eq!(bg.bilinear,bilinear!=0);
+            assert_eq!(receipt.extent,[7,5]);assert_eq!(receipt.clip_xy,clip!=0);
+            assert_eq!(receipt.wave_count,28);
+            assert_eq!(item.key,api.resolve_resource_key(1510).unwrap());
+            assert_eq!((item.width,item.height,item.src_width,item.src_height,item.opacity),(5.0,3.0,6.0,4.0,1.0));
+            assert_eq!(api.graph_images[&item.key].rgba,source);
+            assert!(!api.graph_images.contains_key("runtime:vm-effect:0"));
+            assert_eq!(api.graph_images[map_key].rgba.len(),7*5*8);
+            let first=crop([0,0,6,4],[ox,oy,6,4]);let second=crop(first,[0,0,5,3]);
+            let fetch=|x:i32,y:i32|->[u8;4]{
+                if clip!=0&&(!(0..6).contains(&x)||!(0..4).contains(&y)){return [0;4];}
+                let index=y*6+x;if !(0..24).contains(&index){return [0;4];}
+                source[index as usize*4..index as usize*4+4].try_into().unwrap()
+            };
+            let mut expected=Vec::new();
+            for y in 0..3i32{for x in 0..5i32{
+                let phase=if matches!(mode,0|3){y}else{x};
+                let wave=([0,6,0,-6][(phase-offset).rem_euclid(4) as usize]*amp)>>8;
+                let q=wave*32767;
+                let (qx,qy)=if matches!(mode,0|2){(q,0)}else{(0,q)};
+                let (sx,sy)=(second[0]+x+(qx>>16),second[1]+y+(qy>>16));
+                let sample=if bilinear==0{
+                    fetch(sx+((qx>>15)&1),sy+((qy>>15)&1))
+                }else{
+                    let (fx,fy)=((qx>>12)&15,(qy>>12)&15);
+                    let (a,b,c,d)=(fetch(sx,sy),fetch(sx+1,sy),fetch(sx,sy+1),fetch(sx+1,sy+1));
+                    let lerp=|a:i32,b:i32,t:i32|a+(((b-a)*t)>>4);
+                    std::array::from_fn(|i|lerp(lerp(i32::from(a[i]),i32::from(b[i]),fx),
+                        lerp(i32::from(c[i]),i32::from(d[i]),fx),fy) as u8)
+                };
+                expected.extend_from_slice(&[sample[0],sample[1],sample[2],255]);
+            }}
+            assert_eq!(api.graph_bitmap_pixels(1513).unwrap().rgba,expected,"mode{mode} clip{clip} filter{bilinear} origin{ox},{oy} amp{amp}");
+        }
+        let wave_rev=api.graph_image_revisions[wave_key];
+        call(&mut api,0x92,0x00,&[0,4,30,1,4]);call(&mut api,0x92,0x11,&[1512,2]);
+        api.refresh_pending_vm_effect_sources();
+        assert_eq!(api.graph_image_revisions[wave_key],wave_rev);
+        call(&mut api,0x90,0x38,&[0,256,256,0]);
+        assert_ne!(api.graph_image_revisions[wave_key],wave_rev);
+        call(&mut api,0x90,0x4c,&[1,0]);
+        api.sync_display_tree_from_runtime();
+        assert_eq!(api.graph_output_draw_items()[0].key,super::native_background::BACK_INACTIVE_FILL_KEY);
+        call(&mut api,0x90,0x4c,&[1,1]);
+        call(&mut api,0x90,0x11,&[1510,6,4,1]);
+        api.sync_display_tree_from_runtime();
+        assert_eq!(api.graph_output_draw_items()[0].key,super::native_background::BACK_INACTIVE_FILL_KEY);
+        call(&mut api,0x90,0x40,&[1510]);
+        assert!(!api.graph_images.contains_key(map_key));assert!(!api.graph_images.contains_key(wave_key));
+    }
+
+    #[test]
+    fn current_sprite_vector_property11_bypass_and_exact_raw1_whole_capture(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.native_renderer_bgi_16562=true;api.screen_width=800;api.screen_height=600;
+        let call=|api:&mut super::RuntimeTraceApi,group,id,args:&[i32]|call_graph(api,group,id,&mut args.iter().copied().map(Value::Int).collect()).unwrap();
+        let background=[30,180,90,255];
+        api.store_runtime_bitmap(10,DecodedImage{width:800,height:600,rgba:background.repeat(800*600)},1);
+        call(&mut api,0x90,0x40,&[10]);call(&mut api,0x90,0x4c,&[1,1]);
+        let src:Vec<u8>=(0..15).flat_map(|i|[17*i+1,200-7*i,3+11*i,[0,254,255,1,127][i%5]].map(|v|v as u8)).collect();
+        for sf in [1,2]{api.store_runtime_bitmap(10+sf,DecodedImage{width:5,height:3,rgba:src.clone()},sf);}
+        call(&mut api,0x90,0x11,&[20,5,3,6]);call(&mut api,0x92,0x00,&[0,4,6,1,2]);call(&mut api,0x92,0x11,&[20,0]);
+        let sprite=call(&mut api,0x90,0x50,&[]).as_i32();
+        let filter=|api:&mut super::RuntimeTraceApi,slot:i32,kind:i32,strength:i32,color:i32|{
+            call(api,0x90,0x38,&[sprite,0x11,((strength as u32)<<16|((kind as u32)<<8)|slot as u32) as i32,color]);
+        };
+        filter(&mut api,0,1,256,0xef3801);filter(&mut api,1,5,129,0x80f00419u32 as i32);
+        let stages=[(0,1,0,0,0),(0,0,256,0,1),(1,1,128,1,27),(2,0,256,0,128),
+            (3,1,27,1,255),(3,0,256,1,0),(2,1,256,0,128)];
+        // Full independent current 414900 clipped same-format and 40B6B0
+        // raw1 outputs, normalized RGBX presentation.
+        let changed:&[&[(usize,[u8;3])]]=&[
+            &[(1600,[18,193,14]),(1601,[35,186,25]),(1602,[52,179,36]),(1603,[69,172,47]),(2400,[103,158,69]),(2401,[120,151,80]),(2402,[137,144,91]),(2403,[154,137,102]),(3200,[188,123,124]),(3201,[205,116,135]),(3202,[222,109,146]),(3203,[239,102,157])],
+            &[(1607,[1,200,3]),(1608,[18,193,14]),(1609,[35,186,25]),(1610,[52,179,36]),(1611,[69,172,47]),(2407,[135,144,90]),(2408,[152,137,101]),(2409,[169,130,112]),(2410,[186,123,123]),(2411,[203,116,134]),(3207,[171,130,113]),(3208,[188,123,124]),(3209,[205,116,135]),(3210,[222,109,146]),(3211,[239,102,157])],
+            &[(1600,[19,191,21]),(1601,[144,139,102]),(1602,[49,179,41]),(1603,[3,18,9]),(2400,[95,160,71]),(2401,[106,76,76]),(2402,[126,147,90]),(2403,[33,95,29]),(3200,[171,128,120]),(3201,[3,18,9]),(3202,[202,116,140]),(3203,[102,156,75])],
+            &[(1607,[15,190,46]),(1608,[48,176,68]),(1609,[32,183,57]),(1610,[15,190,46]),(1611,[49,176,68]),(2407,[58,172,74]),(2408,[91,158,95]),(2409,[75,165,85]),(2410,[58,172,74]),(2411,[92,158,96]),(3207,[100,155,101]),(3208,[133,141,123]),(3209,[117,148,112]),(3210,[100,155,101]),(3211,[134,141,123])],
+            &[(1600,[29,179,89]),(1601,[29,179,89]),(1602,[29,179,89]),(1603,[30,179,89]),(2400,[30,179,89]),(2401,[30,179,89]),(2402,[30,179,90]),(2403,[30,179,90]),(3200,[31,179,90]),(3201,[31,179,90]),(3202,[31,179,90]),(3203,[31,179,90])],
+            &[(1607,[0,0,0]),(1608,[0,0,0]),(1609,[0,0,0]),(1610,[0,0,0]),(1611,[0,0,0]),(2407,[86,165,58]),(2408,[103,158,69]),(2409,[120,151,80]),(2410,[137,144,91]),(2411,[154,137,102]),(3207,[0,0,0]),(3208,[0,0,0]),(3209,[0,0,0]),(3210,[0,0,0]),(3211,[0,0,0])],
+            &[(1600,[48,176,68]),(1601,[32,183,57]),(1602,[15,190,46]),(1603,[49,176,68]),(2400,[91,158,95]),(2401,[75,165,85]),(2402,[58,172,74]),(2403,[92,158,96]),(3200,[133,141,123]),(3201,[117,148,112]),(3202,[100,155,101]),(3203,[134,141,123])],
+            &[(1600,[18,193,14]),(1601,[35,186,25]),(1603,[49,176,68]),(2400,[103,158,69]),(2401,[120,151,80]),(2403,[91,158,95]),(3200,[188,123,124]),(3201,[205,116,135]),(3203,[132,141,122])],
+            &[(1608,[18,192,15]),(1609,[34,185,26]),(1611,[48,176,69]),(2407,[35,178,90]),(2408,[85,160,94]),(2409,[32,179,90]),(2410,[173,127,120]),(2411,[200,117,133]),(3208,[185,123,123]),(3209,[202,117,134]),(3211,[131,142,122])],
+            &[(1600,[19,191,22]),(1601,[142,140,102]),(2400,[94,160,71]),(2401,[71,123,82]),(2403,[30,160,75]),(3200,[169,129,120]),(3203,[65,168,83])],
+            &[(1608,[38,178,80]),(1609,[32,182,58]),(1611,[39,178,79]),(2408,[57,170,92]),(2409,[74,165,85]),(2411,[60,169,92]),(3208,[76,162,104]),(3209,[116,148,112]),(3211,[80,161,106])],
+            &[],
+            &[(2408,[103,158,69]),(2409,[120,151,80]),(2411,[91,158,95])],
+            &[(1600,[38,178,80]),(1601,[32,182,58]),(1603,[39,178,79]),(2400,[57,170,92]),(2401,[74,165,85]),(2403,[60,169,92]),(3200,[76,162,104]),(3201,[116,148,112]),(3203,[80,161,106])],
+        ];
+        for (i,reference) in changed.iter().enumerate(){
+            let sf=1+(i/7) as i32;let q=i%7;let (mode,clip,amp,offset,p)=stages[q];
+            call(&mut api,0x92,0x11,&[20,mode]);
+            call(&mut api,0x90,0x5b,&[sprite,if q%2==0{-1}else{7},2,10+sf,20,5,0,256,p,300]);
+            call(&mut api,0x91,0x0a,&[0x80111600u32 as i32,clip]);call(&mut api,0x90,0x38,&[sprite,0x100,amp,offset]);call(&mut api,0x90,0x54,&[sprite,1]);
+            call(&mut api,0x90,0x11,&[14,800,600,1]);
+            assert_eq!(call(&mut api,0x91,0x05,&[14,0,0,32767]),Value::Int(0));
+            api.sync_display_tree_from_runtime();
+            let item=api.graph_output_draw_items().into_iter().find(|d|d.owner_object==Some(sprite)).expect("visible current mode4");
+            let (_,parameter)=api.native_sprite_vector_draw(&item).expect("qualified current vector");
+            assert_eq!(parameter,p as u16);assert!(!api.native_sprite_color_filters(sprite).is_empty());
+            assert!(!api.graph_images.contains_key(&format!("runtime:sprite-filter:{sprite}")));
+            let mut expected=background.repeat(800*600);
+            for &(at,rgb) in *reference{expected[at*4..at*4+3].copy_from_slice(&rgb);}
+            assert_eq!(api.graph_bitmap_pixels(14).unwrap().rgba,expected,"phase {i}");
+            if i==0||i==13{
+                if i==0{filter(&mut api,1,3,127,0);}else{for slot in 0..2{filter(&mut api,slot,0,0,0);}}
+                assert_eq!(call(&mut api,0x91,0x05,&[14,0,0,32767]),Value::Int(0));
+                assert_eq!(api.graph_bitmap_pixels(14).unwrap().rgba,expected,"ignored property11 phase {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn actual_native_mode4_vector_q4_capture_and_input_lifetimes(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.screen_width=5;api.screen_height=3;
+        let call=|api:&mut super::RuntimeTraceApi,group,id,args:&[i32]|call_graph(api,group,id,&mut args.iter().copied().map(Value::Int).collect()).unwrap();
+        let bg=[30u8,180,90,255];
+        api.store_runtime_bitmap(1300,DecodedImage{width:5,height:3,rgba:bg.repeat(15)},1);
+        call(&mut api,0x90,0x40,&[1300]);call(&mut api,0x90,0x4c,&[1,1]);
+        let source:Vec<u8>=(0..15).flat_map(|i|[17*i+1,200-7*i,3+11*i,20+13*i].map(|v|v as u8)).collect();
+        call(&mut api,0x90,0x11,&[1302,5,3,6]);
+        // 16-sample sine cycle repeated twice. Authored axis phases
+        // are multiples of four, thus exactly [0,6,0,-6].
+        call(&mut api,0x92,0x00,&[0,4,6,1,2]);
+        let Value::Int(sprite)=call(&mut api,0x90,0x50,&[])else{panic!("Sprite");};
+        for sf in [1,2]{
+            api.store_runtime_bitmap(1301,DecodedImage{width:5,height:3,rgba:source.clone()},sf);
+            call(&mut api,0x92,0x11,&[1302,0]);
+            call(&mut api,0x90,0x5b,&[sprite,-1,0,1301,1302,5,0,256,128,100]);
+            call(&mut api,0x90,0x54,&[sprite,1]);
+            let map_key=format!("runtime:sprite-mode4:{sprite}:map");
+            let wave_key=format!("runtime:sprite-mode4:{sprite}:waves");
+            let mut prev_mode=0;
+            let mut map_revision=api.graph_image_revisions[&map_key];
+            for (mode,clip,amp,offset) in [(0,0,256,0),(0,1,128,1),(1,0,256,0),(2,1,128,1),(3,0,27,0),(3,1,256,1)]{
+                if prev_mode!=mode{call(&mut api,0x92,0x11,&[1302,mode]);}
+                call(&mut api,0x91,0x0a,&[0x80111600u32 as i32,clip]);
+                call(&mut api,0x90,0x38,&[sprite,0x100,amp,offset]);
+                call(&mut api,0x90,0x11,&[1303,5,3,1]);
+                // No tick: Graph91 must refresh actual changed input
+                // descriptors within this interpreter operation.
+                assert_eq!(call(&mut api,0x91,0x05,&[1303,0,0,32767]),Value::Int(0));
+                api.sync_display_tree_from_runtime();
+                let item=api.graph_output_draw_items().into_iter().find(|i|i.owner_object==Some(sprite)).expect("visible vector Sprite");
+                let (receipt,p)=api.native_sprite_vector_draw(&item).expect("qualified mode4");
+                assert_eq!(p,128);assert_eq!(receipt.clip_xy,clip==1);assert_eq!(receipt.wave_count,20);
+                assert_eq!(item.key,api.resolve_resource_key(1301).unwrap());
+                assert_eq!(api.graph_images[&item.key].rgba,source);
+                assert!(!api.graph_images.contains_key(&format!("runtime:vm-effect:{sprite}")));
+                assert_eq!(api.graph_image_revisions[&map_key]==map_revision,prev_mode==mode);
+                map_revision=api.graph_image_revisions[&map_key];prev_mode=mode;
+                let waves=&api.graph_images[&wave_key].rgba;
+                assert_eq!(waves.len(),80);
+                let mut expected=bg.repeat(15);
+                let fetch=|x:i32,y:i32|->[u8;4]{
+                    if clip!=0&&(x<0||x>=5||y<0||y>=3){return [0;4];}
+                    let index=y*5+x;if !(0..15).contains(&index){return [0;4];}
+                    source[index as usize*4..index as usize*4+4].try_into().unwrap()
+                };
+                for y in 0..3i32{for x in 0..4i32{
+                    let vx=x+1;
+                    let phase=if matches!(mode,0|3){y}else{vx};
+                    let phase=(phase-offset).rem_euclid(4);
+                    let wave=([0,6,0,-6][phase as usize]*amp)>>8;
+                    let q=wave*32767;let shift=q>>16;let fraction=(q>>12)&15;
+                    let (dx,dy,fx,fy)=if matches!(mode,0|2){(shift,0,fraction,0)}else{(0,shift,0,fraction)};
+                    let (sx,sy)=(vx+dx,y+dy);
+                    let a=fetch(sx,sy);let b=fetch(sx+1,sy);let c=fetch(sx,sy+1);let d=fetch(sx+1,sy+1);
+                    let lerp=|a:i32,b:i32,t:i32|a+(((b-a)*t)>>4);
+                    let sample:[i32;4]=std::array::from_fn(|i|lerp(lerp(i32::from(a[i]),i32::from(b[i]),fx),
+                        lerp(i32::from(c[i]),i32::from(d[i]),fx),fy));
+                    let at=(y as usize*5+x as usize)*4;
+                    for i in 0..3{
+                        let dst=i32::from(bg[i]);
+                        expected[at+i]=if sf==1{(sample[i]+(((dst-sample[i])*64)>>7)) as u8}
+                            else{(dst+(((sample[i]-dst)*((sample[3]>>1)>>1))>>7)) as u8};
+                    }
+                }}
+                assert_eq!(api.graph_bitmap_pixels(1303).unwrap().rgba,expected,"sf{sf} mode{mode} clip{clip} amp{amp} offset{offset}");
+            }
+            let prior_wave=api.graph_images[&wave_key].clone();
+            let prior_wave_revision=api.graph_image_revisions[&wave_key];
+            call(&mut api,0x92,0x00,&[0,4,20,1,2]);
+            call(&mut api,0x92,0x11,&[1302,0]);
+            api.refresh_pending_vm_effect_sources();
+            assert_eq!(api.graph_images[&wave_key],prior_wave);
+            assert_eq!(api.graph_image_revisions[&wave_key],prior_wave_revision);
+            call(&mut api,0x90,0x38,&[sprite,0x100,256,1]);
+            assert_ne!(api.graph_images[&wave_key],prior_wave);
+            call(&mut api,0x92,0x00,&[0,4,6,1,2]);
+            call(&mut api,0x90,0x11,&[1301,5,3,sf]);
+            api.sync_display_tree_from_runtime();
+            assert!(api.graph_output_draw_items().iter().all(|i|i.owner_object!=Some(sprite)));
+        }
+    }
+
+    #[test]
+    fn native_mode2_rgb_promotion_preserves_zero_border_and_plain_alpha_router(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.screen_width=5;api.screen_height=5;
+        let bitmap=1215;
+        // XRGB spare bytes deliberately differ. Native 41C660 must
+        // promote valid taps, not interpret those bytes as source coverage.
+        let source=[200,0,0,7,0,200,0,8,0,0,200,9,121,43,181,10,121,43,181,11,121,43,181,12].to_vec();
+        api.store_graph_image("authored:mode2-rgb".into(),DecodedImage{width:3,height:2,rgba:source.clone()});
+        api.graph_resources.insert(bitmap,RuntimeGraphResource::whole("authored:mode2-rgb".into()));
+        api.bitmap_dimensions.insert(bitmap,(3,2));api.bitmap_formats.insert(bitmap,1);
+        let Value::Int(sprite)=call_graph(&mut api,0x90,0x50,&mut vec![]).unwrap() else{panic!("Sprite");};
+        call_graph(&mut api,0x90,0x59,&mut [sprite,2,2,bitmap,1,0,2949120,131072,131072,1,0,256,100].map(Value::Int).to_vec()).unwrap();
+        call_graph(&mut api,0x90,0x54,&mut [sprite,1].map(Value::Int).to_vec()).unwrap();
+        api.sync_display_tree_from_runtime();
+        let item=api.graph_draw_items().into_iter().find(|i|i.owner_object==Some(sprite)).unwrap();
+        let sample=api.native_sprite_fixed16_sample(&item,true).unwrap();
+        assert_eq!((sample.source_format,sample.direct_alpha,sample.destination),(1,false,[0,0,5,5]));
+        assert_eq!(api.native_rgbx_parameter_draw(&item),Some(256));
+        call_graph(&mut api,0x90,0x11,&mut [1216,5,5,1].map(Value::Int).to_vec()).unwrap();
+        assert_eq!(call_graph(&mut api,0x91,0x05,&mut [1216,0,0,32767].map(Value::Int).to_vec()).unwrap(),Value::Int(0));
+        // Independently evaluated original 41C660 on generated RGB
+        // pixels, followed by ordinary native mode0 pair/tail weighting;
+        // no direct alpha LUT, p256 ignored by the intermediate router.
+        let expected=[
+            [0,0,0,255],[0,0,0,255],[0,3,8,255],[0,0,77,255],[0,0,67,255],
+            [0,0,0,255],[0,11,0,255],[0,52,23,255],[0,53,119,255],[37,13,194,255],
+            [8,2,0,255],[28,48,0,255],[10,162,0,255],[36,106,98,255],[83,48,167,255],
+            [67,0,0,255],[130,42,0,255],[89,99,56,255],[86,88,124,255],[121,43,181,255],
+            [54,0,0,255],[151,11,48,255],[130,45,124,255],[121,43,181,255],[46,16,69,255],
+        ].concat();
+        assert_eq!(api.graph_bitmap_pixels(1216).unwrap().rgba,expected);
+        assert_eq!(api.graph_images["authored:mode2-rgb"].rgba,source);
+    }
+
+    #[test]
+    fn native_raw0_full_p_remains_visible_in_actual_plain_and_identity_modes(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;
+        for sf in [1,2]{
+            let bitmap=1210+sf;
+            call_graph(&mut api,0x90,0x11,&mut [bitmap,3,2,sf].map(Value::Int).to_vec()).unwrap();
+            let Value::Int(sprite)=call_graph(&mut api,0x90,0x50,&mut vec![]).unwrap() else{panic!("Sprite");};
+            call_graph(&mut api,0x90,0x56,&mut [sprite,0,0,bitmap,0,256,100].map(Value::Int).to_vec()).unwrap();
+            call_graph(&mut api,0x90,0x54,&mut [sprite,1].map(Value::Int).to_vec()).unwrap();
+            api.sync_display_tree_from_runtime();
+            let plain=api.graph_draw_items().into_iter().find(|i|i.owner_object==Some(sprite)).unwrap();
+            assert_eq!(api.native_rgbx_parameter_draw(&plain),Some(256));
+            call_graph(&mut api,0x90,0x59,&mut [sprite,0,0,bitmap,0,0,0,65536,65536,0,0,256,100].map(Value::Int).to_vec()).unwrap();
+            assert!(api.graph_draw_items().iter().any(|i|i.owner_object==Some(sprite)&&api.native_rgbx_parameter_draw(i)==Some(256)));
+            call_graph(&mut api,0x90,0x51,&mut [sprite].map(Value::Int).to_vec()).unwrap();
+        }
+    }
+
+    #[test]
+    fn plain_sprite_arithmetic_keeps_native_parameter_and_qualified_endpoints() {
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        for format in [1,2] {
+            let bitmap=1200+format;
+            let key=format!("authored:arithmetic:{format}");
+            api.store_graph_image(key.clone(), DecodedImage{width:3,height:1,rgba:vec![12,240,30,0, 255,2,129,128, 90,100,20,255]});
+            api.graph_resources.insert(bitmap,RuntimeGraphResource::whole(key));
+            api.bitmap_formats.insert(bitmap,format);api.bitmap_dimensions.insert(bitmap,(3,1));
+            let Value::Int(sprite)=call_graph(&mut api,0x90,0x50,&mut vec![]).unwrap() else {panic!("Sprite");};
+            for mode in [2,3,4,6,7,8,9,0x21,0x22,0x23,0x24,0x25,0x26,0x27,0x80,0xf0,0xc0,0xc1,0x40,0x41,0xff] {
+                for p in if mode==0xff {vec![0,1,2,3,4,27,128,255,256]} else {vec![0,1,27,128,255,256]} {
+                    call_graph(&mut api,0x90,0x56,&mut [sprite,-1,5,bitmap,mode,p,100].map(Value::Int).to_vec()).unwrap();
+                    call_graph(&mut api,0x90,0x54,&mut [sprite,1].map(Value::Int).to_vec()).unwrap();
+                    api.sync_display_tree_from_runtime();
+                    let item=api.graph_draw_items().into_iter().find(|i|i.owner_object==Some(sprite));
+                    if ((0x21..=0x27).contains(&mode)||mode==0xf0) && p==256 {assert!(item.is_none(),"inverted alias/F0 p256 is no-op");continue;}
+                    let item=item.unwrap_or_else(||panic!("lost drawable mode {mode} p {p} format {format}"));
+                    assert_eq!(api.native_rgbx_parameter_draw(&item),if mode==0xff&&format==1&&p==3 {None} else {Some(p as u16)},"mode {mode} p {p} format {format}");
+                    assert_eq!(item.ignore_source_alpha,format==1);
+                    assert_eq!(item.blend_mode,mode);
+                    assert_eq!(item.opacity*256.0,(256-p) as f32);
+                    let mut transformed=item.clone();transformed.rotation_degrees=1.0;
+                    assert!(api.native_rgbx_parameter_draw(&transformed).is_none());
+                }
+            }
+            // Actual native drawable gate independent of mode p: full mask
+            // must still suppress the Sprite rather than restore full intensity.
+            api.graph_object_properties.get_mut(&sprite).unwrap().mask_alpha=256;
+            assert!(!api.graph_draw_items().iter().any(|i|i.owner_object==Some(sprite)));
+            call_graph(&mut api,0x90,0x51,&mut vec![Value::Int(sprite)]).unwrap();
+        }
     }
 
     #[test]
@@ -16543,6 +20036,10 @@ mod input_tests {
             .find(|item| item.owner_object == Some(sprite))
             .expect("mode-1 sprite must materialize as a draw item");
         assert!((item.opacity - 0.75).abs() < 0.0001);
+        let direct=api.direct_rgbx_transition_sources(&item).expect("real same-format unfiltered mode1 requires two native source leases");
+        assert_eq!(direct.mix,64);
+        assert_ne!(direct.primary_key,direct.secondary_key);
+        assert!(api.native_rgbx_parameter_draw(&item).is_none(),"rounded cache must not masquerade as exact direct blend");
 
         // sub_428380 selector 1 changes +0x240 only; the base CDspObj
         // transparency at +0xAC must remain untouched.
@@ -16872,7 +20369,7 @@ mod input_tests {
             fading_output,
             vec![
                 key.clone(),
-                "runtime:backf:0:secondary".to_string(),
+                secondary_key.clone(),
                 backf_key.clone()
             ],
             "active BackF crossfade must not promote lower-priority sprites ahead of itself"
@@ -16888,7 +20385,7 @@ mod input_tests {
         assert_eq!(
             settled_output,
             vec![
-                "runtime:backf:0:secondary".to_string(),
+                secondary_key.clone(),
                 backf_key,
                 key
             ]
@@ -25351,7 +28848,7 @@ impl RuntimeTraceApi {
                     .get("target-object-mode")
                     .copied()
                     .unwrap_or_default();
-                matches!(mode, 0 | 1 | 6).then_some((sprite, aux))
+                (matches!(mode, 0 | 1 | 6)&&!self.current_plain_aux_route(sprite)).then_some((sprite, aux))
             })
             .collect::<Vec<_>>();
         let mut next = BTreeMap::new();
@@ -25693,6 +29190,9 @@ impl crate::SysApi for RuntimeTraceApi {
     fn host_requests_enabled(&self) -> bool {
         self.host.enabled
     }
+    fn record_host_render_unsupported(&mut self,detail:&str){
+        if self.host.render_failure.is_none(){self.host.render_failure=Some(detail.to_string());}
+    }
     fn input_gate_diagnostics_enabled(&self) -> bool {
         self.host.enabled && self.host.input_trace
     }
@@ -25717,9 +29217,11 @@ impl crate::SysApi for RuntimeTraceApi {
         request: &crate::HostRequest,
     ) -> crate::VmResult<Option<u64>> {
         use crate::{HostRequest, Value, VmError};
-        let (text, outputs) = match request {
-            HostRequest::Confirmation { text, .. } => (text.clone(), 1),
-            HostRequest::Message { text } => (text.clone(), 0),
+        let (text, kind, default_first, caption) = match request {
+            HostRequest::Confirmation { text, default_yes } =>
+                (text.clone(), HostMessageKind::YesNo, *default_yes, String::new()),
+            HostRequest::Message { text } =>
+                (text.clone(), HostMessageKind::Acknowledge, true, String::new()),
             HostRequest::UserDialog(request) => {
                 if self.host.pending.len() >= 16 {
                     return Err(VmError::Runtime("host request queue limit".into()));
@@ -25763,18 +29265,17 @@ impl crate::SysApi for RuntimeTraceApi {
                     ));
                 }
                 if g == 0xB0 && matches!(id, 0x80..=0x82) {
-                    (
-                        args.iter()
-                            .find_map(|v| {
-                                if let Value::Str(s) = v {
-                                    Some(s.clone())
-                                } else {
-                                    None
-                                }
-                            })
-                            .unwrap_or_default(),
-                        if id == 0x80 { 0 } else { 1 },
-                    )
+                    let (text, kind, default_first) = match (id, args.as_slice()) {
+                        (0x80, [Value::Str(text)]) =>
+                            (text.clone(), HostMessageKind::Acknowledge, true),
+                        (0x81, [Value::Str(text), Value::Int(default_first)]) =>
+                            (text.clone(), HostMessageKind::YesNo, *default_first != 0),
+                        (0x82, [Value::Str(text), Value::Int(kind), Value::Int(default_first)]) =>
+                            (text.clone(), if *kind == 1 { HostMessageKind::OkCancel } else { HostMessageKind::YesNo },
+                             *default_first != 0),
+                        _ => return Err(VmError::Runtime("invalid native host message argument shape".into())),
+                    };
+                    (text, kind, default_first, self.native_user.message_box_caption())
                 } else if g == 0xB0 && matches!(id, 0x84..=0x8F) {
                     self.last_native_call = Some(*opcode);
                     return Err(VmError::Runtime(
@@ -25788,7 +29289,7 @@ impl crate::SysApi for RuntimeTraceApi {
         if self.host.pending.len() >= 16 {
             return Err(VmError::Runtime("host request queue limit".into()));
         }
-        Ok(Some(self.host.request(text, outputs)))
+        Ok(Some(self.host.request_message(text, HostMessagePrompt { kind, default_first, caption })))
     }
     fn game_id(&self) -> &str {
         &self.game_id
@@ -29389,6 +32890,7 @@ impl crate::GraphApi for RuntimeTraceApi {
             .insert(window, RuntimeGraphResource::whole(composite_key.clone()));
         if let Some(surface) = self.graph_surfaces.get_mut(&window) {
             surface.resource_id = Some(window);
+            surface.own_buffer_format = Some(2);
         }
 
         let mut drawn = 0_usize;
@@ -29933,6 +33435,7 @@ impl crate::GraphApi for RuntimeTraceApi {
                     self.graph_resources.remove(&window);
                     self.graph_surfaces.get_mut(&window).is_some_and(|surface| {
                         surface.resource_id = None;
+                        surface.own_buffer_format = None;
                         true
                     })
                 } else {
@@ -30209,6 +33712,15 @@ impl crate::GraphApi for RuntimeTraceApi {
                 let bitmap = pop_int_value(stack).unwrap_or_default();
                 // sub_4794C0: sub_497B60 rejects handles >= 0x4000.
                 target_checks::bitmap(bitmap)?;
+                // The exact current 1.656.2 native 90:04 locks/copies
+                // the retained main backbuffer, not a new graph traversal.
+                // The actual accepted image is authoritative for every
+                // strict current scene, independent of its object families.
+                // Never substitute a fresh CPU composition, even BackN.
+                if self.native_host_plan_enabled&&self.native_renderer_bgi_16562{
+                    self.execute_current_work_bitmap(bitmap,None)?;
+                    return Ok(crate::Value::None);
+                }
                 let created = self.create_native_work_bitmap(bitmap, None);
                 let dimensions = self.bitmap_dimensions.get(&bitmap).copied();
                 tracing::debug!(
@@ -30228,6 +33740,16 @@ impl crate::GraphApi for RuntimeTraceApi {
                 // sub_4794F0: sub_497BB0 then sub_497B60.
                 target_checks::priority(priority)?;
                 target_checks::bitmap(bitmap)?;
+                // Current native 90:05 creates a new work bitmap and
+                // traverses the actual priority chain. Its callbacks
+                // use the same native current GPU draw callbacks as main.
+                // New storage is not a proven blank image: every current
+                // strict request needs an exact full first overwrite.
+                // An unqualified owner refuses before slot mutation.
+                if self.native_host_plan_enabled&&self.native_renderer_bgi_16562{
+                    self.execute_current_work_bitmap(bitmap,Some(priority))?;
+                    return Ok(crate::Value::None);
+                }
                 let created = self.create_native_work_bitmap(bitmap, Some(priority));
                 tracing::debug!(bitmap, priority, created, "GraphCreatePrioritizedBitmap");
             }
@@ -30720,7 +34242,7 @@ impl crate::GraphApi for RuntimeTraceApi {
                         6 => self
                             .effects
                             .create_vector_map(bitmap_id, width as u32, height as u32),
-                        _ => self.effects.remove_bitmap(bitmap_id),
+                        _ => self.release_native_effect_bitmap(bitmap_id),
                     }
                     trace_graph!(
                         self,
@@ -30740,7 +34262,7 @@ impl crate::GraphApi for RuntimeTraceApi {
                 self.surface_text_states.remove(&bitmap_id);
                 self.surface_text_buffers.remove(&bitmap_id);
                 self.detach_graph_surface_relations(bitmap_id);
-                self.effects.remove_bitmap(bitmap_id);
+                self.release_native_effect_bitmap(bitmap_id);
                 self.bitmap_dimensions.remove(&bitmap_id);
                 self.bitmap_formats.remove(&bitmap_id);
                 self.reset_bitmap_auxiliary_pair(bitmap_id);
@@ -33382,12 +36904,16 @@ impl crate::SoundApi for RuntimeTraceApi {
         let mut state = std::mem::take(&mut self.native_effect);
         let status = state.configure_particle_frame_tables(handle, count, first, second);
         if status == 0 {
-            self.render_native_particle_screen(
-                &mut state,
-                handle,
-                self.engine_time_ms as u32,
-                false,
-            );
+            if self.native_renderer_bgi_16562 {
+                self.clear_native_particle_screen(&mut state,handle);
+            }else{
+                self.render_native_particle_screen(
+                    &mut state,
+                    handle,
+                    self.engine_time_ms as u32,
+                    false,
+                );
+            }
         }
         self.native_effect = state;
         status
@@ -34394,6 +37920,16 @@ fn push_fit_texture_command(
         opacity: 1.0,
         ignore_source_alpha: false,
         blend_mode: 128,
+        native_rgbx_parameter: None,
+        native_rgbx_raw_profile: None,
+        native_rgbx_transition: None,
+        native_rgbx_mask: None,
+        native_rgbx_fixed16_sample: None,
+        native_rgbx_vector_sample: None,
+        native_rgbx_horizontal_filter: None,
+        native_rgbx_mosaic: None,
+        native_rgbx_displacement: None,
+        native_rgbx_perspective: None,
         rotation_degrees: 0.0,
         destination_quad: None,
         linear_sampling: true,

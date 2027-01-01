@@ -20,8 +20,55 @@ struct MovieStamp {
 struct SceneStamp {
     canvas: (i32, i32),
     images: Vec<(RuntimeGraphDrawItem, Option<u64>)>,
+    // BackML's owner marker is not a derived image. Its actual ordered
+    // render receipts and immutable source revisions decide dirty/idle.
+    backml: Vec<BackMlStamp>,
+    perspective: Vec<PerspectiveStamp>,
+    mode1:Vec<Mode1Stamp>,
+    fixed16_filters:Vec<(i32,Vec<(i32,i32)>)>,
+    mode3:Vec<(native_sprite_mask::NativeSpriteMaskDraw,u64)>,
+    plain_aux:Vec<PlainAuxStamp>,
+    fixed16_dual:Vec<(i32,native_projected_source::HostProjectedDual,u64)>,
+    current_prefix_effects: Vec<native_effector::CurrentPrefixEffectStamp>,
     text: Vec<TextStamp>,
     masks: Vec<(i32, i32, Vec<(i32, i32)>)>,
+}
+
+#[derive(PartialEq)]
+struct PlainAuxStamp {
+    owner: i32,
+    resource: Option<i32>,
+    generation: Option<u64>,
+    image: Option<(String,RuntimeClipRect,u64)>,
+}
+
+#[derive(PartialEq)]
+struct PerspectiveStamp{
+    owner:i32,
+    row_revision:u64,
+    source_format:i32,
+    level:u32,
+    extent:[u32;2],
+    deformation:Option<([u32;2],u64)>,
+    source_mix:Option<(String,u64,u16)>,
+    source_mix_profile:Option<native_projected_source::HostProjectedDualProfile>,
+    color_filters:Vec<(i32,i32)>,
+}
+
+#[derive(PartialEq)]
+struct Mode1Stamp{
+    owner:i32,
+    secondary:Option<(String,RuntimeClipRect,u64)>,
+    mix:i32,
+    source_generations:Option<[u64;2]>,
+    profile:Option<native_projected_source::HostProjectedDualProfile>,
+    profile_generation:Option<u64>,
+    color_filters:Vec<(i32,i32)>,
+}
+#[derive(PartialEq)]
+struct BackMlStamp {
+    owner:i32,
+    layers:Option<(bool,Vec<(native_backml::NativeBackMlLayer,Option<u64>)>)>,
 }
 
 #[derive(PartialEq)]
@@ -50,13 +97,79 @@ impl SceneStamp {
                 ));
             }
         }
+        let backml=if api.native_host_plan_enabled{
+            items.iter().filter_map(|item|{
+                let owner=item.owner_object?;
+                if api.display_tree.kind(owner)!=Some(NativeDisplayKind::BackMl){return None;}
+                let layers=api.native_backml_layers(owner,[api.screen_width as u32,api.screen_height as u32],[0,0]).map(|layers|
+                    (layers.clear_base,layers.layers.into_iter().map(|layer|{
+                        let revision=api.graph_images.contains_key(&layer.key).then(||api.graph_image_revision(&layer.key));
+                        (layer,revision)
+                    }).collect()));
+                Some(BackMlStamp{owner,layers})
+            }).collect()
+        }else{Vec::new()};
+        let perspective=items.iter().filter_map(|item|{
+            let owner=item.owner_object?;
+            let receipt=api.native_mode6_draw(item)?;
+            Some(PerspectiveStamp{owner,row_revision:receipt.row_revision,source_format:receipt.source_format,
+                level:receipt.level,extent:receipt.extent,deformation:receipt.deformation,source_mix:receipt.source_mix.clone(),source_mix_profile:receipt.source_mix_profile,
+                color_filters:api.native_sprite_color_filters(owner)})
+        }).collect();
+        let mode1=items.iter().filter_map(|item|{
+            let owner=item.owner_object?;
+            if !api.native_host_plan_enabled||!api.native_mode1_route(owner){return None;}
+            let transition=api.native_mode1_render_transition(owner)?;
+            let secondary=api.resource_image_region(transition.secondary_resource).map(|(key,region)|
+                (key.to_owned(),region,api.graph_image_revision(key)));
+            // The primary draw item alone cannot determine an ordinary
+            // cached/direct two-role scene. Include real secondary/mix
+            // and active coefficients even if the strict source is invalid.
+            Some(Mode1Stamp{owner,secondary,mix:transition.alpha_multiplier,
+                source_generations:transition.native_generations,profile:transition.native_dual_profile,
+                profile_generation:transition.native_dual_profile.filter(|profile|profile.source_format()==2).map(|_|
+                    api.graph_image_revision(perspective_blit::NATIVE_RCP_TEXTURE)),
+                color_filters:api.native_sprite_color_filters(owner)})
+        }).collect();
+        let fixed16_filters=items.iter().filter_map(|item|{
+            let owner=item.owner_object?;
+            // Even an unqualified active filter is a real changed native
+            // scene input. It must reach the strict plan refusal instead
+            // of being silently classified as a quiet frame.
+            if !api.native_host_plan_enabled||api.native_mode1_route(owner)||!matches!(api.graph90_sprite_mode(owner),Some(0|2|3|5)){return None;}
+            let filters=api.native_sprite_color_filters(owner);
+            (!filters.is_empty()).then_some((owner,filters))
+        }).collect();
+        let mode3=items.iter().filter_map(|item|{
+            let mask=api.native_sprite_mask_draw(item)?;
+            let key=format!("runtime:sprite-mask-source:{}",mask.owner);
+            Some((mask,api.graph_image_revision(&key)))
+        }).collect();
+        let plain_aux=items.iter().filter_map(|item|{
+            let owner=item.owner_object?;if !api.current_plain_aux_route(owner){return None;}
+            let props=api.graph_object_properties.get(&owner)?;
+            let image=props.aux_resource.and_then(|id|api.resource_image_region(id)
+                .map(|(key,region)|(key.to_owned(),region,api.graph_image_revision(key))));
+            Some(PlainAuxStamp{owner,resource:props.aux_resource,generation:props.aux_native_generation,image})
+        }).collect();
+        let fixed16_dual=items.iter().filter_map(|item|{
+            let owner=item.owner_object?;
+            let (receipt,_,_)=api.graph_mode5_render_states.get(&owner)?.native_dual?;
+            let key=format!("runtime:sprite-mode5-dual:{owner}:secondary");
+            Some((owner,receipt,api.graph_image_revision(&key)))
+        }).collect();
+        let mut current_prefix_effects=Vec::new();
         let images = items
             .into_iter()
             .map(|item| {
-                let revision = api
-                    .graph_images
-                    .contains_key(&item.key)
-                    .then(|| api.graph_image_revision(&item.key));
+                let revision=if let Some(receipt)=api.native_effector_current_prefix_stamp(&item){
+                    // Main target operators own state and the real preceding
+                    // GPU pixels, never the obsolete CPU effect plane.
+                    current_prefix_effects.push(receipt);
+                    None
+                }else{
+                    api.graph_images.contains_key(&item.key).then(||api.graph_image_revision(&item.key))
+                };
                 (item, revision)
             })
             .collect();
@@ -88,6 +201,14 @@ impl SceneStamp {
         Self {
             canvas: (api.screen_width, api.screen_height),
             images,
+            backml,
+            perspective,
+            mode1,
+            fixed16_filters,
+            mode3,
+            plain_aux,
+            fixed16_dual,
+            current_prefix_effects,
             text,
             masks,
         }

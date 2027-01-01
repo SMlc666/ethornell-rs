@@ -17,6 +17,261 @@ pub(crate) const NATIVE_DISPLAY_Z: i32 = 100;
 // slot before BP execution; save, message, and system scripts all depend on it.
 pub(crate) const NATIVE_SCREEN_BITMAP: i32 = 3790;
 
+/// Actual Sprite mode2's inclusive DIB raster, with an integer source pivot.
+/// 42E290 selects zero fractional-position and width-adjust terms in the
+/// common 42E2D0 bounds routine; 419A10 computes the inverse 16.16 map
+/// independently at the clipped raster origin, then truncates each step.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) struct NativeFixed16Raster {
+    pub origin:[i32;2],
+    pub extent:[i32;2],
+    pub source_extent:[i32;2],
+    /// Actual projected fractional destination position consumed by
+    /// 42B767; mode2 always has zero.
+    pub display_fraction_q16:[i32;2],
+    pub pivot_q16:[i32;2],
+    pub rotation:i32,
+    pub scales:[i32;2],
+    pub bilinear_q4:bool,
+}
+impl NativeFixed16Raster {
+    pub(crate) fn from_fixed(width:f32,height:f32,pivot_q16:[i32;2],rotation:i32,scales:[i32;2],bilinear_q4:bool)->Option<Self>{
+        Self::from_projected_fixed(width,height,pivot_q16,rotation,scales,bilinear_q4,[0;2],[0;2])
+    }
+    /// Same 42E2D0 raster bounds for the unadjusted projected source.
+    /// The source uses scaled low words of resolved position for bounds;
+    /// the inverse-map input separately consumes the projected fractional
+    /// display position. Do not conflate the two.
+    pub(crate) fn from_projected_fixed(width:f32,height:f32,pivot_q16:[i32;2],rotation:i32,scales:[i32;2],
+        bilinear_q4:bool,bounds_position:[i32;2],display_fraction_q16:[i32;2])->Option<Self>{
+        Self::from_projected_adjusted_fixed(width,height,pivot_q16,rotation,scales,bilinear_q4,bounds_position,display_fraction_q16,0)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_projected_adjusted_fixed(width:f32,height:f32,pivot_q16:[i32;2],rotation:i32,scales:[i32;2],
+        bilinear_q4:bool,bounds_position:[i32;2],display_fraction_q16:[i32;2],width_adjust:i32)->Option<Self>{
+        // Native uses signed 16.16 pivots and positive 16.16 stretch.
+        // Bound the actual source/raster and each coordinate before the
+        // host's integer shader to avoid truncation/overflow ambiguity.
+        if ![width,height].iter().all(|v|v.is_finite()&&v.fract()==0.0&&(1.0..=8192.0).contains(v))
+            || !scales.iter().all(|v|*v>=0)
+            || !display_fraction_q16.iter().all(|v|(0..=65535).contains(v)) {return None;}
+        let radians=f64::from(rotation)*std::f64::consts::PI/11_796_480.0;
+        // Deterministic native-compatible trigonometry across host CRTs.
+        let sin=libm::sin(radians);let cos=libm::cos(radians);
+        let sx=f64::from(scales[0])/65536.0;let sy=f64::from(scales[1])/65536.0;
+        let pivot=pivot_q16.map(|v|f64::from(v)/65536.0);
+        let adjusted_width=f64::from(width)*f64::from(width_adjust.checked_add(65536)?)/65536.0;
+        if !(1.0..=8192.0).contains(&adjusted_width){return None;}
+        let adjusted_pivot_x=(adjusted_width-f64::from(width))/2.0+pivot[0];
+        let left=-adjusted_pivot_x;let right=adjusted_width-adjusted_pivot_x-1.0;
+        let bottom=pivot[1]*sy;let top=pivot[1]-f64::from(height)+1.0;
+        let corners=[
+            (left*sx*cos-bottom*sin,left*sx*sin+bottom*cos),
+            (right*sx*cos-bottom*sin,right*sx*sin+bottom*cos),
+            (left*sx*cos-top*sy*sin,left*sx*sin+top*sy*cos),
+            (right*sx*cos-top*sy*sin,right*sx*sin+top*sy*cos),
+        ];
+        let (mut min_x,mut max_x,mut min_y,mut max_y)=(f64::INFINITY,f64::NEG_INFINITY,f64::INFINITY,f64::NEG_INFINITY);
+        for (x,y) in corners {min_x=min_x.min(x);max_x=max_x.max(x);min_y=min_y.min(y);max_y=max_y.max(y);}
+        let fraction=|position:i32,scale:i32|f64::from(((i64::from(position)*i64::from(scale)>>16)&65535) as u16)/65536.0;
+        max_x+=fraction(bounds_position[0],scales[0]);
+        min_y-=fraction(bounds_position[1],scales[1]);
+        // Original 42E62C..42E6AC checks the low word of the
+        // truncated Q16 value, not mathematical floor/ceil on f64.
+        // Tiny cardinal-angle residuals must not expand the raster.
+        if ![min_x,max_x,min_y,max_y].iter().all(|v|v.is_finite()&&(-8192.0..=8192.0).contains(v)){return None;}
+        let native_floor=|v:f64|v.trunc()-i32::from(v<0.0&&((v*65536.0).trunc() as i32&65535)!=0) as f64;
+        let native_ceil=|v:f64|v.trunc()+i32::from(v>=0.0&&((v*65536.0).trunc() as i32&65535)!=0) as f64;
+        let (left,right,top,bottom)=(native_floor(min_x),native_floor(max_x),native_ceil(max_y),native_ceil(min_y));
+        let origin=[-left,top];
+        let extent=[right-left+1.0,top-bottom+1.0];
+        if !origin.iter().all(|v|v.is_finite()&&(-8192.0..=8192.0).contains(v))
+            ||!extent.iter().all(|v|v.is_finite()&&(1.0..=8192.0).contains(v)){return None;}
+        Some(Self{origin:origin.map(|v|v as i32),extent:extent.map(|v|v as i32),source_extent:[width as i32,height as i32],display_fraction_q16,pivot_q16,rotation,scales,bilinear_q4})
+    }
+    pub(crate) fn identity(self)->bool{self.rotation==0&&self.scales==[65536;2]}
+    pub(crate) fn sample(self, raster_xy:[i32;2],dest:[i32;4],source_format:u8,direct_alpha:bool)->Option<crate::render::shared::NativeRgbxFixed16Sample>{
+        // Original starts at the *clipped* local coordinate using double
+        // inverse transform, not full-raster start + truncated increments.
+        if self.scales.contains(&0){return None;}
+        if dest[2]==0||dest[3]==0{
+            return Some(crate::render::shared::NativeRgbxFixed16Sample{destination:[0;4],start_q16:[0;2],step_x_q16:[0;2],step_y_q16:[0;2],bilinear_q4:self.bilinear_q4,source_format,direct_alpha,kind:crate::render::shared::NativeFixed16Kind::Sprite,row_deform:None,source_mix:None,color_filters:None});
+        }
+        let dx=f64::from(dest[0]-raster_xy[0]-self.origin[0])-f64::from(self.display_fraction_q16[0])/65536.0;
+        let dy=f64::from(dest[1]-raster_xy[1]-self.origin[1])-f64::from(self.display_fraction_q16[1])/65536.0;
+        native_fixed16_inverse(dest,self.pivot_q16,[dx,dy],self.rotation,self.scales.map(|s|s as u32),
+            self.bilinear_q4,source_format,direct_alpha,false)
+    }
+}
+
+/// One original fixed16 inverse coefficient compiler for Sprite and
+/// fullscreen Background. Geometry/qualification stays with the caller.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn native_fixed16_inverse(dest:[i32;4],pivot_q16:[i32;2],offset:[f64;2],rotation:i32,scales:[u32;2],
+    bilinear_q4:bool,source_format:u8,direct_alpha:bool,background_copy:bool)->Option<crate::render::shared::NativeRgbxFixed16Sample>{
+    native_fixed16_inverse_impl(dest,pivot_q16,offset,rotation,scales,bilinear_q4,source_format,direct_alpha,background_copy,false)
+}
+
+/// Current full-target inverse coefficients are worker-independent only
+/// if a fresh native band start agrees with the global fixed16 recurrence
+/// at every possible integer stripe boundary. Source dispatcher varies
+/// with the configured worker count; do not infer it from the host.
+pub(super) fn native_fixed16_partition_invariant(dest:[i32;4],pivot_q16:[i32;2],offset:[f64;2],rotation:i32,scales:[u32;2],
+    bilinear_q4:bool)->Option<crate::render::shared::NativeRgbxFixed16Sample>{
+    native_fixed16_inverse_impl(dest,pivot_q16,offset,rotation,scales,bilinear_q4,1,false,true,true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn native_fixed16_inverse_impl(dest:[i32;4],pivot_q16:[i32;2],offset:[f64;2],rotation:i32,scales:[u32;2],
+    bilinear_q4:bool,source_format:u8,direct_alpha:bool,background_copy:bool,partition_invariant:bool)->Option<crate::render::shared::NativeRgbxFixed16Sample>{
+    if scales.contains(&0){return None;}
+    let theta=-(f64::from(rotation)*std::f64::consts::PI/11_796_480.0);
+    let cos=libm::cos(theta);let sin=libm::sin(theta);
+    let inverse_x=65536.0/f64::from(scales[0]);let inverse_y=65536.0/f64::from(scales[1]);
+    let [dx,dy]=offset;
+    let compile_start=|dy:f64|[(f64::from(pivot_q16[0])/65536.0+(dx*cos+dy*sin)*inverse_x)*65536.0,
+        (f64::from(pivot_q16[1])/65536.0-(dx*sin-dy*cos)*inverse_y)*65536.0];
+    let start=compile_start(dy);
+    let step_x=[inverse_x*cos*65536.0,inverse_y*sin*(-65536.0)];
+    let perpendicular=theta+std::f64::consts::FRAC_PI_2;
+    let step_y=[inverse_x*libm::cos(perpendicular)*(-65536.0),inverse_y*libm::sin(perpendicular)*65536.0];
+    let to_i32=|v:f64|->Option<i32>{let t=v.trunc();(t.is_finite()&&t>=f64::from(i32::MIN)&&t<=f64::from(i32::MAX)).then_some(t as i32)};
+    let map=|v:[f64;2]|->Option<[i32;2]>{Some([to_i32(v[0])?,to_i32(v[1])?])};
+    let start=map(start)?;let step_x=map(step_x)?;let step_y=map(step_y)?;
+    // Preserve the established signed shader arithmetic bounds.
+    for c in 0..2 {for x in [0,i64::from(dest[2].saturating_sub(1).max(0))]{for y in [0,i64::from(dest[3].saturating_sub(1).max(0))]{
+        let (a,b)=(i64::from(step_x[c])*x,i64::from(step_y[c])*y);let s=i64::from(start[c])+a;let q=s+b;
+        if [a,b,s,q,q+32768].iter().any(|v|i32::try_from(*v).is_err()){return None;}
+    }}}
+    // Actual current dispatcher never creates bands below 0xa00 pixels.
+    // Above that domain a worker may begin on any row; compare the
+    // source's freshly rounded origin using the same trig/scale state.
+    if partition_invariant&&i64::from(dest[2])*i64::from(dest[3])>=0xa00{
+        // A fully covered integral stripe can take the native raw copy
+        // fast path even when the whole translated target is clipped.
+        // Its integral copy origin must agree with the generic Q16
+        // coefficients too. Negative full turns can differ by one word.
+        if rotation.rem_euclid(360<<16)==0&&scales==[65536;2]
+            &&pivot_q16.iter().all(|v|v&65535==0){
+            let integer_start=[i64::from(pivot_q16[0])+(dx*65536.0) as i64,
+                i64::from(pivot_q16[1])+(dy*65536.0) as i64];
+            if integer_start[0]==0&&integer_start[1].unsigned_abs()<dest[3] as u64*65536
+                &&(start.map(i64::from)!=integer_start||step_x!=[65536,0]||step_y!=[0,65536]){
+                return None;
+            }
+        }
+        for row in 1..dest[3]{
+            let local=map(compile_start(dy+f64::from(row)))?;
+            if (0..2).any(|c|i64::from(local[c])!=i64::from(start[c])+i64::from(step_y[c])*i64::from(row)){return None;}
+        }
+    }
+    Some(crate::render::shared::NativeRgbxFixed16Sample{destination:dest,start_q16:start,step_x_q16:step_x,step_y_q16:step_y,
+        bilinear_q4,source_format,direct_alpha,kind:if background_copy{crate::render::shared::NativeFixed16Kind::BackgroundCopy}else{crate::render::shared::NativeFixed16Kind::Sprite},row_deform:None,source_mix:None,color_filters:None})
+}
+
+#[cfg(test)]
+#[test]
+fn native_current_prefix_affine_only_admits_exact_worker_independent_words(){
+    // Independent current native pure inverse callbacks on generated
+    // dimensions/transforms, including every possible native band start.
+    // No installed game or raw game assets supplied to this test.
+    let rows=[
+        (7u32,5u32,[31488, 51036, 5898240, 65536, -1],[162560, 51032, 0, 1, -65536, 0],true),
+        (801u32,601u32,[26349904, 19465278, 2949120, 98304, 98304],[23260507, -2160498, 30893, 30893, -30893, 30893],false),
+        (800u32,600u32,[26375948, 19543716, 2949120, 131072, 65536],[24058900, -12894949, 23170, 46340, -23170, 46340],false),
+        (127u32,79u32,[3936115, 2658668, 2949120, 98304, 131072],[3194659, 295279, 30893, 23170, -30893, 23170],false),
+        (800u32,600u32,[26195405, 19761434, -5898240, 131072, 98304],[16365005, 37237700, 0, -43690, 32768, 0],true),
+        (7u32,5u32,[331519, 126346, 0, 131072, 32768],[233215, -135798, 32768, 0, 0, 131072],true),
+        (7u32,5u32,[362723, 313785, 0, 98304, 131072],[231651, 248249, 43690, 0, 0, 32768],true),
+        (65u32,49u32,[2237998, 1516487, 11058735, 98304, -1],[3813895, 1516504, -42850, 0, -8528, 0],false),
+        (801u32,601u32,[26310052, 19789467, 0, -1, 65536],[26309651, 128667, 1, 0, 0, 65536],true),
+        (801u32,601u32,[26329343, 19844696, 0, 131072, 65536],[13222143, 183896, 32768, 0, 0, 65536],true),
+        (127u32,79u32,[4229171, 2609621, 9934527, 131072, -1],[6652955, 2609625, -28821, 0, -15590, 0],false),
+        (127u32,79u32,[4136937, 2413791, 0, 32768, -1],[-4120599, 2413751, 131072, 0, 0, 1],false),
+        (801u32,601u32,[26068227, 19482979, -7096559, 131072, -1],[20846462, 19483452, -10280, 0, 31113, 0],false),
+        (801u32,601u32,[26197170, 19558317, -4273150, 32768, 131072],[-31487782, 27334135, 54971, -29746, 118987, 13742],false),
+        (7u32,5u32,[216641, 69025, -5898240, 65536, 98304],[85569, 200097, 0, -43690, 65536, 0],true),
+        (7u32,5u32,[263133, 146019, -5898240, -1, 131072],[263130, 244323, 0, -32768, 1, 0],true),
+        (800u32,600u32,[26084377, 19471693, 5065946, 131072, 32768],[32792756, -40319022, 7203, 127865, -31966, 28815],false),
+        (65u32,49u32,[1918550, 1733545, 2949120, 32768, -1],[1177094, 1733505, 92681, 0, -92681, 0],false),
+        (7u32,5u32,[12495, -21482, 0, 98304, 131072],[-118577, -87018, 43690, 0, 0, 32768],true),
+        (800u32,600u32,[26082830, 19480240, 2949120, 32768, 131072],[16814639, 3260907, 92681, 23170, -92681, 23170],false),
+        (801u32,601u32,[26294265, 19542794, 2949120, 32768, 65536],[17026074, -12895871, 92681, 46340, -92681, 46340],false),
+        (127u32,79u32,[4215743, 2688176, 5898240, -1, 131072],[4215782, 623792, 0, 32768, -1, 0],false),
+        (801u32,601u32,[26294683, 19600210, 2949120, 98304, 98304],[23205286, -2025566, 30893, 30893, -30893, 30893],false),
+        (800u32,600u32,[26225049, 19695185, 0, 131072, -1],[13117849, 19694884, 32768, 0, 0, 1],false),
+        (65u32,49u32,[2105261, 1442326, 0, 98304, -1],[707159, 1442301, 43690, 0, 0, 1],false),
+        (801u32,601u32,[26123042, 19634225, 2949120, 98304, 32768],[23033645, -45243105, 30893, 92681, -30893, 92681],false),
+        (800u32,600u32,[26182987, 19760921, -5898240, -1, 131072],[26182686, 32868121, 0, -32768, 1, 0],false),
+        (800u32,600u32,[26244201, 19622251, -5898240, 65536, -1],[6583401, 19622651, 0, -1, 65536, 0],false),
+        (800u32,600u32,[26372434, 19483009, 0, -1, -1],[26372033, 19482708, 1, 0, 0, 1],false),
+        (65u32,49u32,[2069853, 1694334, -4765999, 98304, 32768],[653370, 4765164, 12975, -125158, 41719, 38926],false),
+        (801u32,601u32,[26300754, 19493612, 0, 65536, 98304],[86354, 6386412, 65536, 0, 0, 43690],false),
+        (800u32,600u32,[26198279, 19654517, 5898240, 65536, -1],[45859079, 19654116, 0, 1, -65536, 0],false),
+        (7u32,5u32,[155815, -23798, 5898240, 131072, 131072],[221351, -122102, 0, 32768, -32768, 0],true),
+        (65u32,49u32,[1903821, 1563853, 0, 98304, 98304],[505719, 515277, 43690, 0, 0, 43690],false),
+        (800u32,600u32,[26198376, 19813965, -5898240, 131072, 32768],[16367976, 72242765, 0, -131072, 32768, 0],true),
+        (800u32,600u32,[26245989, 19561996, -10291008, 98304, 32768],[37220923, 76227016, -40225, -51154, 17051, -120677],false),
+        (65u32,49u32,[1973341, 1408750, 5898240, -1, 131072],[1973365, 360174, 0, 32768, -1, 0],false),
+        (7u32,5u32,[157486, 283793, 5898240, 98304, -1],[244867, 283789, 0, 1, -43690, 0],true),
+        (127u32,79u32,[4291844, 2557777, -5898240, 98304, -1],[2587908, 2557840, 0, -1, 43690, 0],false),
+        (65u32,49u32,[1981428, 1699902, -5898240, 65536, 98304],[408563, 3098003, 0, -43690, 65536, 0],false),
+        (127u32,79u32,[4169661, 2497494, 0, 131072, 98304],[2105277, 793558, 32768, 0, 0, 43690],false),
+        (800u32,600u32,[26131383, 19798400, -5898240, 98304, -1],[13024183, 19798800, 0, -1, 43690, 0],false),
+        (801u32,601u32,[26089522, 19758387, 2949120, -1, 32768],[26089451, -45118943, 0, 92681, 0, 92681],false),
+        (800u32,600u32,[26395325, 19551258, 0, 65536, -1],[180925, 19550957, 65536, 0, 0, 1],false),
+        (800u32,600u32,[26244728, 19630741, 8079995, 98304, 32768],[46793519, -2610929, -23981, 109562, -36520, -71944],false),
+        (7u32,5u32,[174244, 249033, -5898240, 131072, 98304],[108708, 380105, 0, -43690, 32768, 0],true),
+        (801u32,601u32,[26054265, 19692187, -5898240, 32768, 98304],[-13267335, 37168453, 0, -43690, 131072, 0],false),
+        (127u32,79u32,[4172671, 2571765, 0, 65536, 65536],[43903, 15861, 65536, 0, 0, 65536],true),
+    ];
+    for (w,h,t,expected,stable) in rows{
+        let dest=[0,0,w as i32,h as i32];let pivot=[t[0],t[1]];
+        let offset=[-f64::from(w&!1)*0.5,-f64::from(h&!1)*0.5];
+        let scales=[t[3] as u32,t[4] as u32];
+        let a=native_fixed16_inverse(dest,pivot,offset,t[2],scales,true,1,false,true).unwrap();
+        let actual=[a.start_q16[0],a.start_q16[1],a.step_x_q16[0],a.step_x_q16[1],a.step_y_q16[0],a.step_y_q16[1]];
+        assert_eq!(actual,expected,"native inverse words {w}x{h} {t:?}");
+        assert_eq!(native_fixed16_partition_invariant(dest,pivot,offset,t[2],scales,true).is_some(),stable,
+            "native stripe independence {w}x{h} {t:?}");
+    }
+    // Native fully covered per-band fast-copy has integral Y=1, but
+    // the generic negative full-turn Q4 origin is 65535. Word stability
+    // alone would admit this real wrong frame.
+    let dest=[0,0,65,49];let pivot=[32<<16,25<<16];let offset=[-32.0,-24.0];
+    let axis=native_fixed16_inverse(dest,pivot,offset,-(360<<16),[65536;2],true,1,false,true).unwrap();
+    assert_eq!(axis.start_q16,[0,65535]);
+    assert!(native_fixed16_partition_invariant(dest,pivot,offset,-(360<<16),[65536;2],true).is_none());
+    assert!(native_fixed16_partition_invariant(dest,pivot,offset,0,[65536;2],true).is_some());
+}
+
+#[cfg(test)]
+#[test]
+fn native_fixed16_trigonometry_has_original_platform_independent_bits(){
+    // Original pure math on authored angles with standard Windows
+    // FPCW/MXCSR. In particular 45 degrees has asymmetric sine/cosine
+    // last bits: host CRT rounding to the same value changes Q16 start
+    // 65535 into 65536, hence actual bilinear pixels.
+    let exact=[
+        (-180.0,0xbff0000000000000,0xbca1a62633145c07),
+        (-135.0,0xbfe6a09e667f3bcc,0xbfe6a09e667f3bcd),
+        (-90.0,0x3c91a62633145c07,0xbff0000000000000),
+        (-45.0,0x3fe6a09e667f3bcd,0xbfe6a09e667f3bcc),
+        (-22.5,0x3fed906bcf328d46,0xbfd87de2a6aea963),
+        (0.0,0x3ff0000000000000,0x0000000000000000),
+        (22.5,0x3fed906bcf328d46,0x3fd87de2a6aea963),
+        (45.0,0x3fe6a09e667f3bcd,0x3fe6a09e667f3bcc),
+        (90.0,0x3c91a62633145c07,0x3ff0000000000000),
+        (135.0,0xbfe6a09e667f3bcc,0x3fe6a09e667f3bcd),
+        (180.0,0xbff0000000000000,0x3ca1a62633145c07),
+    ];
+    for (degrees,cos,sin) in exact{
+        let fixed=(degrees*65536.0) as i32;
+        let radians=f64::from(fixed)*std::f64::consts::PI/11_796_480.0;
+        assert_eq!((libm::cos(radians).to_bits(),libm::sin(radians).to_bits()),(cos,sin),"{degrees}");
+    }
+}
+
 /// CDspObj+0x12C owns this immutable bit plane, independently of its bitmap.
 #[derive(Debug, Clone)]
 pub(crate) struct NativeHitMask {
@@ -45,9 +300,19 @@ pub(crate) struct RuntimeGraphObjectProperties {
     /// Primary display bitmap for Sprite/Background subclasses. Keep this
     /// separate from CDspObj hit masks and CDspObjSprite auxiliary bitmaps.
     pub(crate) format_resource: Option<i32>,
+    /// Actual mode-2 primary descriptor generation; reconfiguration or
+    /// explicit Graph90:57 changes the binding, ordinary pixel writes do not.
+    pub(crate) mode2_primary_generation: Option<u64>,
+    /// Exact mode0 source descriptor generation, renewed only by configuration/rebind.
+    pub(crate) mode0_primary_generation: Option<u64>,
+    /// Actual applied mode2 effective transform and raster. 0x40/80/81/82
+    /// setters are pending until the original's immediate rebuild trigger;
+    /// never derive drawing from a not-yet-applied coefficient.
+    pub(crate) mode2_native_raster: Option<NativeFixed16Raster>,
     /// CDspObjSprite +0x13C auxiliary bitmap installed by Graph90:55 /
     /// sub_427F80. This modifies Sprite rendering but is not its primary.
     pub(crate) aux_resource: Option<i32>,
+    pub(crate) aux_native_generation: Option<u64>,
     /// Base CDspObj generated hit-mask source installed by Graph90:3C /
     /// sub_443A40 -> sub_41BC70. It controls pointer acceptance only.
     pub(crate) hit_mask_resource: Option<i32>,
@@ -66,7 +331,11 @@ impl Default for RuntimeGraphObjectProperties {
             mask_alpha: 0,
             alpha_multiplier: 256,
             format_resource: None,
+            mode2_primary_generation: None,
+            mode0_primary_generation: None,
+            mode2_native_raster: None,
             aux_resource: None,
+            aux_native_generation: None,
             hit_mask_resource: None,
             hit_mask: None,
             properties: BTreeMap::new(),
@@ -246,6 +515,92 @@ pub(crate) struct RuntimeGraphResource {
     pub(crate) capture_revision: Option<u64>,
 }
 
+/// Exact coefficient table for the native format-3 BackF display family.
+/// The four 4186E0 scalar/SSE branches use Q7, Q8 or Q12; normalize
+/// the *coefficient*, not the resulting pixel, to the common Q12 domain.
+/// The current native double triangular table deliberately truncates
+/// intermediate arithmetic; do not substitute an exact-rational triangle.
+pub(crate) fn backf_display_coefficient(mask:u8, parameter:i32, transparency:i32, control:i32)->u16 {
+    debug_assert!((0..=256).contains(&transparency) && (0..=256).contains(&control));
+    let raw_parameter=parameter as u32;
+    if raw_parameter<8 {
+        let raw=256-transparency*((1<<raw_parameter)+1)+(i32::from(mask)<<raw_parameter);
+        if raw<=0 {return 0;}
+        let index=raw.min(256)>>1;
+        return if control==0 {(index*32) as u16} else {((index*(256-control))>>3) as u16};
+    }
+    let raw=256-2*transparency+i32::from(mask);
+    if raw<=0 {return 0;}
+    if control==0&&raw>=256 {return 4096;}
+    let index=raw.min(256) as f64;
+    let count=(2*(raw_parameter&7)+1) as f64;
+    let span=256.0/count;
+    let scale=count*(1.0/256.0);
+    let lobe=(index*scale) as i32;
+    let offset=index-(lobe as f64)*span;
+    let triangle=if lobe&1!=0 {span-offset}else{offset};
+    if control==0 {((triangle*256.0*scale) as i32*16).clamp(0,4096) as u16}
+    else {(((triangle*256.0*f64::from(control)*scale) as i32)>>4).clamp(0,4096) as u16}
+}
+
+/// Current unlinked ordinary Sprite auxiliary-mask temporary. The
+/// destination is the already clipped native main-target descriptor;
+/// the auxiliary descriptor can be smaller at its right/bottom edge.
+#[derive(Debug,Clone,PartialEq)]
+pub(crate) struct NativePlainAuxMask {
+    pub(crate) owner:i32,
+    pub(crate) key:String,
+    pub(crate) source_format:u8,
+    pub(crate) mask_format:u8,
+    pub(crate) parameter:u16,
+    pub(crate) destination:RuntimeClipRect,
+    pub(crate) source:RuntimeClipRect,
+    pub(crate) mask:RuntimeClipRect,
+}
+impl NativePlainAuxMask {
+    pub(crate) fn visible(&self)->bool{self.destination.width>0.0&&self.destination.height>0.0&&self.mask.width>0.0&&self.mask.height>0.0}
+}
+
+#[derive(Debug,Clone)]
+pub(crate) struct DirectBackfMaskSources {
+    pub(crate) mask_key:String,
+    pub(crate) mask_rect:RuntimeClipRect,
+    pub(crate) primary_rect:RuntimeClipRect,
+    pub(crate) destination:RuntimeClipRect,
+    pub(crate) source_format:i32,
+    pub(crate) parameter:i32,
+    pub(crate) transparency:i32,
+    pub(crate) control:i32,
+}
+impl DirectBackfMaskSources {
+    pub(crate) fn visible(&self)->bool { self.source_format==1&&self.destination.width>0.0&&self.destination.height>0.0 }
+    pub(crate) fn coefficient_key(&self)->String {
+        format!("runtime:native-backf-coeff:{}:{}:{}",self.parameter,self.transparency,self.control)
+    }
+    pub(crate) fn coefficient_image(&self)->DecodedImage {
+        let mut rgba=Vec::with_capacity(1024);
+        for m in 0..=255u8 {
+            let [lo,hi]=backf_display_coefficient(m,self.parameter,self.transparency,self.control).to_le_bytes();
+            rgba.extend_from_slice(&[lo,hi,0,255]);
+        }
+        DecodedImage{width:256,height:1,rgba}
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct NativeMode1Sources {
+    pub(crate) primary_key: String,
+    pub(crate) primary_rect: RuntimeClipRect,
+    pub(crate) secondary_key: String,
+    pub(crate) secondary_rect: RuntimeClipRect,
+    pub(crate) mix: u16,
+    pub(crate) parameter: u16,
+    pub(crate) kind:NativeTransitionKind,
+}
+
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub(crate) enum NativeTransitionKind{DirectArgb,RgbCache,ArgbCache{profile:super::native_projected_source::HostProjectedDualProfile},DirectNoop}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RuntimeGraphTransitionNode {
     pub(crate) primary_resource: i32,
@@ -261,6 +616,12 @@ pub(crate) struct RuntimeGraphTransitionNode {
     pub(crate) render_priority: i32,
     /// Raw native blend selector supplied to the transition constructor.
     pub(crate) blend_selector: i32,
+    /// The recovered crossfade producer successfully materialized this exact
+    /// same-format source cache. A fallback or failed regeneration clears it.
+    pub(crate) materialized_format: Option<i32>,
+    /// Strict host source descriptor generations from the actual configure.
+    pub(crate) native_generations:Option<[u64;2]>,
+    pub(crate) native_dual_profile:Option<super::native_projected_source::HostProjectedDualProfile>,
 }
 
 impl RuntimeGraphResource {
@@ -365,6 +726,9 @@ pub(crate) struct RuntimeSurface {
     pub(crate) valid_right: i32,
     pub(crate) valid_bottom: i32,
     pub(crate) resource_id: Option<i32>,
+    /// The actual Window owns a private generated bitmap separate from the
+    /// public bitmap table. Record its known native format at the producer.
+    pub(crate) own_buffer_format: Option<i32>,
     /// CDspObjWindow+0x3C0/+0x3C4/+0x3C8. The target stores one of six
     /// permutations of the three window composition passes.
     pub(crate) composition_order: [i32; 3],
@@ -406,6 +770,7 @@ impl RuntimeSurface {
             valid_right: width.max(1.0).round() as i32 - 1,
             valid_bottom: height.max(1.0).round() as i32 - 1,
             resource_id: None,
+            own_buffer_format: None,
             composition_order: [0, 1, 2],
             blend_mode: 0,
             punch_items: false,
@@ -958,6 +1323,79 @@ pub(crate) struct NativeMode5DynamicState {
     pub(crate) width_adjust_16_16: i32,
 }
 
+impl NativeMode5DynamicState {
+    /// Common original effective affine parameters (42E6F0). Mode2
+    /// supplies configured X/Y stretch; mode5 supplies its perspective.
+    /// The same Q8.24 coefficient, curve and coupled-scale arithmetic
+    /// applies, with the native pending base/override values.
+    pub(crate) fn effective_transform(self,base_pivot_q16:[i32;2],base_rotation:i32,base_scale:[u32;2])->[i32;5]{
+        let dynamic=self;
+        #[inline]
+        fn mul_progress(delta: i32, progress: i32) -> i32 {
+            (((i128::from(delta) * i128::from(progress as u32)) >> 24) as i64) as i32
+        }
+        #[inline]
+        fn mul_fixed_signed(value: i32, scale: u32) -> i32 {
+            (((i128::from(value) * i128::from(scale)) >> 16) as i64) as i32
+        }
+        let progress = dynamic.progress_8_24.clamp(0, 0x0100_0000);
+
+        // sub_4296C0.  The base offset pair is stored at Sprite+0x248/0x24C
+        // after sub_427AA0 shifts the script's integer values by 16.
+        let mut offset_x_16_16 = base_pivot_q16[0];
+        let mut offset_y_16_16 = base_pivot_q16[1];
+        offset_x_16_16 =
+            offset_x_16_16.wrapping_add(mul_progress(dynamic.offset_delta_x_16_16, progress));
+        offset_y_16_16 =
+            offset_y_16_16.wrapping_add(mul_progress(dynamic.offset_delta_y_16_16, progress));
+
+        let curve_weight = crate::runtime::animation::target_curve_fixed_16(dynamic.curve, progress);
+        let rotation = base_rotation.wrapping_add(
+            (((i128::from(dynamic.rotation_delta_16_16) * i128::from(curve_weight)) >> 16) as i64)
+                as i32,
+        );
+
+        let scale_x_delta = mul_progress(dynamic.scale_delta_x_16_16, progress);
+        let scale_y_delta = mul_progress(dynamic.scale_delta_y_16_16, progress);
+        let uniform_delta = mul_progress(dynamic.uniform_scale_delta_16_16, progress);
+        let (scale_x_fixed, scale_y_fixed) = if dynamic.coupled_scale {
+            let sx = dynamic.base_scale_x_16_16.wrapping_add(mul_progress(
+                dynamic
+                    .uniform_scale_delta_16_16
+                    .wrapping_add(dynamic.scale_delta_x_16_16),
+                progress,
+            ));
+            let sy = dynamic.base_scale_y_16_16.wrapping_add(mul_progress(
+                dynamic
+                    .uniform_scale_delta_16_16
+                    .wrapping_add(dynamic.scale_delta_y_16_16),
+                progress,
+            ));
+            (
+                mul_fixed_signed(sx, base_scale[0]) as u32,
+                mul_fixed_signed(sy, base_scale[1]) as u32,
+            )
+        } else {
+            let px = (base_scale[0] as i64 + i64::from(scale_x_delta)) as i32;
+            let py = (base_scale[1] as i64 + i64::from(scale_y_delta)) as i32;
+            let bx = dynamic.base_scale_x_16_16.wrapping_add(uniform_delta);
+            let by = dynamic.base_scale_y_16_16.wrapping_add(uniform_delta);
+            (
+                mul_fixed_signed(px, bx as u32) as u32,
+                mul_fixed_signed(py, by as u32) as u32,
+            )
+        };
+
+        [
+            offset_x_16_16,
+            offset_y_16_16,
+            rotation,
+            scale_x_fixed as i32,
+            scale_y_fixed as i32,
+        ]
+    }
+}
+
 impl Default for NativeMode5DynamicState {
     fn default() -> Self {
         Self {
@@ -1012,6 +1450,17 @@ pub(crate) struct RuntimeMode5RenderState {
     pub(crate) linear_sampling: bool,
     /// Live bitmap binding when the draw uses a source bitmap directly.
     pub(crate) display_resource: i32,
+    /// Source-qualified raw level-0 projected Sprite. Other mip/cache/
+    /// auxiliary/effect branches retain their existing separate paths.
+    pub(crate) native_fixed_raster: Option<NativeFixed16Raster>,
+    pub(crate) native_source_generation: Option<u64>,
+    /// Exact current mode5 identity dispatch uses the live plain bitmaps,
+    /// independently of the retained transformed dual cache.
+    pub(crate) native_identity: bool,
+    pub(crate) native_identity_dual: Option<(i32,u64,u16,super::native_projected_source::HostProjectedDualProfile)>,
+    pub(crate) native_source_level: u32,
+    pub(crate) native_deform_extent: Option<[u32;2]>,
+    pub(crate) native_dual: Option<(super::native_projected_source::HostProjectedDual,i32,u64)>,
 }
 
 impl NativeMode5NodeArgs {
@@ -1051,70 +1500,8 @@ impl NativeMode5NodeArgs {
     /// delta through the 0x8F curve, and the two 16.16 scales. Graph91:38
     /// parameter 0x10000000 returns exactly these.
     pub(crate) fn mode5_transform_parameters(self, dynamic: NativeMode5DynamicState) -> [i32; 5] {
-        #[inline]
-        fn mul_progress(delta: i32, progress: i32) -> i32 {
-            (((i128::from(delta) * i128::from(progress as u32)) >> 24) as i64) as i32
-        }
-        #[inline]
-        fn mul_fixed_signed(value: i32, scale: u32) -> i32 {
-            (((i128::from(value) * i128::from(scale)) >> 16) as i64) as i32
-        }
-        let perspective_scale_fixed = self.perspective_scale_fixed();
-        let progress = dynamic.progress_8_24.clamp(0, 0x0100_0000);
-
-        // sub_4296C0.  The base offset pair is stored at Sprite+0x248/0x24C
-        // after sub_427AA0 shifts the script's integer values by 16.
-        let mut offset_x_16_16 = self.anchor_x.wrapping_shl(16);
-        let mut offset_y_16_16 = self.anchor_y.wrapping_shl(16);
-        offset_x_16_16 =
-            offset_x_16_16.wrapping_add(mul_progress(dynamic.offset_delta_x_16_16, progress));
-        offset_y_16_16 =
-            offset_y_16_16.wrapping_add(mul_progress(dynamic.offset_delta_y_16_16, progress));
-
-        let curve_weight = crate::runtime::animation::target_curve_fixed_16(dynamic.curve, progress);
-        let rotation = self.rotation.wrapping_add(
-            (((i128::from(dynamic.rotation_delta_16_16) * i128::from(curve_weight)) >> 16) as i64)
-                as i32,
-        );
-
-        let scale_x_delta = mul_progress(dynamic.scale_delta_x_16_16, progress);
-        let scale_y_delta = mul_progress(dynamic.scale_delta_y_16_16, progress);
-        let uniform_delta = mul_progress(dynamic.uniform_scale_delta_16_16, progress);
-        let (scale_x_fixed, scale_y_fixed) = if dynamic.coupled_scale {
-            let sx = dynamic.base_scale_x_16_16.wrapping_add(mul_progress(
-                dynamic
-                    .uniform_scale_delta_16_16
-                    .wrapping_add(dynamic.scale_delta_x_16_16),
-                progress,
-            ));
-            let sy = dynamic.base_scale_y_16_16.wrapping_add(mul_progress(
-                dynamic
-                    .uniform_scale_delta_16_16
-                    .wrapping_add(dynamic.scale_delta_y_16_16),
-                progress,
-            ));
-            (
-                mul_fixed_signed(sx, perspective_scale_fixed) as u32,
-                mul_fixed_signed(sy, perspective_scale_fixed) as u32,
-            )
-        } else {
-            let px = (perspective_scale_fixed as i64 + i64::from(scale_x_delta)) as i32;
-            let py = (perspective_scale_fixed as i64 + i64::from(scale_y_delta)) as i32;
-            let bx = dynamic.base_scale_x_16_16.wrapping_add(uniform_delta);
-            let by = dynamic.base_scale_y_16_16.wrapping_add(uniform_delta);
-            (
-                mul_fixed_signed(px, bx as u32) as u32,
-                mul_fixed_signed(py, by as u32) as u32,
-            )
-        };
-
-        [
-            offset_x_16_16,
-            offset_y_16_16,
-            rotation,
-            scale_x_fixed as i32,
-            scale_y_fixed as i32,
-        ]
+        dynamic.effective_transform([self.anchor_x.wrapping_shl(16),self.anchor_y.wrapping_shl(16)],self.rotation,
+            [self.perspective_scale_fixed();2])
     }
 
     /// Exact mode-5 projection recovered from

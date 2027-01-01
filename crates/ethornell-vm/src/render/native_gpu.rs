@@ -359,6 +359,9 @@ impl Renderer<'_> {
     /// Switch and PS Vita always rasterize text at game resolution.
     pub fn render(&mut self, hidpi_text: bool) -> Result<()> {
         let mut commands = self.commands.clone();
+        if commands.iter().any(|c|matches!(c,RenderCommand::NativeRgbxPrefixGradient{..}|RenderCommand::NativeRgbxPrefixAffine{..}|RenderCommand::NativeRgbxPrefixDisplacement{..}|RenderCommand::NativeRgbxPrefixRipple{..}|RenderCommand::NativeRgbxPrefixFeedback{..})){
+            return Err(EthornellError::UnsupportedFormat("native prefix gradient requires the shared hosted target executor".into()));
+        }
         if let Some(notice) = self.notice.clone() {
             let background = match self.notice_texture.clone() {
                 Some(t) => t,
@@ -387,6 +390,16 @@ impl Renderer<'_> {
                 opacity: 1.,
                 ignore_source_alpha: false,
                 blend_mode: 1,
+                native_rgbx_parameter: None,
+                native_rgbx_raw_profile: None,
+                native_rgbx_transition: None,
+                native_rgbx_mask: None,
+                native_rgbx_fixed16_sample: None,
+                native_rgbx_vector_sample: None,
+                native_rgbx_horizontal_filter: None,
+                native_rgbx_mosaic: None,
+                native_rgbx_displacement: None,
+                native_rgbx_perspective: None,
                 rotation_degrees: 0.,
                 destination_quad: None,
                 linear_sampling: false,
@@ -444,6 +457,16 @@ impl Renderer<'_> {
                     opacity: 1.,
                     ignore_source_alpha: false,
                     blend_mode: 1,
+                    native_rgbx_parameter: None,
+                    native_rgbx_raw_profile: None,
+                    native_rgbx_transition: None,
+                    native_rgbx_mask: None,
+                    native_rgbx_fixed16_sample: None,
+                    native_rgbx_vector_sample: None,
+                    native_rgbx_horizontal_filter: None,
+                    native_rgbx_mosaic: None,
+                    native_rgbx_displacement: None,
+                    native_rgbx_perspective: None,
                     rotation_degrees: 0.,
                     destination_quad: None,
                     linear_sampling: true,
@@ -460,7 +483,8 @@ impl Renderer<'_> {
             }
         }
         commands.sort_by_key(|c| match c {
-            RenderCommand::DrawTexture { z, .. } | RenderCommand::DrawText { z, .. } => *z,
+            RenderCommand::DrawTexture { z, .. }|RenderCommand::DrawText { z, .. }|RenderCommand::NativeRgbxPrefixGradient{z,..}|RenderCommand::NativeRgbxPrefixAffine{z,..}|RenderCommand::NativeRgbxPrefixDisplacement{z,..}=>*z,
+            RenderCommand::NativeRgbxPrefixRipple{z,..}|RenderCommand::NativeRgbxPrefixFeedback{z,..}=>*z,
             RenderCommand::Clear { .. } => i32::MIN,
         });
         // Upload before beginning the scene; a Vita texture write waits for the
@@ -532,6 +556,16 @@ impl Renderer<'_> {
                     opacity: 1.,
                     ignore_source_alpha: false,
                     blend_mode: 1,
+                    native_rgbx_parameter: None,
+                    native_rgbx_raw_profile: None,
+                    native_rgbx_transition: None,
+                    native_rgbx_mask: None,
+                    native_rgbx_fixed16_sample: None,
+                    native_rgbx_vector_sample: None,
+                    native_rgbx_horizontal_filter: None,
+                    native_rgbx_mosaic: None,
+                    native_rgbx_displacement: None,
+                    native_rgbx_perspective: None,
                     rotation_degrees: 0.,
                     destination_quad: None,
                     linear_sampling: true,
@@ -774,6 +808,16 @@ mod tests {
             opacity: 0.5,
             ignore_source_alpha: true,
             blend_mode: 0xf0,
+            native_rgbx_parameter: None,
+            native_rgbx_raw_profile: None,
+            native_rgbx_transition: None,
+            native_rgbx_mask: None,
+            native_rgbx_fixed16_sample: None,
+            native_rgbx_vector_sample: None,
+            native_rgbx_horizontal_filter: None,
+            native_rgbx_mosaic: None,
+            native_rgbx_displacement: None,
+            native_rgbx_perspective: None,
             rotation_degrees: 0.,
             destination_quad: Some([[0., 0.], [0., 10.], [20., 10.], [20., 0.]]),
             linear_sampling: false,

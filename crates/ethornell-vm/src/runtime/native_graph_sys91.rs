@@ -120,6 +120,7 @@ impl Default for Graph91MultiLayerRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct Graph91MultiLayerBackgroundState {
+    pub owner: Option<i32>,
     pub active: bool,
     pub object_x_16_16: i32,
     pub object_y_16_16: i32,
@@ -135,6 +136,9 @@ const GRAPH91_LANDSCAPE_SLOTS: u32 = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Graph91EffectorState {
+    /// Current native property255 explicitly sets the independent ripple filter.
+    pub ripple_filter:Option<bool>,
+    pub feedback_epoch:u64,
     pub enabled: bool,
     pub mode: i32,
     pub vector_maps: [i32; 2],
@@ -145,6 +149,8 @@ pub(super) struct Graph91EffectorState {
 impl Default for Graph91EffectorState {
     fn default() -> Self {
         Self {
+            ripple_filter:None,
+            feedback_epoch:0,
             enabled: true,
             mode: -1,
             vector_maps: [-1, -1],
@@ -2260,6 +2266,7 @@ impl RuntimeTraceApi {
         self.graph91_multilayer_background.object_x_16_16 = x;
         self.graph91_multilayer_background.object_y_16_16 = y;
         let object = self.graph90_prepare_current_background(NativeBackgroundClass::BackMl);
+        self.graph91_multilayer_background.owner=Some(object);
         if let Some(background) = self
             .graph_object_properties
             .get_mut(&object)
@@ -2784,6 +2791,7 @@ impl RuntimeTraceApi {
         }
         if let Some(properties) = self.graph_object_properties.get_mut(&sprite) {
             properties.aux_resource = None;
+            properties.aux_native_generation=None;
         }
         self.graph91_sprite_link_masks.remove(&sprite);
     }

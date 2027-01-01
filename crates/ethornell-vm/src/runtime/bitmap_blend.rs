@@ -188,7 +188,7 @@ pub(crate) fn blit_alpha_over(
         }
         (2, 2) => {
             // sub_40B330.
-            for_each_pair(destination, source, x, y, |s, d| alpha_over_pair(s, d, None), alpha_over_scalar);
+            for_each_pair(destination, source, x, y, |s, d| alpha_over_pair(s, d, None, false), alpha_over_scalar);
             true
         }
         _ => false,
@@ -223,10 +223,11 @@ fn alpha_over_scalar(s: &[u8; 4], d: &mut [u8; 4]) {
 /// go through the SSE float weights: `a = sa` (times `scale / 256`),
 /// `lower = da / 256 * (256 - a)`, `total = lower + a`, then
 /// `rcpps(total) * [a, lower] * 256` truncated into the `qword_50B900`
-/// tables. `rcpps` is modelled as the exact single-precision reciprocal
-/// (as under Unicorn); hardware approximates it to 12 bits, differently
-/// per CPU vendor.
-fn alpha_over_pair(s: &[u8; 8], d: &mut [u8; 8], scale: Option<u32>) {
+/// tables. The older domain deliberately retains its original model of
+/// exact single-precision reciprocal. The current retained-particle
+/// profile uses the shared measured AMD raw RCPPS, not Newton refinement
+/// and not a universal claim about different CPUs.
+fn alpha_over_pair(s: &[u8; 8], d: &mut [u8; 8], scale: Option<u32>, named_current_raw_rcp: bool) {
     if s[3] == 0 && s[7] == 0 {
         return;
     }
@@ -242,7 +243,11 @@ fn alpha_over_pair(s: &[u8; 8], d: &mut [u8; 8], scale: Option<u32>) {
         let da = f32::from(d[base + 3]);
         let lower = da * 0.003_906_25 * (256.0 - sa);
         let total = lower + sa;
-        let reciprocal = 1.0 / total;
+        let reciprocal = if named_current_raw_rcp {
+            crate::runtime::perspective_blit::native_raw_reciprocal(total)
+        } else {
+            1.0 / total
+        };
         let weight = |part: f32| {
             let value = reciprocal * part * 256.0;
             // cvttps2dq: NaN / out of range is 0x80000000, whose table
@@ -317,25 +322,31 @@ pub(crate) fn blit_alpha_over_parameter(
         }
         (2, 2) => {
             // sub_40BD00: SSE pairs, the odd last pixel in integers.
-            for_each_pair(destination, source, x, y, |s, d| alpha_over_pair(s, d, Some(coverage)), |s, d| {
-                if s[3] == 0 {
-                    return;
-                }
-                let cov = coverage * u32::from(s[3]);
-                let dst_part = (u32::from(d[3]) * (0x10000 - cov)) >> 8;
-                let total = dst_part + cov;
-                let wd = (dst_part << 8) / total;
-                let ws = (cov << 8) / total;
-                for lane in 0..3 {
-                    let mixed = (u32::from(d[lane]) * wd + u32::from(s[lane]) * ws) & 0xffff;
-                    d[lane] = (mixed >> 8).min(255) as u8;
-                }
-                d[3] = ((total >> 8) & 0xff) as u8;
-            });
+            for_each_pair(destination, source, x, y,
+                |s, d| alpha_over_pair(s, d, Some(coverage), false),
+                |s, d| alpha_over_parameter_scalar(s, d, coverage));
             true
         }
         _ => false,
     }
+}
+
+/// Odd scalar source2 -> target2 alpha-over tail, shared across the
+/// current native profile and the older pair model; integer semantics.
+fn alpha_over_parameter_scalar(s: &[u8; 4], d: &mut [u8; 4], coverage: u32) {
+    if s[3] == 0 {
+        return;
+    }
+    let cov = coverage * u32::from(s[3]);
+    let dst_part = (u32::from(d[3]) * (0x10000 - cov)) >> 8;
+    let total = dst_part + cov;
+    let wd = (dst_part << 8) / total;
+    let ws = (cov << 8) / total;
+    for lane in 0..3 {
+        let mixed = (u32::from(d[lane]) * wd + u32::from(s[lane]) * ws) & 0xffff;
+        d[lane] = (mixed >> 8).min(255) as u8;
+    }
+    d[3] = ((total >> 8) & 0xff) as u8;
 }
 
 /// Mode 0x80 (`sub_40AF50`).
@@ -901,6 +912,26 @@ pub(crate) fn blit_fade_to_white(
     true
 }
 
+/// Newer native display-router C1 literal-white operation, separate
+/// from the older script bitmap mutation reference above. The original
+/// requires equal formats, combines the full unsigned contributions
+/// before shifting, and copies the source's fourth lane. RGBX displays
+/// separately keep their opaque presentation alpha.
+pub(crate) fn blit_display_white(
+    destination:&mut DecodedImage, destination_format:i32, source:&DecodedImage,
+    source_format:i32, x:i32,y:i32,parameter:i32,
+)->bool {
+    if !matches!(destination_format,1|2)||!matches!(source_format,1|2)||!(0..=256).contains(&parameter) {return false;}
+    if source_format!=destination_format {return true;}
+    for_each_pixel(destination,source,x,y,|s,d|{
+        for lane in 0..3 {
+            d[lane]=((i32::from(s[lane])*(256-parameter)+255*parameter)>>8) as u8;
+        }
+        d[3]=s[3];
+    });
+    true
+}
+
 /// Mode 0xFF (`sub_413900`): `p >= 4` is mode 0; otherwise one source channel
 /// is written as an opaque pixel (`sub_413930`). `p` selects the target's
 /// dword byte: 0 = blue, 1 = green, 2 = red (kept in place), 3 = alpha copied
@@ -1077,6 +1108,158 @@ pub(crate) fn blit_mode(
         0xff => blit_extract_channel(destination, df, source, sf, x, y, alpha_parameter),
         _ => true,
     }
+}
+
+/// Current native retained ARGB2 target router for the particle source
+/// producer, distinct from RGBX final presentation and older Graph90 math.
+/// Independently recovered current integer branches and named AMD raw
+/// alpha-pair weights; existing source1/other source2 behavior and the
+/// additive-coverage option are reused. This is not the Graph90 router.
+pub(crate) fn blit_bgi16562_retained_argb(
+    destination:&mut DecodedImage,source:&DecodedImage,sf:i32,x:i32,y:i32,
+    mode:i32,parameter:i32,additive_coverage:bool,
+)->bool{
+    if !matches!(sf,1|2)||!(0..=256).contains(&parameter){return false;}
+    if mode==0xc1 {
+        // Native current C1 accepts equal formats, including ARGB2.
+        return blit_display_white(destination,2,source,sf,x,y,parameter);
+    }
+    if sf==2 {
+        if matches!(mode,0|1|0x20) {
+            // Current native source2 -> retained ARGB2: pair alpha-over
+            // uses raw named AMD RCPPS (40C160/40CA80). A clipped odd
+            // scalar tail retains the existing integer calculation.
+            if mode==0 || parameter==0 {
+                for_each_pair(destination,source,x,y,
+                    |s,d|alpha_over_pair(s,d,None,true),alpha_over_scalar);
+            } else if parameter<256 {
+                let coverage=(256-parameter) as u32;
+                for_each_pair(destination,source,x,y,
+                    |s,d|alpha_over_pair(s,d,Some(coverage),true),
+                    |s,d|alpha_over_parameter_scalar(s,d,coverage));
+            }
+            return true;
+        }
+        if matches!(mode,2|0x21)&&!additive_coverage {
+            let intensity=if mode==2{parameter}else{256-parameter};
+            if intensity==256 {
+                // The native local additive table has unsaturated RGB Q7
+                // weights. A paired alpha1 contributes one to the target
+                // alpha, while the odd scalar tail still skips alpha<2.
+                let full=|s:&[u8],d:&mut[u8]|{
+                    let w=u32::from(s[3]>>1);
+                    for c in 0..3{d[c]=d[c].saturating_add(((u32::from(s[c])*w)>>7)as u8);}
+                    d[3]=d[3].saturating_add(s[3]);
+                };
+                for_each_pair(destination,source,x,y,
+                    |s,d|{for (s,d) in s.chunks_exact(4).zip(d.chunks_exact_mut(4)){full(s,d);}},
+                    |s,d|{if s[3]>=2{full(s,d);}});
+                return true;
+            }
+        }
+        if matches!(mode,7|0x25){
+            let intensity=(if mode==7{parameter}else{256-parameter}) as u32;
+            if (1..256).contains(&intensity){
+                // Source current pair uses staged Q8; the odd native
+                // scalar tail retains the full Q16 product until the
+                // final multiplication. Never share this with RGBX.
+                for_each_pair(destination,source,x,y,
+                    |s,d|{for c in [3,7]{d[c]=((u32::from(d[c])*(256-((u32::from(s[c])*intensity)>>8)))>>8)as u8;}},
+                    |s,d|{d[3]=((u32::from(d[3])*(65536-u32::from(s[3])*intensity))>>16)as u8;});
+                return true;
+            }
+        }
+    }
+    blit_mode_with_options(destination,2,source,sf,x,y,mode,parameter,additive_coverage)
+}
+
+/// Current BGI 1.656.2 ordinary raw format-2 -> RGBX router. The
+/// original initialized global Q7 table saturates entries127 and128 to
+/// 128. Do not apply this to local mask lookup, traditional transformed
+/// cache callbacks, or older source profiles.
+pub(crate) fn blit_bgi16562_argb_rgbx(
+    destination:&mut DecodedImage,source:&DecodedImage,x:i32,y:i32,mode:i32,p:i32,
+)->bool{
+    if !(0..=256).contains(&p){return false;}
+    // Native C1 accepts equal formats only; ARGB→RGBX is a true no-op.
+    if mode==0xc1{return true;}
+    let global_weight=|alpha:u8|if alpha>=254{128}else{i32::from(alpha>>1)};
+    if mode==0||matches!(mode,1|0x20)&&p==0||mode==0xff&&p>=4 {
+        for_each_pixel(destination,source,x,y,|s,d|{
+            let k=global_weight(s[3]);
+            for c in 0..3{d[c]=lerp7(d[c],s[c],k);}
+        });return true;
+    }
+    if mode==0x80||matches!(mode,5|0xc0|0xf0)&&p==0 {
+        for_each_pixel(destination,source,x,y,|s,d|{
+            let k=global_weight(s[3]);
+            for c in 0..3{d[c]=((i32::from(s[c])*k)>>7)as u8;}
+        });return true;
+    }
+    if matches!(mode,5|0xc0){
+        for_each_pixel(destination,source,x,y,|s,d|{
+            let k=global_weight(s[3]);
+            for c in 0..3{let faded=((i32::from(s[c])*(256-p))>>8)as u8;d[c]=lerp7(d[c],faded,k);}
+        });return true;
+    }
+    if matches!(mode,6|0x24|8|0x26|9|0x27){
+        let intensity=if mode>=0x20{256-p}else{p};
+        let k_mode=match mode{0x24=>6,0x26=>8,0x27=>9,_=>mode};
+        for_each_pixel(destination,source,x,y,|s,d|{
+            let alpha=i32::from(s[3]);
+            for c in 0..3{
+                let (sv,dv)=(i32::from(s[c]),i32::from(d[c]));
+                let output=if k_mode==6{
+                    let weighted=(sv*((alpha*intensity)>>8))>>8;
+                    dv+weighted-((dv*weighted)>>8)
+                }else{
+                    let low=(sv*dv)>>7;
+                    let high=2*(sv+dv)-255-low;
+                    let selector=if k_mode==8{dv}else{sv};
+                    let overlay=if selector>127{high}else{low};
+                    dv+(((overlay-dv)*((alpha*intensity)>>4))>>12)
+                };
+                d[c]=clamp_u8(output);
+            }
+        });return true;
+    }
+    blit_mode(destination,1,source,2,x,y,mode,p)
+}
+
+/// Source-qualified current native binary mask over an already clipped
+/// ARGB descriptor. This is the script-visible bitmap capture operation,
+/// never the ordinary final GPU frame. Direct modes use the independent
+/// local Q7 table; other raw modes observe an exact zero-word temporary.
+pub(crate) fn blit_bgi16562_binary_argb_gate_rgbx(
+    destination:&mut DecodedImage,source:&DecodedImage,mask:&DecodedImage,mask_xy:[u32;2],
+    x:i32,y:i32,mode:i32,p:i32,
+)->bool{
+    let [mx,my]=mask_xy;
+    if !(0..=256).contains(&p)||x<0||y<0
+        ||(x as u32).checked_add(source.width).is_none_or(|end|end>destination.width)
+        ||(y as u32).checked_add(source.height).is_none_or(|end|end>destination.height)
+        ||mx.checked_add(source.width).is_none_or(|end|end>mask.width)
+        ||my.checked_add(source.height).is_none_or(|end|end>mask.height){return false;}
+    let (mx,my)=(mx as usize,my as usize);let (w,h)=(source.width as usize,source.height as usize);
+    if matches!(mode,0|1|0x20){
+        let p=if mode==0{0}else{p};
+        for yy in 0..h{for xx in 0..w{
+            let gate=mask.rgba[((my+yy)*mask.width as usize+mx+xx)*4];
+            let src=(yy*w+xx)*4;let dst=((yy+y as usize)*destination.width as usize+xx+x as usize)*4;
+            if gate!=0 {
+                let k=(i32::from(source.rgba[src+3]>>1)*(256-p))>>8;
+                for c in 0..3{let d=destination.rgba[dst+c];destination.rgba[dst+c]=lerp7(d,source.rgba[src+c],k);}
+            }
+        }}
+        return true;
+    }
+    let mut pixels=source.clone();
+    for yy in 0..h{for xx in 0..w{
+        if mask.rgba[((my+yy)*mask.width as usize+mx+xx)*4]==0{
+            pixels.rgba[(yy*w+xx)*4..(yy*w+xx)*4+4].fill(0);
+        }
+    }}
+    blit_bgi16562_argb_rgbx(destination,&pixels,x,y,mode,p)
 }
 
 /// sub_40C0F0: the Sprite mode-5/6 two-bitmap cache at sprite+0x220,
@@ -1300,6 +1483,25 @@ mod tests {
     }
 
     #[test]
+    fn native_display_white_same_format_combines_before_shift_and_keeps_alpha() {
+        let src=DecodedImage{width:3,height:1,rgba:vec![191,11,81,17, 201,111,55,128, 20,30,40,255]};
+        let original=DecodedImage{width:3,height:1,rgba:vec![90;12]};
+        for sf in [1,2] {
+            for df in [1,2] {
+                for p in [0,1,27,128,255,256] {
+                    let mut dst=original.clone();
+                    assert!(blit_display_white(&mut dst,df,&src,sf,0,0,p));
+                    if sf!=df {assert_eq!(dst,original);continue;}
+                    for (d,s) in dst.rgba.chunks_exact(4).zip(src.rgba.chunks_exact(4)) {
+                        assert_eq!(&d[..3],&s[..3].iter().map(|v|((i32::from(*v)*(256-p)+255*p)>>8) as u8).collect::<Vec<_>>());
+                        assert_eq!(d[3],s[3]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn version_two_source_blend_preserves_native_truncation_and_transparency() {
         let a=image(&[[200,0,0,255]]);let b=image(&[[40,0,0,128]]);
         let mut destination=image(&[[10,10,10,0]]);
@@ -1469,6 +1671,53 @@ mod tests {
     }
 
     #[test]
+    fn rgbx_alpha_family_exact_integer_pair_tail_and_clipped_oracle() {
+        // Independent elementary integer arithmetic, matching the native RGBX
+        // presentation's RGB lanes. Bytes in the fourth X lane are not alpha.
+        let src = image(&[[15,220,5,1],[230,20,180,254],[17,240,3,255],
+            [250,0,70,254],[2,5,240,127],[200,10,40,0],[0,200,120,255]]);
+        let baseline = [198,36,99,255];
+        for format in [1,2] {
+            for mode in [0,1,0x20] {
+                for parameter in [0,1,229,255,256] {
+                    for x in [0,-2,2] {
+                        let mut actual=image(&[baseline;7]);
+                        let mut expected=actual.clone();
+                        assert!(blit_mode(&mut actual,1,&src,format,x,0,mode,parameter));
+                        let begin=x.max(0) as usize;
+                        let end=(x+7).min(7) as usize;
+                        let extent=end-begin;
+                        let coverage=if mode==0 {256} else {256-parameter};
+                        for col in 0..extent {
+                            let dst=(begin+col)*4;
+                            let source=(begin as i32+col as i32-x) as usize*4;
+                            let alpha=i32::from(src.rgba[source+3]);
+                            if coverage==0 {continue;}
+                            let pair=col^1;
+                            let copy=coverage==256 && (format==1 || (alpha>=254 && (pair>=extent
+                                || src.rgba[(begin as i32+pair as i32-x) as usize*4+3]>=254)));
+                            for c in 0..3 {
+                                let s=i32::from(src.rgba[source+c]);
+                                let d=i32::from(expected.rgba[dst+c]);
+                                let value=if copy {s} else if format==1 {
+                                    s+((d-s)*((256-coverage)/2)).div_euclid(128)
+                                } else {
+                                    d+((s-d)*((alpha/2)*coverage/256)).div_euclid(128)
+                                };
+                                expected.rgba[dst+c]=value as u8;
+                            }
+                        }
+                        for i in 0..7 {
+                            assert_eq!(actual.rgba[i*4..i*4+3],expected.rgba[i*4..i*4+3],
+                                "format={format} mode={mode} p={parameter} clip={x} pixel={i}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn rgb_over_rgb_interpolates_from_source_towards_destination() {
         let mut dst = image(&[[200, 0, 0, 0]]);
         let src = image(&[[0, 0, 100, 0]]);
@@ -1621,4 +1870,96 @@ mod tests {
         assert_eq!(half, [100, 0, 0, 255]);
         assert!(crossfade_cache(&p, &s, 3, 64).is_none());
     }
+}
+
+#[cfg(test)]
+mod current_native_argb_target_tests {
+    use super::*;
+    #[test]
+    fn current_native_retained_argb_target_reference() {
+        // Independent actual current raw router full generated images.
+        // Source1 is normalized RGBX; target2 preserves all four lanes.
+        let selectors=[0,1,0x20,2,3,4,5,6,7,8,9,0x21,0x22,0x23,0x24,0x25,0x26,0x27,0x40,0x41,0x80,0xc0,0xc1,0xf0,0xff];
+        let expected=[
+            0xc71d5da2292e09c9,0x84434621bf2c1890,0xa26bc0124c7d1d6e,0x7e8557dc6760b501,
+            0xc712f66b89239f6d,0x05128f784bc62498,0x7f26a92ad72cdea9,0xc245b37225557e6d,
+            0xa138aa9c4203928d,0x0c662eae46e7028d,0x76d81a6e73c2993d,0x0fa398aff750d696,
+            0xe943da3cdb055c7d,0x89e14f231a4feb14,0x688fc4894df4181d,0xe5eb830c775dc4ad,
+            0xa113ba997b8a2b6d,0x92e88a36ac50900d,0x3e7e49d9b35ce64d,0x3af502f8caf24685,
+            0x32a9d7964d1727c9,0x5d8e4ab8c0199c1d,0x4931e27b96c680cd,0x9e45f03ecaac73b3,
+            0xd1c0a4da60c502c7,0x04c8585420f71f3c,0x77e0d06af2599deb,0x3c62d59c71ba1cbd,
+            0x68475eb09975c5dc,0xc712f66b89239f6d,0x12fb3e819a3ead5d,0x499801b9287d5e98,
+            0xc245b37225557e6d,0xb812f2c5ccf1ae0c,0x0c662eae46e7028d,0x76d81a6e73c2993d,
+            0x63fff917bc106197,0xe943da3cdb055c7d,0x4afad1198779a3ad,0x688fc4894df4181d,
+            0x63565650743ca6d8,0xa113ba997b8a2b6d,0x92e88a36ac50900d,0x046ad90304faba8d,
+            0x3af502f8caf24685,0xfc72bfbf3e82ab35,0x877fea1b15b3c96e,0x115c76f4060032ff,
+            0x7fc82c479d1353ac,0x20414990d1e8e93e,
+        ];
+        let mut failed=Vec::new();
+        for sf in [1,2] {
+            for (index,mode) in selectors.into_iter().enumerate(){
+                for additive_coverage in [false,true]{
+                    if additive_coverage && !(sf==2 && matches!(mode,2|0x21)){continue;}
+                    let mut hash=0xcbf29ce484222325u64;
+                    let mut legacy_hash=0xcbf29ce484222325u64;
+                for param in if mode==0xff{[0,1,2,3,4,256]}else{[0,1,27,128,255,256]}{
+                    for (variant,(x,y)) in [(1,2),(-2,1),(7,-1)].into_iter().enumerate(){
+                        let k=(mode+param)as usize+variant;
+                        let source=DecodedImage{width:9,height:5,rgba:(0..45usize).flat_map(|i|[
+                            ((i*29+k*17+3)%256)as u8,((i*63+k*11+101)%256)as u8,((i*83+k*23+57)%256)as u8,
+                            if sf==1{255}else{[0,1,2,127,128,253,254,255][(i+k)%8]}]).collect()};
+                        let mut target=DecodedImage{width:11,height:8,rgba:(0..88usize).flat_map(|i|[
+                            ((i*13+k*37+17)%256)as u8,((i*57+k*3+91)%256)as u8,((i*89+k*19+43)%256)as u8,
+                            [0,1,2,127,128,253,254,255][(i+3*k)%8]]).collect()};
+                        if sf==2 && index<3 {
+                            let mut legacy=target.clone();
+                            assert!(blit_mode_with_options(&mut legacy,2,&source,sf,x,y,mode,param,additive_coverage));
+                            legacy_hash=legacy.rgba.iter().fold(legacy_hash,|h,&b|(h^u64::from(b)).wrapping_mul(0x100000001b3));
+                        }
+                        blit_bgi16562_retained_argb(&mut target,&source,sf,x,y,mode,param,additive_coverage);
+                        hash=target.rgba.iter().fold(hash,|h,&b|(h^u64::from(b)).wrapping_mul(0x100000001b3));
+                        if !additive_coverage && std::env::var_os("URG_TEST_GENERATED_PARTICLE_ARGB_TARGET").is_some(){
+                            let rgba=target.rgba.iter().map(|b|format!("{b:02x}")).collect::<String>();
+                            eprintln!("PARTICLE_ARGB_TARGET {}",serde_json::json!({"sf":sf,"mode":mode,"param":param,"variant":variant,"rgba":rgba}));
+                        }
+                    }
+                }
+                    let reference=if additive_coverage {
+                        if mode==2{0x489011e0f543d581}else{0x0494453a68640b53}
+                    }else{expected[(sf-1)as usize*25+index]};
+                    if hash!=reference{failed.push((sf,mode,additive_coverage));}
+                    if sf==2 && index<3 {
+                        assert_eq!(legacy_hash,[0xfdaaed47c00c7bfe,0x499956329753bb7d,0xcfbde76acff490ef][index],
+                            "legacy exact-reciprocal profile stays unchanged");
+                    }
+                }
+            }
+        }
+        assert!(failed.is_empty(),"actual current native target2 raw mismatch: {failed:?}");
+    }
+    #[test]
+    fn current_native_retained_argb_named_amd_alpha_pairs() {
+        // Physical named AMD RCPPS at the current native paired alpha
+        // operations, with independent raw router execution. Full pixels:
+        // even/odd, all byte-alpha domains, source clipping, p0/p256.
+        let mut hash=0xcbf29ce484222325u64;
+        for k in 0..192usize {
+            let mode=[0,1,0x20][k%3];let p=((k*73+17)%257)as i32;
+            let (x,y)=[(2,3),(-3,1),(7,-2),(0,2)][k%4];
+            let source=DecodedImage{width:13,height:7,rgba:(0..91usize).flat_map(|i|[
+                ((i*19+k*13+7)%256)as u8,((i*71+k*17+111)%256)as u8,((i*57+k*23+59)%256)as u8,
+                ((i*37+k*131+1)%256)as u8]).collect()};
+            let mut target=DecodedImage{width:17,height:11,rgba:(0..187usize).flat_map(|i|[
+                ((i*11+k*47+91)%256)as u8,((i*53+k*7+41)%256)as u8,((i*89+k*13+77)%256)as u8,
+                ((i*61+k*19+4)%256)as u8]).collect()};
+            assert!(blit_bgi16562_retained_argb(&mut target,&source,2,x,y,mode,p,false));
+            hash=target.rgba.iter().fold(hash,|h,&b|(h^u64::from(b)).wrapping_mul(0x100000001b3));
+            if std::env::var_os("URG_TEST_GENERATED_PARTICLE_ALPHA_PAIR").is_some(){
+                let rgba=target.rgba.iter().map(|b|format!("{b:02x}")).collect::<String>();
+                eprintln!("PARTICLE_ALPHA_PAIR {}",serde_json::json!({"index":k,"mode":mode,"param":p,"rgba":rgba}));
+            }
+        }
+        assert_eq!(hash,0x27106706e50d4d71,"all generated named-AMD full ARGB2 frames");
+    }
+
 }
