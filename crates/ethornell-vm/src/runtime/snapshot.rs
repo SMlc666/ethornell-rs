@@ -1138,7 +1138,7 @@ fn composite_direct_backf_mask(api:&RuntimeTraceApi,out:&mut DecodedImage,src:&D
     true
 }
 
-/// Current plain Sprite, own-format2 Window, retained Rain and source-qualified Particle
+/// Current plain Sprite, own-format2 Window, BackN, retained Rain and source-qualified Particle
 /// share the exact clipped ordinary raw ARGB callback. Particle is
 /// admitted only through the format1-validated Graph91 capture path.
 fn composite_current_native_raw_argb(

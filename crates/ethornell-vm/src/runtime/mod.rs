@@ -10099,7 +10099,8 @@ impl RuntimeTraceApi {
 
     /// Current original plain Sprite source2 dispatch 42AED6
     /// and current own-format2 Window Draw 42FF80 use the same raw
-    /// router. Private/child surfaces, masks, other backgrounds and
+    /// router; BackN Draw423CE0 uses it with literal raw80/p0.
+    /// Private/child surfaces, masks, other backgrounds and
     /// projected two-source direct branches are independently qualified.
     fn current_native_plain_argb_draw(&self,item:&RuntimeGraphDrawItem)->bool{
         let Some(owner)=item.owner_object else{return false;};
@@ -10107,6 +10108,9 @@ impl RuntimeTraceApi {
         if self.display_tree.kind(owner)==Some(NativeDisplayKind::Window){
             return self.graph_surfaces.get(&owner).is_some_and(|surface|self.direct_native_window_buffer(surface))
                 &&self.is_legacy_rgbx_draw(item)&&self.native_rgbx_parameter_draw(item).is_some();
+        }
+        if self.display_tree.kind(owner)==Some(NativeDisplayKind::BackN){
+            return self.direct_background_copy_source_format(item)==Some(2);
         }
         if !matches!(self.graph90_sprite_mode(owner),Some(0|2|3|5))||!self.sprite_uses_plain_bitmap_draw(owner)
             ||!self.native_sprite_color_filters(owner).is_empty()||!self.is_legacy_rgbx_draw(item)
@@ -18699,6 +18703,38 @@ mod input_tests {
         let mut expected=[0u8,0,0,255].repeat(400);
         for y in 0..2{for x in 0..3{let i=(y*20+x)*4;expected[i..i+4].copy_from_slice(&[220,25,80,255]);}}
         assert_eq!(api.graph_bitmap_pixels(80).unwrap().rgba,expected);
+    }
+
+    #[test]
+    fn strict_current_backn_raw80_owner_generation_and_capture(){
+        let manager=crate::archive::ResourceManager::open_game(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut api=super::RuntimeTraceApi::new(manager);
+        api.native_host_plan_enabled=true;api.native_renderer_bgi_16562=true;api.screen_width=8;api.screen_height=6;
+        let call=|api:&mut super::RuntimeTraceApi,group,id,args:&[i32]|call_graph(api,group,id,&mut args.iter().copied().map(Value::Int).collect()).unwrap();
+        let alpha=[254u8,127,255,1,0];
+        let first=DecodedImage{width:5,height:3,rgba:(0..15u8).flat_map(|i|[17*i+1,200-7*i,3+11*i,alpha[i as usize%5]]).collect()};
+        api.store_runtime_bitmap(1401,first.clone(),2);
+        call(&mut api,0x90,0x40,&[1401]);call(&mut api,0x90,0x4c,&[1,1]);
+        call(&mut api,0x90,0x38,&[0,1,4,0]);call(&mut api,0x90,0x38,&[0,2,256,0]);
+        let capture=|api:&mut super::RuntimeTraceApi,source:Option<&DecodedImage>|{
+            api.sync_display_tree_from_runtime();
+            let item=api.graph_draw_items().into_iter().find(|i|i.owner_object==Some(0)).expect("current BackN draw");
+            assert_eq!(api.current_native_plain_argb_draw(&item),source.is_some());
+            if source.is_some(){assert_eq!(api.direct_background_copy_source_format(&item),Some(2));assert_eq!(api.native_rgbx_parameter_draw(&item),Some(0));
+                let mut changed=item.clone();changed.src_x+=1.;assert!(!api.current_native_plain_argb_draw(&changed));}
+            call(api,0x90,0x11,&[80,8,6,1]);assert_eq!(call(api,0x91,0x05,&[80,0,0,32767]),Value::Int(0));
+            let mut expected=[0u8,0,0,255].repeat(48);
+            if let Some(source)=source{for y in 0..3{for x in 0..5{
+                let at=(y*8+x)*4;let pixel=&source.rgba[(y*5+x)*4..(y*5+x)*4+4];let k=if pixel[3]>=254{128}else{u32::from(pixel[3]>>1)};
+                for channel in 0..3{expected[at+channel]=((u32::from(pixel[channel])*k)>>7) as u8;}
+            }}}
+            assert_eq!(api.graph_bitmap_pixels(80).unwrap().rgba,expected);
+        };
+        capture(&mut api,Some(&first));
+        call(&mut api,0x90,0x11,&[1401,5,3,2]);call(&mut api,0x90,0x13,&[1401,0xfec80000u32 as i32]);
+        capture(&mut api,None); // stale selected generation clears actual target
+        call(&mut api,0x90,0x40,&[1401]);let rebound=DecodedImage{width:5,height:3,rgba:[200u8,0,0,254].repeat(15)};
+        capture(&mut api,Some(&rebound));
     }
 
     #[test]
